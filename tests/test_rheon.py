@@ -402,3 +402,16 @@ def test_v040_disjoint_leap_two_fate_and_diamond_recovery():
     p_a = float(m.fate_probs_[1100:1400, 0].mean())
     p_b = float(m.fate_probs_[1400:1700, 0].mean())
     assert abs(p_a - p_b) > 0.85
+
+
+def test_explicit_int_root_matches_mask_after_wfr_component_merge():
+    """An explicit integer root in a non-first merged temporal component must match the equivalent boolean mask."""
+    t = np.repeat([0, 1], 32)
+    X = np.zeros((64, 5), dtype=np.float64)
+    X[:, 0] = np.tile(np.linspace(0.0, 1.0, 32), 2) + 2.0 * t
+    m_int = Rheon(device="cpu", random_state=0).fit(X, time_labels=t, root=32)
+    m_mask = Rheon(device="cpu", random_state=0).fit(X, time_labels=t, root=(np.arange(64) == 32))
+    assert m_int.sub_["n_components"] == 2 and len(m_int.components_) == 1
+    assert np.array_equal(m_int.roots_, m_mask.roots_)
+    assert np.array_equal(m_int.terminals_, m_mask.terminals_)
+    assert np.allclose(m_int.pseudotime_, m_mask.pseudotime_, atol=1e-12)

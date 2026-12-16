@@ -404,7 +404,7 @@ class Rheon:
             if root is not None:
                 if isinstance(root, (int, np.integer)):
                     r_idx = int(root)
-                    if comp["cid"] == int(sub["comp_cell"][r_idx]):
+                    if has_explicit_root_c:
                         g_lm = int(sub["argmax_lm"][r_idx])
                         pos = np.where(lm_c == g_lm)[0]
                         if len(pos) > 0:
