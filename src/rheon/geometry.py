@@ -14,6 +14,7 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import eigh
+from scipy.optimize import brentq
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import eigsh
 from scipy.spatial.distance import cdist
@@ -42,11 +43,17 @@ def gavish_donoho_omega(beta: float) -> float:
 
 
 def marchenko_pastur_median_approx(beta: float) -> float:
-    """Smooth approximation to the Marchenko-Pastur bulk median mu_beta."""
+    """Marchenko-Pastur bulk median mu_beta via exact analytical CDF inversion."""
     b = float(np.clip(beta, 1e-6, 1.0))
-    lam_minus = (1.0 - np.sqrt(b)) ** 2
-    lam_plus = (1.0 + np.sqrt(b)) ** 2
-    return float(0.5 * (lam_minus + lam_plus) - 0.14 * b)
+    r = float(np.sqrt(b))
+
+    def _cdf_residual(t: float) -> float:
+        # Substitution x = 1 + b - 2*r*cos(t) maps [lam_minus, lam_plus] onto [0, pi].
+        a = np.arctan2((1.0 + r) * np.sin(0.5 * t), (1.0 - r) * np.cos(0.5 * t))
+        return float((1.0 + b) * t + 2.0 * r * np.sin(t) - 2.0 * (1.0 - b) * a - np.pi * b)
+
+    t_med = float(brentq(_cdf_residual, 0.0, np.pi))
+    return float(1.0 + b - 2.0 * r * np.cos(t_med))
 
 
 def gavish_donoho_denoise(

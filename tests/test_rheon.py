@@ -527,3 +527,27 @@ def test_explicit_int_root_matches_mask_after_wfr_component_merge():
     assert np.array_equal(m_int.roots_, m_mask.roots_)
     assert np.array_equal(m_int.terminals_, m_mask.terminals_)
     assert np.allclose(m_int.pseudotime_, m_mask.pseudotime_, atol=1e-12)
+
+
+def test_marchenko_pastur_median_matches_analytical_cdf_and_noise_scale():
+    """MP bulk median must invert the MP CDF (decreasing in beta) so sigma_mp^2 is unbiased."""
+    from scipy.integrate import quad
+    from rheon.geometry import gavish_donoho_denoise, marchenko_pastur_median_approx
+
+    for beta in (1e-4, 0.05, 0.25, 0.5, 0.9, 1.0):
+        mu = marchenko_pastur_median_approx(beta)
+        lo, hi = (1.0 - np.sqrt(beta)) ** 2, (1.0 + np.sqrt(beta)) ** 2
+        assert lo <= mu <= hi
+        pdf = lambda x: np.sqrt(max((hi - x) * (x - lo), 0.0)) / (2.0 * np.pi * beta * x)
+        cdf_at_mu, _ = quad(pdf, lo, mu)
+        assert abs(cdf_at_mu - 0.5) < 1e-6, f"beta={beta}: mu={mu}, cdf={cdf_at_mu}"
+
+    # Unbiased noise variance recovery on a rank-3 spiked unit-variance Gaussian matrix (beta = 0.5).
+    rng = np.random.default_rng(0)
+    U = rng.standard_normal((512, 3))
+    V = rng.standard_normal((3, 256))
+    X = 3.0 * (U @ V) + rng.standard_normal((512, 256))
+    res = gavish_donoho_denoise(X)
+    est_var = float(res["sigma_mp2"]) * float(res["rms_scale"]) ** 2
+    assert res["r_gd"] == 3
+    assert abs(est_var - 1.0) < 0.08, f"expected unit noise variance, got {est_var:.4f}"
