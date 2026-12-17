@@ -6,7 +6,7 @@ from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 
-from .model import Rheon
+from .model import Rheon, _is_lazy_matrix
 from .geometry import nystrom_lift_streaming
 
 
@@ -74,7 +74,7 @@ def embed_anndata(
 
     if use_rep in ad.obsm:
         X = ad.obsm[use_rep]
-        if not sp.issparse(X) and not hasattr(X, "chunks"):
+        if not _is_lazy_matrix(X):
             X = np.asarray(X)
     else:
         if getattr(ad, "isbacked", False):

@@ -722,3 +722,37 @@ def test_v050_sparse_backed_continuous_time_driver_fdr_and_static_velocity_zero(
             assert float(spearmanr(t_cont, m_bk.pseudotime_)[0]) > 0.95
         finally:
             ad_r.file.close()
+
+
+def test_backed_sparse_anndata_fit_counts_and_transform(tmp_path):
+    """Verify backed CSR/CSC AnnData X works in fit(), counts=, and transform() with exact in-memory parity."""
+    anndata = pytest.importorskip("anndata")
+    rng = np.random.default_rng(7)
+    N, D = 240, 40
+    t = np.linspace(0.0, 1.0, N)
+    emb = np.column_stack([3.0 * t, np.sin(np.pi * t), rng.normal(0.0, 0.05, size=(N, 4))])
+    centers = np.linspace(0.0, 1.0, D)
+    rates = 8.0 * np.exp(-0.5 * ((t[:, None] - centers[None, :]) / 0.18) ** 2)
+    X_counts = rng.poisson(rates).astype(np.float32)
+
+    for fmt, ctor in (("csr", sp.csr_matrix), ("csc", sp.csc_matrix)):
+        X_sp = ctor(X_counts)
+        h5_path = tmp_path / f"backed_{fmt}.h5ad"
+        anndata.AnnData(X=X_sp).write_h5ad(h5_path)
+        ab = anndata.read_h5ad(h5_path, backed="r")
+        try:
+            m_mem = Rheon(random_state=0).fit(X_sp)
+            m_bk = Rheon(random_state=0).fit(ab.X)
+            assert np.all(np.isfinite(m_bk.pseudotime_))
+            assert np.allclose(m_mem.pseudotime_, m_bk.pseudotime_, atol=1e-12)
+
+            tr_mem = m_mem.transform(X_sp)
+            tr_bk = m_bk.transform(ab.X)
+            assert np.allclose(tr_mem["pseudotime"], tr_bk["pseudotime"], atol=1e-12)
+
+            mc_mem = Rheon(random_state=0).fit(emb, counts=X_sp)
+            mc_bk = Rheon(random_state=0).fit(emb, counts=ab.X)
+            assert np.all(np.isfinite(mc_bk.pseudotime_))
+            assert np.allclose(mc_mem.pseudotime_, mc_bk.pseudotime_, atol=1e-12)
+        finally:
+            ab.file.close()
