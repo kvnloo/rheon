@@ -1,6 +1,6 @@
 """
 Weighted-Rips / DTM Persistent H^1 Cohomology and Riemannian Harmonic Circular
-Coordinates for Rheon v0.4.1.
+Coordinates for Rheon v0.5.0.
 
 Computes Weighted-Rips / DTM persistent H^1 cohomology over Z/47Z in denoised manifold
 space Z_c using self-scaled 5-NN DTM births, calibrated via a Bobrowski-Kahle universal
@@ -57,8 +57,10 @@ def weighted_rips_h1(
     if M_c <= 300:
         sub_idx = np.arange(M_c, dtype=int)
     else:
-        sel = [0]
-        min_d = D_c[0].copy()
+        z_ctr = Z_c - Z_c.mean(axis=0, keepdims=True)
+        start_fp = int(np.argmax(np.sum(z_ctr ** 2, axis=1)))
+        sel = [start_fp]
+        min_d = D_c[start_fp].copy()
         while len(sel) < 300:
             nxt = int(np.argmax(min_d))
             sel.append(nxt)

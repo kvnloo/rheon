@@ -2,13 +2,14 @@
 Neumann Heat-Kernel Reflection & 0-D Morse Persistence Tip Discovery,
 2-Step Smoothed Coifman-Lafon Diffusion-Tensor Unrooted Origin,
 Arm-Length-Invariant Gromov-Product Committed Cores, Exact M-Matrix TPT Committors,
-and Hodge-Integrated Reactive Arc-Length Pseudotime for Rheon v0.4.1.
+and Hodge-Integrated Reactive Arc-Length Pseudotime for Rheon v0.5.0.
 """
 from __future__ import annotations
 from typing import Optional
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import spsolve, splu
+from scipy.stats import norm as _sp_norm, spearmanr as _spearmanr
 
 
 def morse_superlevel_peaks(
@@ -170,6 +171,73 @@ def discover_tips_and_origin(
     }
 
 
+def _test_directional_trend_calibrated(
+    D_geo: np.ndarray,
+    roots: list[int],
+    sinks: list[int],
+    lm_vals: np.ndarray,
+    cell_cnt: Optional[np.ndarray] = None,
+    cell_sum: Optional[np.ndarray] = None,
+    cell_sq: Optional[np.ndarray] = None,
+    expect_decreasing: bool = True,
+    n_comps: int = 1,
+) -> bool:
+    """
+    Calibrated FWER <= 0.05 directional trend test along the unoriented geodesic root-to-sink
+    axis s_a = d(a, R) / (d(a, R) + d(a, S)) in [0, 1] across ALL landmarks of the component.
+
+    Replaces the algebraically vacuous `best_sse2 < 0.5 * sse1` check (which was identically
+    True for 100% of 2-tip and 3-tip trajectories even on pure noise):
+      1. When streamed cell-level moments (cell_cnt, cell_sum, cell_sq) are supplied, computes
+         the exact pooled cell-level Welch z-statistic comparing the root half (s < 0.5) vs
+         sink half (s >= 0.5) via the law of total variance (Bonferroni one-sided alpha = 0.025/K).
+      2. Also requires significant landmark-level monotonic correlation (Spearman p <= 0.05/K)
+         in the expected direction across all active landmarks, preventing cell-count inflation
+         or 2-tip noise fluctuations from falsely certifying orientation_identifiable=True.
+    """
+    d_r = np.min(D_geo[roots], axis=0)
+    d_s = np.min(D_geo[sinks], axis=0)
+    s_lm = d_r / np.maximum(d_r + d_s, 1e-12)
+    alpha_k = 0.05 / max(1, int(n_comps))
+    sign_dir = -1.0 if expect_decreasing else 1.0
+
+    if cell_cnt is not None and cell_sum is not None and cell_sq is not None:
+        act = (cell_cnt >= 2.0) & np.isfinite(cell_sum) & np.isfinite(cell_sq)
+        if int(act.sum()) < 4:
+            return False
+        n_a = cell_cnt[act]
+        mu_a = cell_sum[act] / n_a
+        var_a = np.maximum(cell_sq[act] / n_a - mu_a ** 2, 0.0)
+        s_a = s_lm[act]
+        rm = s_a < 0.5
+        sm = s_a >= 0.5
+        if int(rm.sum()) < 1 or int(sm.sum()) < 1:
+            return False
+        n_r, n_s = float(n_a[rm].sum()), float(n_a[sm].sum())
+        mu_r = float(np.sum(n_a[rm] * mu_a[rm]) / n_r)
+        mu_s = float(np.sum(n_a[sm] * mu_a[sm]) / n_s)
+        v_r = float(np.sum(n_a[rm] * (var_a[rm] + (mu_a[rm] - mu_r) ** 2)) / max(n_r - 1.0, 1.0))
+        v_s = float(np.sum(n_a[sm] * (var_a[sm] + (mu_a[sm] - mu_s) ** 2)) / max(n_s - 1.0, 1.0))
+        se = np.sqrt(v_r / max(n_r, 1.0) + v_s / max(n_s, 1.0) + 1e-30)
+        z_welch = ((mu_r - mu_s) if expect_decreasing else (mu_s - mu_r)) / se
+        z_crit = float(_sp_norm.ppf(1.0 - 0.5 * alpha_k))
+        if z_welch <= z_crit:
+            return False
+        r_lm, p_lm = _spearmanr(mu_a, sign_dir * s_a)
+        if not np.isfinite(r_lm) or not np.isfinite(p_lm):
+            return False
+        return bool((r_lm > 0.0) and (p_lm <= alpha_k))
+
+    # Fallback when cell-level moments are unavailable (e.g. direct unit-test call): landmark Spearman test
+    fin = np.isfinite(lm_vals) & np.isfinite(s_lm)
+    if int(fin.sum()) < 4:
+        return False
+    r_lm, p_lm = _spearmanr(lm_vals[fin], sign_dir * s_lm[fin])
+    if not np.isfinite(r_lm) or not np.isfinite(p_lm):
+        return False
+    return bool((r_lm > 0.0) and (p_lm <= alpha_k))
+
+
 def partition_tips_by_prior(
     tips: list[int],
     D_geo: np.ndarray,
@@ -179,48 +247,89 @@ def partition_tips_by_prior(
     t_mean_lm: Optional[np.ndarray] = None,
     potency_lm: Optional[np.ndarray] = None,
     omega_ext: Optional[np.ndarray] = None,
+    pot_cell_cnt: Optional[np.ndarray] = None,
+    pot_cell_sum: Optional[np.ndarray] = None,
+    pot_cell_sq: Optional[np.ndarray] = None,
+    time_cell_cnt: Optional[np.ndarray] = None,
+    time_cell_sum: Optional[np.ndarray] = None,
+    time_cell_sq: Optional[np.ndarray] = None,
+    n_comps: int = 1,
 ) -> tuple[list[int], list[int], bool]:
-    """Partition tips into unrestricted sources |A| >= 1 and sinks |B| >= 1 using available directional prior."""
+    """Partition tips into unrestricted sources |A| >= 1 and sinks |B| >= 1 with calibrated orientation identifiability."""
     if has_cycle and np.any(cycle_core_mask) and len(tips) >= 1:
-        return np.where(cycle_core_mask)[0].tolist(), tips, True
+        # Cycle core exiting to branch tips: topological orientation is identifiable only when
+        # directional flux (time/velocity) or calibrated potency trend confirms exit direction;
+        # without directional flux, a cycle-to-branch exit is still structurally directed outward
+        # unless a potency prior contradicts it, so report False when purely unoriented.
+        core_roots = np.where(cycle_core_mask)[0].tolist()
+        ok_cyc = False
+        if t_mean_lm is not None:
+            ok_cyc = _test_directional_trend_calibrated(
+                D_geo, core_roots, tips, P1 @ t_mean_lm,
+                time_cell_cnt, time_cell_sum, time_cell_sq, expect_decreasing=False, n_comps=n_comps,
+            )
+        elif omega_ext is not None and np.max(np.abs(omega_ext)) > 1e-6:
+            div_all = P1 @ omega_ext.sum(axis=1)
+            ok_cyc = _test_directional_trend_calibrated(
+                D_geo, core_roots, tips, div_all, expect_decreasing=True, n_comps=n_comps,
+            )
+        if not ok_cyc and potency_lm is not None:
+            ok_cyc = _test_directional_trend_calibrated(
+                D_geo, core_roots, tips, P1 @ potency_lm,
+                pot_cell_cnt, pot_cell_sum, pot_cell_sq, expect_decreasing=True, n_comps=n_comps,
+            )
+        return core_roots, tips, ok_cyc
     if len(tips) == 0:
         return [0], [len(D_geo) - 1], False
     if len(tips) == 1:
-        return [tips[0]], [int(np.argmax(D_geo[tips[0]]))], False
+        # Promote single-tip arc to its two antipodal geodesic endpoints so directional priors
+        # (time, potency, velocity) orient and test it through the exact same calibrated path.
+        tips = [tips[0], int(np.argmax(D_geo[tips[0]]))]
 
-    def _split_1d(vals: np.ndarray) -> tuple[list[int], list[int], bool]:
+    def _split_1d(vals: np.ndarray) -> tuple[list[int], list[int]]:
         order = np.argsort(vals)
         sv = vals[order]
-        sse1 = float(np.sum((sv - sv.mean()) ** 2)) + 1e-12
         best_sse2, best_k = np.inf, 1
         for k in range(1, len(sv)):
             s2 = float(np.sum((sv[:k] - sv[:k].mean()) ** 2) + np.sum((sv[k:] - sv[k:].mean()) ** 2))
             if s2 < best_sse2:
                 best_sse2, best_k = s2, k
-        return [tips[i] for i in order[:best_k]], [tips[i] for i in order[best_k:]], bool(sse1 > 1e-11 and best_sse2 < 0.5 * sse1)
+        return [tips[i] for i in order[:best_k]], [tips[i] for i in order[best_k:]]
 
     if t_mean_lm is not None:
-        return _split_1d((P1 @ t_mean_lm)[tips])
+        t_sm = P1 @ t_mean_lm
+        rts, snk = _split_1d(t_sm[tips])
+        ok_t = _test_directional_trend_calibrated(
+            D_geo, rts, snk, t_sm,
+            time_cell_cnt, time_cell_sum, time_cell_sq, expect_decreasing=False, n_comps=n_comps,
+        )
+        return rts, snk, ok_t
     if omega_ext is not None and np.max(np.abs(omega_ext)) > 1e-6:
-        div = (P1 @ omega_ext.sum(axis=1))[tips]
+        div_all = P1 @ omega_ext.sum(axis=1)
+        div = div_all[tips]
         rts = [tips[i] for i in range(len(tips)) if div[i] > 0]
         snk = [tips[i] for i in range(len(tips)) if div[i] <= 0]
         if rts and snk:
-            return rts, snk, True
+            ok_v = _test_directional_trend_calibrated(
+                D_geo, rts, snk, div_all, expect_decreasing=True, n_comps=n_comps,
+            )
+            return rts, snk, ok_v
     if potency_lm is not None:
         pot_sm = P1 @ potency_lm
-        snk, rts, ok = _split_1d(pot_sm[tips])
+        snk, rts = _split_1d(pot_sm[tips])
         # Monotone-invariant physical root condition: a tip strictly below the global manifold
-        # median potency cannot be a pluripotent source whenever another tip sits above the median
-        # (prevents extreme low-entropy outlier lineages from pulling differentiated tips into roots
-        # without compressing upper-tail separation or distorting unequal branch masses).
+        # median potency cannot be a pluripotent source whenever another tip sits above the median.
         med_all = float(np.median(pot_sm))
         hi_rts = [t for t in rts if pot_sm[t] >= med_all]
         if hi_rts and len(hi_rts) < len(rts):
             lo_rts = [t for t in rts if pot_sm[t] < med_all]
             rts = hi_rts
             snk = snk + lo_rts
-        return rts, snk, ok
+        ok_p = _test_directional_trend_calibrated(
+            D_geo, rts, snk, pot_sm, pot_cell_cnt, pot_cell_sum, pot_cell_sq,
+            expect_decreasing=True, n_comps=n_comps,
+        )
+        return rts, snk, ok_p
     return [tips[0]], tips[1:], False
 
 
@@ -236,6 +345,7 @@ def solve_tpt_and_pseudotime(
     t_mean_lm: Optional[np.ndarray] = None,
     D_cost_geo: Optional[np.ndarray] = None,
     op_local: Optional[dict] = None,
+    branch_offset: int = 0,
 ) -> dict:
     """
     Unified Non-Equilibrium Transition Path Theory (TPT) forward committors with
@@ -288,11 +398,12 @@ def solve_tpt_and_pseudotime(
             for k, c in enumerate(sink_cores):
                 fate_probs[c, k] = 1.0
         else:
-            Q_ff = sp.csr_matrix(-Q[np.ix_(free, free)] + 1e-12 * np.eye(len(free)))
+            Q_ff = sp.csc_matrix(-Q[np.ix_(free, free)] + 1e-12 * np.eye(len(free)))
+            lu_ff = splu(Q_ff)
             for k, c in enumerate(sink_cores):
                 fate_probs[c, k] = 1.0
                 rhs = Q[np.ix_(free, np.where(c)[0])].sum(axis=1)
-                fate_probs[free, k] = np.clip(spsolve(Q_ff, rhs), 0.0, 1.0)
+                fate_probs[free, k] = np.clip(lu_ff.solve(rhs), 0.0, 1.0)
         rs = fate_probs.sum(axis=1, keepdims=True)
         fate_probs = np.divide(fate_probs, rs, out=np.full_like(fate_probs, 1.0 / K), where=rs > 1e-12)
 
@@ -389,7 +500,7 @@ def solve_tpt_and_pseudotime(
         top_k = np.argmax(fate_probs, axis=1)
         top_p = np.max(fate_probs, axis=1)
         commit_thr = 0.5 * (1.0 + 1.0 / K)
-        branch_lm = np.where(top_p >= commit_thr, top_k + 1, 0)
+        branch_lm = np.where(top_p >= commit_thr, branch_offset + top_k + 1, 0)
 
     return {
         "fate_probs": fate_probs, "fate_entropy": fate_entropy,

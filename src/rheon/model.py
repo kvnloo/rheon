@@ -1,6 +1,6 @@
 """
 Main Rheon estimator: unified splicing-free trajectory, cycle, and cell-fate inference
-with zero tuning knobs and exact zero-drift streaming transform().
+with zero tuning knobs and exact zero-drift streaming transform() for Rheon v0.5.0.
 """
 from __future__ import annotations
 from typing import Optional, Union
@@ -13,6 +13,7 @@ from .geometry import (
     test_component_static_null,
     nystrom_lift_streaming,
     _project_linear_streaming,
+    _read_rows_dense,
 )
 from .topology import weighted_rips_h1
 from .transport import (
@@ -34,15 +35,78 @@ from .drivers import (
 )
 
 
-def _stationary_dist(P: np.ndarray, pi_init: np.ndarray, tol: float = 1e-9, max_iter: int = 500) -> np.ndarray:
+def _stationary_dist(P: np.ndarray, pi_init: np.ndarray, tol: float = 1e-9, max_iter: int = 500) -> tuple[np.ndarray, bool]:
     pi = pi_init.copy()
     for _ in range(max_iter):
         pi_new = pi @ P
         pi_new /= (pi_new.sum() + 1e-30)
         if float(np.max(np.abs(pi_new - pi))) < tol:
-            return pi_new
+            return pi_new, True
         pi = pi_new
-    return pi
+    return pi, False
+
+
+def _validate_matrix_streaming(X, name: str = "X", expected_cols: Optional[int] = None, min_rows: int = 1) -> tuple[int, int]:
+    """Chunked shape, real-valued, and finiteness validation supporting dense, scipy.sparse, and backed h5py matrices."""
+    if not hasattr(X, "shape") or not hasattr(X, "ndim"):
+        X = np.asarray(X)
+    if getattr(X, "ndim", 0) != 2 or X.shape[0] < min_rows or X.shape[1] < 1:
+        if expected_cols is not None:
+            raise ValueError(f"Expected {name} of shape (N, {expected_cols}), got {getattr(X, 'shape', None)}.")
+        raise ValueError(f"Expected 2D array {name} with at least {min_rows} cells and 1 feature, got shape {getattr(X, 'shape', None)}.")
+    N, D = int(X.shape[0]), int(X.shape[1])
+    if expected_cols is not None and D != expected_cols:
+        raise ValueError(f"Expected {name} of shape (N_new, {expected_cols}), got {X.shape}.")
+    dtype = getattr(X, "dtype", None)
+    if dtype is not None and np.issubdtype(dtype, np.complexfloating):
+        raise ValueError(f"Input {name} must be real-valued, not complex.")
+    chunk = 65536
+    for s0 in range(0, N, chunk):
+        s1 = min(N, s0 + chunk)
+        blk = X[s0:s1]
+        if sp.issparse(blk):
+            if np.iscomplexobj(blk.data):
+                raise ValueError(f"Input {name} must be real-valued, not complex.")
+            if not np.all(np.isfinite(blk.data)):
+                raise ValueError(f"Input {name} must contain only finite values (no NaN or Inf).")
+        else:
+            arr = np.asarray(blk)
+            if np.iscomplexobj(arr):
+                raise ValueError(f"Input {name} must be real-valued, not complex.")
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"Input {name} must contain only finite values (no NaN or Inf).")
+    return N, D
+
+
+def _streaming_time_flux_r2(X_den: np.ndarray, cell_c: np.ndarray, t_vals: np.ndarray) -> float:
+    """
+    Exact chunked normal-equations R^2 for Schwarz BIC time-flux test in O(r^2) memory
+    (eliminating full-N_c float64 dense copies and full-N_c SVD on 10M-100M cell components).
+    """
+    n_ft = len(cell_c)
+    r = X_den.shape[1]
+    t_mean = float(np.mean(t_vals))
+    x_mean = np.zeros(r, dtype=np.float64)
+    chunk = 65536
+    for s0 in range(0, n_ft, chunk):
+        s1 = min(n_ft, s0 + chunk)
+        x_mean += np.asarray(X_den[cell_c[s0:s1]], dtype=np.float64).sum(axis=0)
+    x_mean /= float(n_ft)
+
+    XtX = np.zeros((r, r), dtype=np.float64)
+    Xtt = np.zeros(r, dtype=np.float64)
+    ss_tot = 0.0
+    for s0 in range(0, n_ft, chunk):
+        s1 = min(n_ft, s0 + chunk)
+        xb = np.asarray(X_den[cell_c[s0:s1]], dtype=np.float64) - x_mean[None, :]
+        tb = t_vals[s0:s1] - t_mean
+        XtX += xb.T @ xb
+        Xtt += xb.T @ tb
+        ss_tot += float(np.dot(tb, tb))
+    ss_tot += 1e-30
+    coef, _, _, _ = np.linalg.lstsq(XtX, Xtt, rcond=None)
+    ss_reg = float(np.dot(coef, Xtt))
+    return max(0.0, min(1.0 - 1e-12, ss_reg / ss_tot))
 
 
 def _hodge_harmonic_vs_gradient(
@@ -64,10 +128,8 @@ def _hodge_harmonic_vs_gradient(
     if n_e == 0:
         return 0.0, 1.0
     j_e = np.array([J_net[sub_i[u], sub_i[v]] for u, v in zip(eu, ev)], dtype=np.float64)
-    # Exact projection onto the 1D harmonic cocycle subspace
     eta_norm2 = float(np.dot(eta, eta)) + 1e-30
     e_harm = float(np.dot(j_e, eta) ** 2) / eta_norm2
-    # Exact projection onto the gradient subspace im(d_0)
     Ms = len(sub_i)
     rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
     cols = np.concatenate([eu, ev])
@@ -99,24 +161,18 @@ class Rheon:
 
     def fit(
         self,
-        X: np.ndarray,
+        X,
         time_labels: Optional[np.ndarray] = None,
         root: Optional[Union[int, np.ndarray]] = None,
         potency_prior: Optional[np.ndarray] = None,
         velocity_prior: Optional[np.ndarray] = None,
-        counts: Optional[Union[np.ndarray, sp.spmatrix]] = None,
+        counts=None,
     ) -> "Rheon":
-        """Fit Rheon on an (N, D) biological manifold embedding."""
-        if sp.issparse(X):
-            X = X.toarray()
-        X = np.asarray(X)
-        if X.ndim != 2 or X.shape[0] < 4 or X.shape[1] < 1:
-            raise ValueError(f"Expected 2D array X with at least 4 cells and 1 feature, got shape {X.shape}.")
-        if np.iscomplexobj(X):
-            raise ValueError("Input X must be real-valued, not complex.")
-        if not np.all(np.isfinite(X)):
-            raise ValueError("Input X must contain only finite values (no NaN or Inf).")
-        N, D = X.shape
+        """Fit Rheon on an (N, D) biological manifold embedding (dense, scipy.sparse, or backed h5py)."""
+        if not sp.issparse(X) and not hasattr(X, "chunks"):
+            X = np.asarray(X)
+        N, D = _validate_matrix_streaming(X, name="X", min_rows=4)
+
         if root is not None:
             if isinstance(root, (bool, np.bool_)):
                 raise ValueError("root must be an integer cell index or boolean mask of length N, not a scalar bool.")
@@ -138,11 +194,13 @@ class Rheon:
             if pp.shape != (N,) or not np.all(np.isfinite(pp)):
                 raise ValueError(f"potency_prior must have shape ({N},) with finite values.")
         if velocity_prior is not None:
-            vp_arr = np.asarray(velocity_prior, dtype=np.float64)
-            if vp_arr.shape != (N, D) or not np.all(np.isfinite(vp_arr)):
+            if not sp.issparse(velocity_prior) and not hasattr(velocity_prior, "chunks"):
+                velocity_prior = np.asarray(velocity_prior, dtype=np.float64)
+            _validate_matrix_streaming(velocity_prior, name="velocity_prior", expected_cols=D, min_rows=N)
+            if velocity_prior.shape[0] != N:
                 raise ValueError(f"velocity_prior must have shape ({N}, {D}) with finite values.")
         if counts is not None:
-            if not sp.issparse(counts):
+            if not sp.issparse(counts) and not hasattr(counts, "chunks"):
                 counts = np.asarray(counts)
             if getattr(counts, "ndim", 0) != 2 or counts.shape[0] != N:
                 raise ValueError(f"counts must be a 2D matrix with N={N} rows.")
@@ -180,6 +238,7 @@ class Rheon:
         self.terminals_lm_ = []
         self.vel_prior_weight_ = 0.0
         self.n_cycles_ = 0
+        self.converged_ = {"sinkhorn": True, "stationary": True}
 
         has_time = (sub["rhos"] is not None) and (len(sub["uniq_t"]) >= 2)
         explicit_pot_lm = sub["potency_lm"] if potency_prior is not None else None
@@ -196,10 +255,9 @@ class Rheon:
                 float(np.median(sub["d_loc_a"])),
             )
             self.growth_lm_ = wfr["growth_lm"]
+            self.converged_["sinkhorn"] = bool(wfr.get("converged", True))
 
-        # Build the single unified component list: on multi-timepoint data, components linked by
-        # active WFR transport across time slices are united into one longitudinal component, while
-        # isolated static clusters or far-away cells remain separate and run the exact same tests!
+        # Unite disconnected components linked by active WFR transport across time slices
         comp_list = list(sub["components"])
         if has_time and wfr is not None and len(comp_list) > 1:
             from scipy.sparse.csgraph import connected_components as _cc
@@ -212,7 +270,6 @@ class Rheon:
                 for j_c in range(i_c + 1, n_cl):
                     lj = comp_list[j_c]["lm_idx"]
                     mj = float(sub["mass"][lj].sum()) + 1e-12
-                    # Connect two components iff WFR transports >= 10% of the smaller component's mass between them
                     cross_flow = float(Pi_sym[np.ix_(li, lj)].sum())
                     dt_comp = abs(float(np.mean(wfr["t_mean_lm"][li])) - float(np.mean(wfr["t_mean_lm"][lj])))
                     if dt_comp > 1e-6 and cross_flow >= 0.10 * min(mi, mj):
@@ -275,7 +332,9 @@ class Rheon:
                     })
                 comp_list = merged
 
+        n_comps_tot = max(1, len(comp_list))
         fate_blocks = []
+        fate_offset = 0
         for comp in comp_list:
             lm_c = comp["lm_idx"]
             cell_c = comp["cell_idx"]
@@ -291,7 +350,8 @@ class Rheon:
                 })
                 continue
 
-            n_b_bonf = 20 * max(1, len(comp_list)) - 1
+            # Exact Bonferroni FWER <= 0.05 across all K components (with exact early exit in weighted_rips_h1)
+            n_b_bonf = 20 * max(1, n_comps_tot) - 1
             h1 = weighted_rips_h1(Zc, Dc, comp["eps_c"], comp["d_c"], seed=self.random_state + comp["cid"], n_null_draws=n_b_bonf)
 
             comp_has_flux = False
@@ -299,20 +359,13 @@ class Rheon:
             t_mean_c = None
             if has_time and wfr is not None and time_labels is not None:
                 t_mean_c = wfr["t_mean_lm"][lm_c]
-                # Exact Schwarz BIC F-test: does time_labels explain spatial variance inside this component?
-                # (Replaces np.ptp > 1e-6 so static clusters sampled across multiple timepoints are NOT falsely given flux!)
+                # Exact O(r^2) streaming Schwarz BIC F-test (zero full-N_c dense copy / SVD!)
                 tl_c = np.asarray(time_labels, dtype=np.float64)[cell_c]
                 fin_t = np.isfinite(tl_c)
-                if fin_t.sum() >= 6 and float(np.var(tl_c[fin_t])) > 1e-12:
-                    t_v = tl_c[fin_t] - float(np.mean(tl_c[fin_t]))
-                    Xc_d = np.asarray(sub["X_den"][cell_c[fin_t]], dtype=np.float64)
-                    Xc_d = Xc_d - Xc_d.mean(axis=0, keepdims=True)
-                    coef, _, _, _ = np.linalg.lstsq(Xc_d, t_v, rcond=None)
-                    ss_tot = float(np.dot(t_v, t_v)) + 1e-30
-                    ss_res = float(np.sum((t_v - Xc_d @ coef) ** 2))
-                    r2_t = max(0.0, min(1.0 - 1e-12, 1.0 - ss_res / ss_tot))
+                if int(fin_t.sum()) >= 6 and float(np.var(tl_c[fin_t])) > 1e-12:
+                    r2_t = _streaming_time_flux_r2(sub["X_den"], cell_c[fin_t], tl_c[fin_t])
                     n_ft = float(fin_t.sum())
-                    r_dim = float(Xc_d.shape[1])
+                    r_dim = float(sub["X_den"].shape[1])
                     if -n_ft * float(np.log(1.0 - r2_t)) > r_dim * float(np.log(n_ft)):
                         comp_has_flux = True
                         omega_c = wfr["omega"][np.ix_(lm_c, lm_c)]
@@ -329,9 +382,9 @@ class Rheon:
 
             if len(cell_c) > 16384:
                 _rng_st = np.random.default_rng(self.random_state + comp["cid"])
-                _X_st = X[_rng_st.choice(cell_c, size=16384, replace=False)]
+                _X_st = _read_rows_dense(X, _rng_st.choice(cell_c, size=16384, replace=False), dtype=np.float64)
             else:
-                _X_st = X[cell_c]
+                _X_st = _read_rows_dense(X, cell_c, dtype=np.float64)
 
             has_explicit_root_c = False
             if root is not None:
@@ -366,11 +419,13 @@ class Rheon:
             if has_time and comp_has_flux and wfr is not None:
                 P_fwd_c = wfr["P_fwd"][np.ix_(lm_c, lm_c)]
                 P_c = P_fwd_c / np.maximum(P_fwd_c.sum(axis=1, keepdims=True), 1e-30)
-                pi_c = _stationary_dist(P_c, pi_c)
+                pi_c, st_conv = _stationary_dist(P_c, pi_c)
+                self.converged_["stationary"] = self.converged_["stationary"] and st_conv
             elif omega_c is not None:
                 P_c = P_c * np.exp(np.clip(0.5 * omega_c, -6.0, 6.0))
                 P_c /= np.maximum(P_c.sum(axis=1, keepdims=True), 1e-30)
-                pi_c = _stationary_dist(P_c, pi_c)
+                pi_c, st_conv = _stationary_dist(P_c, pi_c)
+                self.converged_["stationary"] = self.converged_["stationary"] and st_conv
 
             has_h1 = h1["n_cycles"] > 0
             # Exact zero-constant Hodge harmonic-vs-gradient energy test (separates convergent diamonds from cycles!)
@@ -426,8 +481,6 @@ class Rheon:
             prom_c = vp["prominence"]
 
             def _exclude_root_tips(r_lm: int) -> list[int]:
-                # Exclude tip ONLY if r_lm sits within 3 local diffusion lengths OR strictly inside that
-                # tip's Morse superlevel cap (above its saddle: h_refl[r_lm] >= h_refl[t] - prom[t])!
                 r_owner = int(tip_basin_c[r_lm])
                 kept = []
                 for t in vp["tips"]:
@@ -445,8 +498,21 @@ class Rheon:
                 sinks = _exclude_root_tips(explicit_root_lm)
                 orient_ok = True
             elif has_time and comp_has_flux and not has_h1 and wfr is not None:
-                rhos_c = wfr["rhos"][:, lm_c]
-                rhos_c = rhos_c / np.maximum(rhos_c.sum(axis=1, keepdims=True), 1e-15)
+                # Active-timeslice slicing for staggered multi-component timecourses
+                tl_use = sub["tl_binned"] if sub.get("tl_binned") is not None else np.asarray(time_labels, dtype=np.float64)
+                tl_c_act = tl_use[cell_c]
+                fin_tl_c = tl_c_act[np.isfinite(tl_c_act)]
+                uniq_t_all = wfr["uniq_t"]
+                active_t_mask = np.isin(uniq_t_all, np.unique(fin_tl_c)) if len(fin_tl_c) > 0 else np.ones(len(uniq_t_all), dtype=bool)
+                if int(np.sum(active_t_mask)) < 2:
+                    active_t_mask = np.ones(len(uniq_t_all), dtype=bool)
+                rhos_c = wfr["rhos"][np.ix_(active_t_mask, lm_c)]
+                row_sums_c = rhos_c.sum(axis=1, keepdims=True)
+                valid_rows = row_sums_c[:, 0] > 1e-12
+                if int(np.sum(valid_rows)) >= 2:
+                    rhos_c = rhos_c[valid_rows] / row_sums_c[valid_rows]
+                else:
+                    rhos_c = rhos_c / np.maximum(row_sums_c, 1e-15)
                 delta_lms_c = float((1.0 / np.pi) * np.sqrt(2.0 * comp["d_c"] / max(comp["mu1"], 1e-6)))
                 roots, sinks = find_timecourse_roots_and_sinks(rhos_c, Dc, comp["eps_c"], delta_lms=delta_lms_c)
                 orient_ok = True
@@ -454,13 +520,20 @@ class Rheon:
                 pot_use = explicit_pot_lm[lm_c] if explicit_pot_lm is not None else (
                     None if shannon_pot_lm is None else shannon_pot_lm[lm_c]
                 )
+                p_cnt = sub["pot_cell_cnt"][lm_c] if sub.get("pot_cell_cnt") is not None else None
+                p_sum = sub["pot_cell_sum"][lm_c] if sub.get("pot_cell_sum") is not None else None
+                p_sq = sub["pot_cell_sq"][lm_c] if sub.get("pot_cell_sq") is not None else None
+                t_cnt = sub["time_cell_cnt"][lm_c] if (t_mean_c is not None and sub.get("time_cell_cnt") is not None) else None
+                t_sum = sub["time_cell_sum"][lm_c] if (t_mean_c is not None and sub.get("time_cell_sum") is not None) else None
+                t_sq = sub["time_cell_sq"][lm_c] if (t_mean_c is not None and sub.get("time_cell_sq") is not None) else None
                 roots, sinks, orient_ok = partition_tips_by_prior(
                     vp["tips"], D_geo_c, op_one["P"], has_h1, core_mask,
                     t_mean_lm=t_mean_c, potency_lm=pot_use, omega_ext=omega_c,
+                    pot_cell_cnt=p_cnt, pot_cell_sum=p_sum, pot_cell_sq=p_sq,
+                    time_cell_cnt=t_cnt, time_cell_sum=t_sum, time_cell_sq=t_sq,
+                    n_comps=n_comps_tot,
                 )
             else:
-                # Single unified unrooted origin: 2-step smoothed Coifman-Lafon diffusion-tensor rank
-                # (zero len(tips)>=3 or d_c>2.5 branch swap!)
                 hub = vp["tensor_origin"]
                 roots = [hub]
                 sinks = _exclude_root_tips(hub)
@@ -471,7 +544,9 @@ class Rheon:
                 t_mean_lm=t_mean_c if (has_time and comp_has_flux) else None,
                 D_cost_geo=wfr["D_geo"][np.ix_(lm_c, lm_c)] if (has_time and comp_has_flux and wfr is not None) else None,
                 op_local=op_one,
+                branch_offset=fate_offset,
             )
+            fate_offset += tpt["fate_probs"].shape[1]
             self.phi_lm_[lm_c] = tpt["pseudotime"]
             self.entropy_lm_[lm_c] = tpt["fate_entropy"]
             self.vel_lm_den_[lm_c] = tpt["velocity_lm"]
@@ -536,6 +611,8 @@ class Rheon:
         self.growth_rate_ = lifted["growth_rate"]
         self.velocity_ = lifted["velocity"]
         self.is_static_ = lifted["is_static_prob"] > 0.5
+        # Strictly zero velocity on static cells in both fit() and transform()
+        self.velocity_[self.is_static_] = 0.0
         self.branch_labels_ = self.branch_lm_[sub["argmax_lm"]]
         self.abstained_ = bool(np.all(self.is_static_))
         self.roots_ = np.array([sub["lm_idx"][r] for r in self.roots_lm_], dtype=int)
@@ -543,7 +620,6 @@ class Rheon:
         self.n_roots_ = len(self.roots_)
         self.n_terminals_ = len(self.terminals_)
         self.n_fates_ = total_fates
-        # Branchpoints: uncommitted landmarks with peak fate entropy in multi-fate components
         self.branchpoints_ = np.array([], dtype=int)
         if total_fates >= 2:
             ent_max = float(np.nanmax(self.entropy_lm_)) if len(self.entropy_lm_) > 0 else 0.0
@@ -555,7 +631,7 @@ class Rheon:
         return self
 
     def summary(self) -> dict:
-        """Return a compact topology and regime summary dictionary."""
+        """Return a compact topology, convergence, and regime summary dictionary."""
         if not self.is_fitted_:
             raise RuntimeError("Call fit() before summary().")
         return {
@@ -568,25 +644,20 @@ class Rheon:
             "n_fates": int(self.n_fates_),
             "abstained": bool(self.abstained_),
             "static_fraction": float(np.mean(self.is_static_)),
+            "converged": dict(self.converged_),
             "components": list(self.components_),
         }
 
-    def transform(self, X_new: np.ndarray) -> dict:
+    def transform(self, X_new) -> dict:
         """
         Streaming O(N_new * M) out-of-sample Nystrom pushforward (zero refit drift)
-        with finite-sample conformal in-distribution p-value p_id.
+        with leave-self-out finite-sample conformal in-distribution p-value p_id.
         """
         if not self.is_fitted_:
             raise RuntimeError("Call fit() before transform().")
-        if sp.issparse(X_new):
-            X_new = X_new.toarray()
-        X_new = np.asarray(X_new)
-        if X_new.ndim != 2 or X_new.shape[1] != self.sub_["D"]:
-            raise ValueError(f"Expected X_new of shape (N_new, {self.sub_['D']}), got {X_new.shape}.")
-        if np.iscomplexobj(X_new):
-            raise ValueError("Input X_new must be real-valued, not complex.")
-        if not np.all(np.isfinite(X_new)):
-            raise ValueError("Input X_new must contain only finite values (no NaN or Inf).")
+        if not sp.issparse(X_new) and not hasattr(X_new, "chunks"):
+            X_new = np.asarray(X_new)
+        N_new, _ = _validate_matrix_streaming(X_new, name="X_new", expected_cols=self.sub_["D"], min_rows=1)
 
         gd = self.sub_["gd"]
         rms = float(gd["rms_scale"])
@@ -597,7 +668,7 @@ class Rheon:
             proj = np.eye(self.sub_["D"]) / rms
             X_den_new = _project_linear_streaming(X_new, gd["mean"], proj, device=self.sub_["device"])
         else:
-            X_den_new = np.zeros((X_new.shape[0], 1), dtype=np.float64)
+            X_den_new = np.zeros((N_new, 1), dtype=np.float64)
 
         lifted = nystrom_lift_streaming(
             X_den_new, self.sub_["Z"], self.sub_["eps_a"],
@@ -619,27 +690,37 @@ class Rheon:
         ranks = np.searchsorted(z_ref, z_new, side="right")
         p_id = (1.0 + ranks) / (float(len(z_ref)) + 1.0)
         branch_new = self.branch_lm_[lifted["argmax_lm"]]
+        is_static_new = lifted["is_static_prob"] > 0.5
+        vel_new = lifted["velocity"]
+        vel_new[is_static_new] = 0.0
 
         return {
             "pseudotime": lifted["pseudotime"],
-            "cyclic_phase": lifted.get("cyclic_phase", np.full(len(X_new), np.nan, dtype=np.float64)),
+            "cyclic_phase": lifted.get("cyclic_phase", np.full(N_new, np.nan, dtype=np.float64)),
             "fate_probs": lifted["fate_probs"],
             "fate_entropy": lifted["fate_entropy"],
             "growth_rate": lifted["growth_rate"],
-            "velocity": lifted["velocity"],
-            "is_static": lifted["is_static_prob"] > 0.5,
+            "velocity": vel_new,
+            "is_static": is_static_new,
             "branch_labels": branch_new,
             "p_id": p_id,
         }
 
     def driver_genes(
         self,
-        expr: Union[np.ndarray, sp.spmatrix],
+        expr,
         gene_names: Optional[list[str]] = None,
         top_n: int = 20,
     ) -> dict:
-        """Identify early bifurcation-switch driver genes via decision-zone trend subtraction."""
+        """Identify early bifurcation-switch driver genes with decision-zone trend subtraction, p-values, and BH-FDR."""
         if not self.is_fitted_:
             raise RuntimeError("Call fit() before driver_genes().")
-        scores = score_switch_genes(expr, self.sub_["argmax_lm"], self.phi_lm_, self.fate_lm_)
-        return {"scores": scores, "top_genes": rank_driver_genes(scores, gene_names=gene_names, top_n=top_n)}
+        scores, pvals, qvals = score_switch_genes(
+            expr, self.sub_["argmax_lm"], self.phi_lm_, self.fate_lm_, return_stats=True,
+        )
+        return {
+            "scores": scores,
+            "p_values": pvals,
+            "q_values": qvals,
+            "top_genes": rank_driver_genes(scores, gene_names=gene_names, top_n=top_n),
+        }

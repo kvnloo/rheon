@@ -4,6 +4,7 @@ Drop-in AnnData integration and distortion-free 2D embedding velocity projection
 from __future__ import annotations
 from typing import Optional
 import numpy as np
+import scipy.sparse as sp
 
 from .model import Rheon
 from .geometry import nystrom_lift_streaming
@@ -72,10 +73,19 @@ def embed_anndata(
     ad = adata.copy() if copy else adata
 
     if use_rep in ad.obsm:
-        X = np.asarray(ad.obsm[use_rep])
+        X = ad.obsm[use_rep]
+        if not sp.issparse(X) and not hasattr(X, "chunks"):
+            X = np.asarray(X)
     else:
+        if getattr(ad, "isbacked", False):
+            raise ValueError(
+                f"Representation {use_rep!r} not found in backed AnnData.obsm; "
+                "pass an existing embedding key via use_rep (e.g. 'X_pca') or load into memory."
+            )
         import scanpy as sc
-        ad_tmp = ad.copy()
+        import anndata as _anndata
+        # Build a lightweight view-free AnnData holding ONLY X (never cloning all layers/obsm!)
+        ad_tmp = _anndata.AnnData(X=ad.X.copy())
         sc.pp.normalize_total(ad_tmp, target_sum=1e4)
         sc.pp.log1p(ad_tmp)
         n_hvg = min(2000, ad_tmp.n_vars)
@@ -115,6 +125,9 @@ def embed_anndata(
         counts=counts,
         root=root_arg,
     )
+
+    if getattr(ad, "isbacked", False) and getattr(ad.file, "_filemode", "r") == "r":
+        return ad, model
 
     ad.obs["rheon_pseudotime"] = model.pseudotime_
     ad.obs["rheon_cyclic_phase"] = model.cyclic_phase_

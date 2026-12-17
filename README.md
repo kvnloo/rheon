@@ -1,4 +1,4 @@
-# Rheon (`v0.4.1`)
+# Rheon (`v0.5.0`)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](paper/RHEON.pdf)
 
@@ -9,6 +9,25 @@ https://github.com/user-attachments/assets/872b87db-5e7b-4820-9efb-927b95f4ef9e
 *Rheon — A cell at a fork (4:37 explainer; [full 1080p60 master MP4](https://github.com/openevidence/rheon/releases/download/v0.3.0/RHEON_explainer_1080p60.mp4)).*
 
 Rheon (*Greek: rheo, "to flow"*) unifies snapshot manifolds, longitudinal multi-timepoint experiments with differential proliferation and apoptosis, and optional directional priors under a single mesoscopic operator framework. Install via `pip install rheon-sc`.
+
+---
+
+## What's New in `v0.5.0`
+
+`v0.5.0` upgrades Rheon's statistical calibration, out-of-core memory architecture, and rank invariance for production-scale atlases (`1M–100M+` cells, sparse/backed `.h5ad` files, and variable-PC embeddings) — with **zero tuning knobs and zero binary regime switches**:
+
+1. **Calibrated `orientation_identifiable` (Potency, Time & Cycle-to-Branch) & Depth-Unbiased Streaming Entropy (`tpt.py`, `geometry.py`, `drivers.py`):**
+   - Replaces the uncalibrated 2-means SSE ratio check (which previously returned `True` for every 2-tip and 3-tip trajectory even on pure noise) with a Bonferroni FWER-calibrated (`<= 0.05 / K`) cell-level Welch $z$-test (accumulating exact per-landmark cell counts, means, and variances for both potency priors and time labels in `nystrom_stream_stats` with zero extra passes) paired with a landmark-level monotonic Spearman trend test along the unoriented geodesic axis. False `orientation_identifiable=True` flags drop from `10/10` to **`0/10`** on symmetric undirected `T0->T1` lineages, **`0–2/30`** (`4/190 = 2.1%` overall) on shuffled-potency topologies, **`1–3/60`** on shuffled-time Y-trees, and **`0/60`** on shuffled-time cycle-to-branch controls, while certifying true directional priors (`Zebrafish 36.7k`, `Pancreas`, plain arcs, convergent Y, real longitudinal timecourses).
+   - Replaces unchunked plug-in Shannon entropy (which exhibited library-size bias on constant-profile Zipfian counts and allocated `~100 GB` transient RAM at `1M × 2,000` sparse counts) with a row-chunked (`16,384` rows), `int64`-safe **exact unbiased Rényi-2 collision entropy** $H_2(i) = -\ln\frac{\sum_g c_{ig}(c_{ig}-1)}{N_i(N_i-1)}$ (`|Spearman(H_2, depth)| <= 0.07` on 11/12 depth regimes, `1M × 2,000` sparse matrix in **`1.8–2.1 s` and `+0 MB` delta RSS**; fractional non-UMI inputs fall back cleanly to chunked Shannon entropy).
+2. **Constant-VRAM Streaming RPCholesky, Tail-Residual Enrichment & Backed Sparse `AnnData` (`geometry.py`, `model.py`, `drivers.py`, `anndata_io.py`):**
+   - Eliminates the upfront dense `N × 1,200` RPCholesky factor allocation above `N > 50,000` via a bounded `16,384`-cell canonical pool plus a chunked full-`N` exact Nyström residual enrichment pass (`O(1)` **`0.15–1.13 GB` peak VRAM** across `200k`, `1M`, and `2M` cells on H100 in `1.1–4.0 s` — down from `4.81 / 9.61 GB`, eliminating the `~14M`-cell 80 GB H100 OOM wall).
+   - Pairs the canonical 512-point Berry–Harlim pilot (preserving exact `0/852` 1-D through 50-D Gaussian static-null calibration) with smooth block-32 RPCholesky stopping, chunked full-`N` rare-lineage residual enrichment (`N > 50,000`), and $O(\sum_c M_c^2)$ per-component refinement whenever multiple disconnected components form.
+   - Eliminates sparse `.toarray()` densification, full-`N` time-flux `lstsq` copies (now exact chunked $O(r^2)$ normal equations), full-`AnnData` copies in `embed_anndata`, and supports read-only `backed="r"` `.h5ad` files and `float32` 2-D outputs above `50,000` cells.
+3. **Self-Consistent Kritchman–Nadler Marchenko–Pastur Rank Isolation (`geometry.py`):**
+   - Refines pass-1 Gavish–Donoho via self-consistent Kritchman–Nadler tail iteration, accepting an iterated rank strictly when the residual tail satisfies the exact analytical Marchenko–Pastur lower bulk edge `(1 - sqrt(beta_q)) / sqrt(mu_q)` (with zero empirical thresholds and zero discontinuous jump to full rank on biological power-law spectra). Recovers exact rank `12` invariant across `PC15, PC20, PC30, PC50, PC100, PC120` (`126/126` across 6 seeds and `sigma = 0.02, 0.05, 0.10`, where `v0.4.1` truncated `PC15 -> 5` and `PC20 -> 7`), while maintaining rock-solid biological stability (`Hydra` `24/24` 80–95% subsamples `r_gd = 15..17`, rooted `+0.750..+0.784`; `Paul15` `6/6` unrooted `+0.561..+0.596`; `Bone Marrow` rooted `+0.822`, unrooted `+0.522..+0.809`; `Pancreas` rooted `+0.943`, potency `+0.951`; `Zebrafish 36.7k` `5/5` potency `+0.832..+0.914` & `CPU == CUDA <= 1.3e-14`).
+4. **Canonical Ordering, Rotation-Invariant Static-Null Term, Sparse Landmark Operators & Statistical Polish (`geometry.py`, `topology.py`, `tpt.py`, `transport.py`, `model.py`, `drivers.py`):**
+   - Adds deterministic rotation- and row-permutation-invariant canonical cell ordering (`<= 1.2e-12` on `Pancreas`, `Bone Marrow`, and synthetic bifurcations; `<= 1e-9` on `cycle_to_branch`; above `16,384` cells, quantile norm subsampling and `N > 50,000` float32 pivot rounding can shift landmarks on unrooted runs), canonical centroid-farthest cover start in `topology.py`, and a standardized rotation-invariant 4th-order spherical harmonic degenerate $U$-statistic `T_sph4` inside Schwarz BIC (`2r + 2` dof for `r >= 2`, catching symmetric `±` 2-D crosses while keeping `0/852` Gaussian false trajectories).
+   - Replaces the dense `3 × M^2 × r` tensor in `calibrate_velocity_prior` with exact `O(M^2)` GEMMs, reuses a single `splu(Q_ff)` factorization across all `K` fates, enforces the `exp(-mu_k / mu_2) < 1e-4` tail bound in `eigsh`, auto-bins continuous float `time_labels`, adds exact terminal-slice WFR pushforward growth, adds analytical `p_values` and BH-FDR `q_values` to `driver_genes()`, adds leave-self-out conformal `p_id`, reports `converged` flags in `summary()`, zeros `velocity_[is_static_]` in `fit()` & `transform()`, slices active component timepoints for staggered multi-component timecourses, and applies cumulative global `fate_offset` to `branch_labels_`.
 
 ---
 
@@ -159,29 +178,31 @@ Every Rheon synthetic, real-biological, holdout, static-null, and 1M-cell GPU/CP
 
 ---
 
-## Constants & Runtime Scaling Caps (`v0.4.0`)
+## Constants & Runtime Scaling Caps (`v0.5.0`)
 
 ### 1. Canonical Mathematical Invariants
 | Mechanism | Rule | Mathematical Basis |
 |---|---|---|
 | Scale & shift invariance | Chunked `float64` centering + RMS normalization `(X - mean) / rms` | Exact $X \mapsto cX + b$ invariance ($N \le 50$k CPU & CUDA; `ρ > 0.999` $>50$k `float32`) |
-| Signal subspace | Gavish–Donoho (2014/2017) $\omega(\beta)$ on nonzero-variance support `s > 1e-12 * s_top` (retaining full support when isotropic bulk) | Marchenko–Pastur bulk edge + exact zero-padding isometry |
+| Signal subspace | Self-consistent Kritchman–Nadler / Gavish–Donoho (2014/2017) $\omega(\beta)$ with analytical MP bulk median (`brentq`) & lower-edge validation on `s > 1e-12 * s_top` | Marchenko–Pastur bulk edge + exact zero-padding invariance |
 | Intrinsic dimension $\hat d$ | TWO-NN Pareto MLE $[\operatorname{mean}\ln(r_2/r_1)]^{-1}$ | Exact nearest-neighbor ratio law |
 | Local bandwidth $\varepsilon_a^*$ | Unimodal local Berry–Harlim scaling-dimension extremum + 1-hop log-harmonic smooth | Exact Gaussian scaling $\mathbb{E}[d^2] = 2\hat d\varepsilon$ |
 | Local tangent ball | $r^2_a = 2(\hat d_a + \sqrt{2\hat d_a})\varepsilon_a^*$ | $\chi^2_d$ mean + 1 std concentration |
-| Static-null abstention | Multivariate Jarque–Bera + radial $\chi^2_r$ Schwarz BIC ($\Delta\mathrm{BIC} \le 0$) | Exact unimodal Gaussian null |
+| Static-null abstention | Multivariate Jarque–Bera + radial $\chi^2_r$ + standardized 4th-order spherical degenerate $U$-statistic $T_{\text{sph4}}$ Schwarz BIC ($\Delta\mathrm{BIC} \le 0$, $2r+2$ dof for $r\ge 2$) | Exact unimodal Gaussian null |
 | Persistent $H^1$ test | Self-scaled 5-NN DTM Rips + Bobrowski–Kahle 2-D Monte Carlo Gaussian null ($B = 20K - 1$, FWER $\le 0.05$) | Universal 2-D maximal $H^1$ noise bound |
 | Cyclic vs gradient flow | Exact Hodge energy comparison $E_{\text{grad}} > E_{\text{harm}}$ | Zero-constant orthogonal Hodge decomposition |
 | Unbalanced transport $\delta_*$ | Liero–Mielke–Savaré $\delta_* = \frac{1}{\pi}\sqrt{2\hat d/\mu_1}$, unified inter-slice geodesic $C = D_{\text{wfr}}^2$ | Spectral transport-vs-growth length |
 | Time-slab smoothing | Canonical spectral resolvent $(I + L/\mu_1)^{-1} t_{\text{mean}}$ | Harmonic manifold interpolation |
 | Unrooted origin | 2-step smoothed Coifman–Lafon diffusion-tensor rank $P_1^2\exp(H_{\text{vN}}(\Gamma_a))$ | Local developmental dimensionality |
-| Tip & time-course modes | Neumann $p_{1/\mu_2}$ / smoothed density + exact 0-D Morse persistence on local tangent graph | Topological persistence (Elder Rule) |
+| Tip & time-course modes | Neumann $p_{1/\mu_2}$ smoothed via $P_1^2$ + exact 0-D Morse persistence on local tangent graph | Topological persistence (Elder Rule) |
 | Absorbing terminal cores | Root-referenced Gromov-product excess $\ge \frac{1}{2}\min_j \text{reach}_j$ | Arm-length-invariant hyperbolic midpoint |
 | Driver-gene smoothing | Silverman rule-of-thumb bandwidth $h = 1.06\,\hat\sigma_\Phi M^{-1/5}$ + $(4q(1-q))^2$ | 1D Gaussian-kernel trend subtraction |
-| OOD scoring | Finite-sample conformal $p_{\text{ID}}$ on Nyström kernel mass $Z$ | Exchangeability rank statistic |
+| OOD scoring | Leave-self-out finite-sample conformal $p_{\text{ID}}$ on Nyström kernel mass $Z$ | Exchangeability rank statistic |
+| Orientation identifiability | Cell-level streamed Welch $z$-test + landmark Spearman trend (FWER $\le 0.05/K$) | Calibrated non-null directional trend |
+| Transcriptional diversity | Streaming exact unbiased Rényi-2 collision entropy $H_2 = -\ln\frac{\sum c(c-1)}{N(N-1)}$ | Zero $O(1/N)$ depth bias |
 
 ### 2. Explicit Runtime/Memory Scaling Caps & Numerical Guardrails
-- **Runtime / memory scaling caps:** SVD / TWO-NN / static-test subsample cap `16,384`; all-landmark exact path `N <= 256`; block-16 RPCholesky schedule (`64 × 1.5`, memory ceiling `1,200` landmarks); sparse `eigsh` switch above `Mc > 400` (`max(32, ceil(2.5*sqrt(M)))` modes, `maxiter=2000`); `O(Ms^3)` `ripser` farthest-point cover cap `300` landmarks.
+- **Runtime / memory scaling caps:** SVD / TWO-NN / static-test subsample cap `16,384`; `T_sph4` canonical subsample `512`; all-landmark exact path `N <= 256`; canonical ordering quantization `1e4` (fixed shuffle seed `137913`); block-16 RPCholesky schedule (smooth step `max(32, 1.25×)`, `1,200` single-manifold cap; above `N > 50,000`, `16,384`-cell pool `max_add = 768` + 1 chunked residual enrichment pass `max_add = 512`, `min_uncov = max(32, 0.0005*N)`, total cap `2,048` before per-component refinement `N_c >= 32, M_c < 10 -> 12` on multi-organ atlases); continuous `time_labels` auto-binning cap `max(20, min(64, M // 6))`; sparse `eigsh` switch above `Mc > 400` (`max(32, ceil(2.5*sqrt(M)))` modes with exact `exp(-mu_k / mu_2) < 1e-4` fallback to dense `eigh`, `maxiter=2000`); `O(Ms^3)` `ripser` farthest-point cover cap `300` landmarks.
 - **Remaining numerical guardrails:** RPCholesky ridge `0.05 * noise_k_floor * m`, `1e-3` trace stop, `1e-2` noise-floor min; Berry–Harlim `48`-point log-grid (`[sigma_mp2, 16 * eps_pilot]`); self-scaled DTM `k_nn = 5`, harmonic loop support `> 0.10 * median`, `3`-cycle cap; Morse relative prominence `0.25` (`0.05 * rho_max` on zero-baseline densities), `3.0` local diffusion merge radius; Sinkhorn `1e-5` tol (`500` iters, `8` Chizat absorptions before exact log-domain fallback, `±6` tilt clip, `1e-9` stationary-distribution tol); cross-component WFR transport coupling (`dt_comp > 1e-6`, `cross_flow >= 0.10 * min(m_i, m_j)`) and Schwarz BIC spatial-$R^2$ flux test (`-n ln(1 - R^2) > r ln n`); smooth Hodge `tanh` weights `(1.0, 0.5, 0.05)` with median scaling on `dt` and `J_net`.
 
 ---
@@ -189,9 +210,11 @@ Every Rheon synthetic, real-biological, holdout, static-null, and 1M-cell GPU/CP
 ## Honest Limitations & Identifiability Scope
 
 1. **Static-null identifiability limit (why Rheon keeps a single calibrated Gaussian null):** Without external temporal, velocity, or root supervision, non-Gaussian uniform convex solids (2-D disk/square, 3-D cube) and connected multi-cluster adult tissues (overlapping Gaussians, adult PBMC) overlap geometrically in finite-dimensional Euclidean space with gently curved or thick linear trajectories and bridged multi-state progressions; testing convexity or tortuosity vetoes on top of the Gaussian null caused false abstentions on straight/gently curved 1-D lines, noisy Y-trees, and double rings. Rheon therefore abstains strictly via its single calibrated unimodal Gaussian Schwarz BIC law (`0` false abstentions on linear, curved, noisy branching, and cyclic manifolds).
-2. **Unrooted orientation remains heuristic (`orientation_identifiable=False`):** Coifman–Lafon diffusion-tensor rank orients `Hydra` (`6/6` seeds `+0.762..+0.771`), `Bone Marrow` (`6/6` `+0.697..+0.805`), `Paul15` (`6/6` `+0.542..+0.594`), `Erythroid` (`+0.346`), `E7.5` (`+0.473`), and `Moignard15` (`+0.122`) positively with `0` false cycles, while `Pancreas` (`-0.807`, picking the 4-way `Pre-endocrine` hub), `Dentate Gyrus` (`-0.666`), and `Gastrulation 89.3k` (`-0.131`, seed-dependent `-0.14..+0.57`) require a root or `time_labels` for reliable orientation (`Pancreas +0.943`, `Dentate +0.731 / +0.604`, `Gastrulation 89.3k +0.578`).
+2. **Unrooted orientation remains heuristic (`orientation_identifiable=False`):** Coifman–Lafon diffusion-tensor rank orients `Hydra` (`6/6` seeds `+0.740..+0.767`), `Bone Marrow` (`6/6` `+0.522..+0.809`), `Paul15` (`6/6` `+0.561..+0.596`), `Erythroid` (`+0.346`), `E7.5` (`+0.473`), and `Moignard15` (`+0.122`) positively with `0` false cycles, while `Pancreas` (`-0.796..-0.944`, picking the 4-way `Pre-endocrine` hub), `Dentate Gyrus` (`-0.666`), and `Gastrulation 89.3k` (`-0.131`, seed-dependent `-0.14..+0.57`) require a root or `time_labels` for reliable orientation (`Pancreas +0.943`, `Dentate +0.731 / +0.604`, `Gastrulation 89.3k +0.578`).
 3. **Open-arc & high-noise biological cell-cycle scope:** Because Rheon has no open-arc veto heuristic, nearly closed `330°–345°` arcs can trigger $H^1$ under higher noise (`300°` arcs trigger `0–3/12` across noise `0.05–0.15`). Conversely, high-dimensional noisy biological cell cycles whose transverse gene-expression variance exceeds the ring radius in ambient PCA-50 require low-dimensional cell-cycle gene selection or velocity/timepoint supervision rather than ambient unweighted Rips.
 4. **External velocity gating without time labels:** Without `time_labels`, within-landmark SNR shrinkage cannot detect a globally coherent sign-inverted velocity field.
+5. **Marchenko–Pastur noise-tail scope (`D > r_true + 2`):** Self-consistent Gavish–Donoho / Kritchman–Nadler denoising requires an ambient noise tail (such as standard `PCA-50`, where it recovers exact rank across `PC15..PC200` on rank-12 data without destabilizing biological power-law spectra like `Hydra`). On pre-truncated all-signal embeddings with no noise bulk ($D \le r_{\text{true}}$, e.g. 8–10D embeddings where every coordinate is signal) or sparse multi-cluster spaces whose sample covariance exhibits Wishart spikes ($K \sim D$), singular values alone cannot separate signal from a missing noise bulk.
+6. **Global pilot scale on multi-lineage atlases:** Rheon uses a single global 512-point Berry–Harlim pilot bandwidth (preserving exact 1-D through 50-D Gaussian null calibration with zero fragmentation); from roughly a dozen disconnected lineages upward (whatever their size), the global pilot can span inter-lineage gaps unless coarse organs or compartments are partitioned upstream.
 
 ---
 

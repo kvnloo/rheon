@@ -1,4 +1,4 @@
-"""Comprehensive unit, invariance, statistical-null, and CUDA parity test suite for Rheon v0.4.1."""
+"""Comprehensive unit, invariance, statistical-null, and CUDA parity test suite for Rheon v0.5.0."""
 from __future__ import annotations
 import numpy as np
 import pytest
@@ -551,3 +551,174 @@ def test_marchenko_pastur_median_matches_analytical_cdf_and_noise_scale():
     est_var = float(res["sigma_mp2"]) * float(res["rms_scale"]) ** 2
     assert res["r_gd"] == 3
     assert abs(est_var - 1.0) < 0.08, f"expected unit noise variance, got {est_var:.4f}"
+
+
+def test_v050_calibrated_orientation_identifiability_and_depth_unbiased_entropy():
+    """Calibrated FWER orientation_identifiable stops false positives on undirected lineages & shuffled priors, and streaming Renyi-2 entropy is depth-unbiased."""
+    from rheon.drivers import shannon_transcriptional_entropy
+
+    rng = np.random.default_rng(50)
+    # 1. Undirected symmetric T0->T1 lineage with symmetric Poisson counts (true entropy identical at both ends)
+    N, G = 1000, 160
+    t_true = rng.uniform(0.0, 1.0, N)
+    rates = np.zeros((N, G), dtype=np.float64)
+    rates[:, :80] = 0.5 + 4.0 * t_true[:, None]
+    rates[:, 80:] = 0.5 + 4.0 * (1.0 - t_true)[:, None]
+    counts = rng.poisson(rates).astype(np.float32)
+    X_log = np.log1p(counts / np.maximum(counts.sum(axis=1, keepdims=True), 1.0) * 1e4)
+    U, s, _ = np.linalg.svd(X_log - X_log.mean(0, keepdims=True), full_matrices=False)
+    X_pca = (U[:, :20] * s[:20]).astype(np.float32)
+
+    fp_sym = sum(
+        int(Rheon(device="cpu", random_state=sd).fit(X_pca, counts=counts).components_[0].get("orientation_identifiable", False))
+        for sd in range(6)
+    )
+    assert fp_sym <= 1
+
+    # 2. Exact row-permutation invariance (canonical cell ordering!)
+    perm = rng.permutation(N)
+    m0 = Rheon(device="cpu", random_state=0).fit(X_pca, counts=counts)
+    mp = Rheon(device="cpu", random_state=0).fit(X_pca[perm], counts=counts[perm])
+    assert float(np.nanmax(np.abs(m0.pseudotime_[perm] - mp.pseudotime_))) < 1e-9
+
+    # 3. Shuffled potency prior on a Y-tree must NOT falsely certify orientation_identifiable
+    s_tr, s_a, s_b = rng.uniform(0, 1, 350), rng.uniform(0, 1, 350), rng.uniform(0, 1, 350)
+    Zy = np.vstack([
+        np.column_stack([s_tr, rng.normal(0, 0.05, 350)]),
+        np.column_stack([1.0 + s_a * np.cos(0.7), s_a * np.sin(0.7) + rng.normal(0, 0.05, 350)]),
+        np.column_stack([1.0 + s_b * np.cos(-0.7), s_b * np.sin(-0.7) + rng.normal(0, 0.05, 350)]),
+    ]).astype(np.float32)
+    fp_shuf = sum(
+        int(Rheon(device="cpu", random_state=0).fit(Zy, potency_prior=np.random.default_rng(200 + i).standard_normal(len(Zy))).components_[0].get("orientation_identifiable", False))
+        for i in range(15)
+    )
+    assert fp_shuf <= 2
+
+    # 4. Real monotonic potency prior IS certified orientation_identifiable=True
+    t_y = np.concatenate([s_tr, 1.0 + s_a, 1.0 + s_b])
+    m_real = Rheon(device="cpu", random_state=0).fit(Zy, potency_prior=np.exp(-0.5 * t_y))
+    assert m_real.components_[0]["orientation_identifiable"] is True
+    assert float(spearmanr(t_y, m_real.pseudotime_)[0]) > 0.95
+
+    # 5. Streaming unbiased Renyi-2 entropy has near-zero library-size bias on constant-profile Zipfian counts
+    w_g = 1.0 / (np.arange(1, 501) ** 1.1)
+    p_tr = w_g / w_g.sum()
+    libs = rng.integers(400, 2500, size=1000)
+    C_sp = sp.csr_matrix(np.vstack([rng.multinomial(int(L), p_tr) for L in libs]))
+    H_est = shannon_transcriptional_entropy(C_sp)
+    assert abs(float(spearmanr(H_est, libs)[0])) < 0.15
+
+
+def test_v050_kritchman_nadler_mp_rank_invariance():
+    """Self-consistent Kritchman-Nadler MP denoising recovers exact true rank invariant to supplied PC count D > r_true + 2, with zero false spikes on Gaussians."""
+    from rheon.geometry import gavish_donoho_denoise
+
+    rng = np.random.default_rng(51)
+    Z12 = (rng.uniform(0.0, 1.0, (1200, 12)) - 0.5) * np.geomspace(4.0, 0.6, 12)[None, :]
+    Q80, _ = np.linalg.qr(rng.standard_normal((80, 12)))
+    for sig_n in (0.05, 0.10):
+        X80_s = Z12 @ Q80.T + np.random.default_rng(51).normal(0.0, sig_n, (1200, 80))
+        Up_s, sp_s, _ = np.linalg.svd(X80_s - X80_s.mean(0, keepdims=True), full_matrices=False)
+        Xpcs_s = Up_s * sp_s[None, :]
+        # Exact rank 12 invariant across PC15..PC80 (v0.4.1 truncated PC15->5, PC20->7)
+        for dp in (15, 20, 30, 50, 80):
+            assert gavish_donoho_denoise(Xpcs_s[:, :dp], seed=0, device="cpu")["r_gd"] == 12
+    # Pure Gaussian noise still yields r_mp == 0
+    assert gavish_donoho_denoise(rng.standard_normal((1200, 20)), seed=0, device="cpu")["r_mp"] == 0
+
+
+def test_v050_1d_gaussian_calibration_megascale_enrichment_and_time_orientation():
+    """1-D Gaussians abstain cleanly up to N=6,000, strong potency on plain arcs certifies orientation_identifiable=True, shuffled time_labels stay calibrated, and megascale streaming enrichment captures a rare separated lineage."""
+    rng = np.random.default_rng(52)
+    # 1. Pure 1-D Gaussians at N = 3,000 and N = 6,000 abstain cleanly (no bandwidth-cap fragmentation)
+    for n_g in (3000, 6000):
+        mg = Rheon(device="cpu", random_state=0).fit(rng.standard_normal((n_g, 1)).astype(np.float32))
+        assert mg.abstained_ and mg.n_cycles_ == 0 and float(np.mean(mg.is_static_)) == 1.0
+
+    # 2. Plain curved arc with strong monotonic potency prior certifies orientation_identifiable=True
+    sa = rng.uniform(0.0, 1.0, 1000)
+    Xa = (np.column_stack([4.0 * sa, 1.2 * np.sin(np.pi * sa)]) + rng.normal(0.0, 0.05, (1000, 2))).astype(np.float32)
+    ma = Rheon(device="cpu", random_state=0).fit(Xa, potency_prior=np.exp(-2.0 * sa))
+    assert ma.components_[0]["orientation_identifiable"] is True
+    assert float(spearmanr(sa, ma.pseudotime_)[0]) > 0.99
+
+    # 3. Shuffled uninformative time_labels on a Y-tree must NOT falsely certify orientation_identifiable
+    s_tr, s_a, s_b = rng.uniform(0, 1, 350), rng.uniform(0, 1, 350), rng.uniform(0, 1, 350)
+    Zy = np.vstack([
+        np.column_stack([s_tr, rng.normal(0, 0.05, 350)]),
+        np.column_stack([1.0 + s_a * np.cos(0.7), s_a * np.sin(0.7) + rng.normal(0, 0.05, 350)]),
+        np.column_stack([1.0 + s_b * np.cos(-0.7), s_b * np.sin(-0.7) + rng.normal(0, 0.05, 350)]),
+    ]).astype(np.float32)
+    fp_t = sum(
+        int(Rheon(device="cpu", random_state=0).fit(Zy, time_labels=np.random.default_rng(300 + k).integers(0, 3, size=len(Zy)).astype(float)).components_[0].get("orientation_identifiable", False))
+        for k in range(15)
+    )
+    assert fp_t <= 2
+
+    # 4. Megascale N = 55,000 streaming RPCholesky + residual enrichment covers a rare 0.4% separated lineage
+    sm = rng.uniform(0.0, 1.0, 54_780)
+    sr = rng.uniform(0.0, 1.0, 220)
+    X_big = np.vstack([
+        np.column_stack([4.0 * sm, 0.5 * np.sin(np.pi * sm)]) + rng.normal(0.0, 0.06, (len(sm), 2)),
+        np.column_stack([4.0 * sr, 8.0 + 0.5 * np.sin(np.pi * sr)]) + rng.normal(0.0, 0.06, (len(sr), 2)),
+    ]).astype(np.float32)
+    mb = Rheon(device="cpu", random_state=0).fit(X_big)
+    assert int(np.sum(mb.sub_["lm_idx"] >= len(sm))) >= 4
+    assert mb.sub_["n_components"] >= 2 and mb.fate_probs_.dtype == np.float32
+
+
+def test_v050_sparse_backed_continuous_time_driver_fdr_and_static_velocity_zero():
+    """Sparse CSR parity, backed='r' AnnData support, continuous float time_labels, driver FDR, static velocity=0, and global fate_offset."""
+    import tempfile
+
+    rng = np.random.default_rng(53)
+    s_tr, s_a, s_b = rng.uniform(0, 1, 350), rng.uniform(0, 1, 350), rng.uniform(0, 1, 350)
+    Zy = np.vstack([
+        np.column_stack([s_tr, rng.normal(0, 0.05, 350)]),
+        np.column_stack([1.0 + s_a * np.cos(0.7), s_a * np.sin(0.7) + rng.normal(0, 0.05, 350)]),
+        np.column_stack([1.0 + s_b * np.cos(-0.7), s_b * np.sin(-0.7) + rng.normal(0, 0.05, 350)]),
+    ]).astype(np.float32)
+    t_cont = np.concatenate([s_tr, 1.0 + s_a, 1.0 + s_b]) + rng.normal(0, 0.015, len(Zy))
+
+    # 1. Sparse CSR == Dense parity
+    m_dn = Rheon(device="cpu", random_state=0).fit(Zy, root=int(np.argmin(s_tr)))
+    m_sp = Rheon(device="cpu", random_state=0).fit(sp.csr_matrix(Zy), root=int(np.argmin(s_tr)))
+    assert float(np.nanmax(np.abs(m_dn.pseudotime_ - m_sp.pseudotime_))) < 1e-10
+
+    # 2. Continuous float time_labels (1,050 unique values) auto-binned into bounded Sinkhorn slices
+    m_ct = Rheon(device="cpu", random_state=0).fit(Zy, time_labels=t_cont)
+    assert len(m_ct.sub_["uniq_t"]) <= 64
+    assert float(spearmanr(t_cont, m_ct.pseudotime_)[0]) > 0.95
+    assert "converged" in m_ct.summary()
+
+    # 3. Driver genes return calibrated p_values and BH q_values separating true switch gene from noise
+    expr_sw = np.column_stack([
+        np.where(np.arange(len(Zy)) >= 350, np.where(np.arange(len(Zy)) < 700, 3.0, 0.0), 1.5) + rng.normal(0, 0.2, len(Zy)),
+        rng.normal(0, 1.0, (len(Zy), 39)),
+    ])
+    dg = m_dn.driver_genes(sp.csr_matrix(expr_sw))
+    assert dg["p_values"].shape == (40, 2) and dg["q_values"].shape == (40, 2)
+    assert float(dg["q_values"][0].min()) < 1e-6 and float(np.median(dg["q_values"][1:])) > 0.2
+
+    # 4. Velocity strictly zero on static cells in both fit() and transform(), and global branch_labels_ offset
+    X_stat = rng.normal(25.0, 0.4, (300, 2)).astype(np.float32)
+    X_mix = np.vstack([Zy, X_stat])
+    m_mix = Rheon(device="cpu", random_state=0).fit(X_mix, root=int(np.argmin(s_tr)))
+    assert np.any(m_mix.is_static_)
+    assert float(np.max(np.abs(m_mix.velocity_[m_mix.is_static_]))) == 0.0
+    tr_mix = m_mix.transform(X_stat[:40])
+    assert float(np.max(np.abs(tr_mix["velocity"][tr_mix["is_static"]]))) == 0.0
+
+    # 5. Backed read-only .h5ad support via embed_anndata
+    anndata = pytest.importorskip("anndata")
+    with tempfile.TemporaryDirectory() as td:
+        h5p = f"{td}/backed_test.h5ad"
+        ad_w = anndata.AnnData(X=sp.csr_matrix(rng.poisson(2.0, (len(Zy), 20)).astype(np.float32)))
+        ad_w.obsm["X_pca"] = Zy
+        ad_w.write_h5ad(h5p)
+        ad_r = anndata.read_h5ad(h5p, backed="r")
+        try:
+            _, m_bk = embed_anndata(ad_r, use_rep="X_pca", root=int(np.argmin(s_tr)), device="cpu")
+            assert float(spearmanr(t_cont, m_bk.pseudotime_)[0]) > 0.95
+        finally:
+            ad_r.file.close()

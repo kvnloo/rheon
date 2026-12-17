@@ -1,6 +1,6 @@
 """
 Geodesic Entropic Unbalanced Transport (WFR / Schrodinger Bridge) and
-Velocity Prior Calibration for Rheon v0.4.1.
+Velocity Prior Calibration for Rheon v0.5.0.
 """
 from __future__ import annotations
 from typing import Optional
@@ -99,6 +99,7 @@ def solve_unbalanced_wfr_timecourse(
     tau_fr = delta_lms ** 2
 
     Pi_total = np.zeros((M, M), dtype=np.float64)
+    all_converged = True
     growth_num = np.zeros(M, dtype=np.float64)
     growth_den = np.zeros(M, dtype=np.float64)
     lam_ub = tau_fr / (tau_fr + eps_ent)
@@ -124,6 +125,7 @@ def solve_unbalanced_wfr_timecourse(
         use_log_fallback = False
         just_absorbed = False
 
+        step_conv = False
         for _ in range(500):
             Kv = K_cur @ v_sc
             if not np.all(np.isfinite(Kv)) or np.min(Kv) <= 1e-250:
@@ -174,6 +176,7 @@ def solve_unbalanced_wfr_timecourse(
             rel_err = float(np.max(np.abs(np.log(u_new) - np.log(u_sc))))
             u_sc, v_sc = u_new, v_new
             if not just_absorbed and rel_err < 1e-5:
+                step_conv = True
                 break
             just_absorbed = False
 
@@ -191,6 +194,7 @@ def solve_unbalanced_wfr_timecourse(
                 lse_v = m_v + np.log(np.sum(np.exp(M_v - m_v[None, :]), axis=0) + 1e-300)
                 v = lam_ub * (log_b - lse_v)
                 if np.max(np.abs(u - u_prev)) < 1e-5:
+                    step_conv = True
                     break
             log_Pi = K_log + u[:, None] + v[None, :]
         else:
@@ -198,14 +202,23 @@ def solve_unbalanced_wfr_timecourse(
             v_tot = beta_l + np.log(v_sc)
             log_Pi = K_log + u_tot[:, None] + v_tot[None, :]
 
+        all_converged = all_converged and step_conv
         Pi_k = np.exp(log_Pi - np.max(log_Pi))
         Pi_k /= (Pi_k.sum() + 1e-30)
         Pi_total += Pi_k
+        # Exact symmetric unbalanced WFR log-growth rate across BOTH outgoing t_k and incoming t_{k+1}
+        # marginals (so final-timepoint proliferating/apoptotic arms receive exact WFR growth instead of 0!)
         m_out = Pi_k.sum(axis=1)
-        g_k = np.log((m_out + 1e-12) / (rhos[k] + 1e-12)) / dt
-        w_k = rhos[k]
-        growth_num += w_k * g_k
-        growth_den += w_k
+        g_out = np.log((m_out + 1e-12) / (rhos[k] + 1e-12)) / dt
+        growth_num += rhos[k] * g_out
+        growth_den += rhos[k]
+        # Terminal slice t_{T-1} has no outgoing transition; inherit exact WFR pushforward growth
+        if k == T - 2:
+            m_in = Pi_k.sum(axis=0)
+            g_arr = (Pi_k.T @ g_out) / np.maximum(m_in, 1e-30)
+            w_in = rhos[k + 1] * (m_in > 1e-12)
+            growth_num += w_in * g_arr
+            growth_den += w_in
 
     growth_lm = growth_num / np.maximum(growth_den, 1e-12)
     growth_lm -= np.average(growth_lm, weights=mass)
@@ -230,7 +243,7 @@ def solve_unbalanced_wfr_timecourse(
         "growth_lm": growth_lm, "div_J": div_J, "t_mean_lm": t_mean_lm,
         "rhos": rhos, "uniq_t": uniq_t, "D_geo": D_wfr,
         "delta_lms": delta_lms, "eps_bridge": eps_bridge,
-        "P_bridge": P1, "P_fwd": P_fwd,
+        "P_bridge": P1, "P_fwd": P_fwd, "converged": bool(all_converged),
     }
 
 
@@ -295,10 +308,13 @@ def calibrate_velocity_prior(
     - Without time labels: within-landmark signal-to-noise shrinkage max(0, 1 - sigma_within^2 / sigma_total^2).
     """
     Mc = Zc.shape[0]
-    diff = Zc[None, :, :] - Zc[:, None, :]
-    v_avg = 0.5 * (vel_lm[:, None, :] + vel_lm[None, :, :])
+    # Exact algebraic decomposition without allocating 3 dense (Mc, Mc, r) tensors:
+    # (z_j - z_i) . (v_i + v_j)/2 = 0.5 * (z_j.v_i - z_i.v_i + z_j.v_j - z_i.v_j)
+    # Computed via 2 BLAS GEMMs in O(Mc^2) memory instead of O(Mc^2 * r)!
+    zv_diag = np.sum(Zc * vel_lm, axis=1)
+    proj_ij = 0.5 * ((vel_lm @ Zc.T) - (Zc @ vel_lm.T) + zv_diag[None, :] - zv_diag[:, None])
     eps_g = np.sqrt(np.outer(eps_c, eps_c))
-    omega_vel = np.sum(diff * v_avg, axis=2) / (2.0 * np.maximum(eps_g, 1e-12))
+    omega_vel = proj_ij / (2.0 * np.maximum(eps_g, 1e-12))
     omega_vel = 0.5 * (omega_vel - omega_vel.T)
 
     if omega_time is not None:
