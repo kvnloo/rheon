@@ -46,11 +46,16 @@ def _stationary_dist(P: np.ndarray, pi_init: np.ndarray, tol: float = 1e-9, max_
     return pi, False
 
 
+def _is_lazy_matrix(X) -> bool:
+    """True for scipy.sparse, backed h5py/zarr datasets, and backed AnnData sparse datasets (CSRDataset/CSCDataset)."""
+    return sp.issparse(X) or hasattr(X, "chunks") or hasattr(X, "to_memory")
+
+
 def _validate_matrix_streaming(X, name: str = "X", expected_cols: Optional[int] = None, min_rows: int = 1) -> tuple[int, int]:
-    """Chunked shape, real-valued, and finiteness validation supporting dense, scipy.sparse, and backed h5py matrices."""
-    if not hasattr(X, "shape") or not hasattr(X, "ndim"):
+    """Chunked shape, real-valued, and finiteness validation supporting dense, scipy.sparse, and backed h5py/AnnData matrices."""
+    if not _is_lazy_matrix(X) and (not hasattr(X, "shape") or not hasattr(X, "ndim")):
         X = np.asarray(X)
-    if getattr(X, "ndim", 0) != 2 or X.shape[0] < min_rows or X.shape[1] < 1:
+    if len(getattr(X, "shape", ())) != 2 or X.shape[0] < min_rows or X.shape[1] < 1:
         if expected_cols is not None:
             raise ValueError(f"Expected {name} of shape (N, {expected_cols}), got {getattr(X, 'shape', None)}.")
         raise ValueError(f"Expected 2D array {name} with at least {min_rows} cells and 1 feature, got shape {getattr(X, 'shape', None)}.")
@@ -169,7 +174,7 @@ class Rheon:
         counts=None,
     ) -> "Rheon":
         """Fit Rheon on an (N, D) biological manifold embedding (dense, scipy.sparse, or backed h5py)."""
-        if not sp.issparse(X) and not hasattr(X, "chunks"):
+        if not _is_lazy_matrix(X):
             X = np.asarray(X)
         N, D = _validate_matrix_streaming(X, name="X", min_rows=4)
 
@@ -194,15 +199,15 @@ class Rheon:
             if pp.shape != (N,) or not np.all(np.isfinite(pp)):
                 raise ValueError(f"potency_prior must have shape ({N},) with finite values.")
         if velocity_prior is not None:
-            if not sp.issparse(velocity_prior) and not hasattr(velocity_prior, "chunks"):
+            if not _is_lazy_matrix(velocity_prior):
                 velocity_prior = np.asarray(velocity_prior, dtype=np.float64)
             _validate_matrix_streaming(velocity_prior, name="velocity_prior", expected_cols=D, min_rows=N)
             if velocity_prior.shape[0] != N:
                 raise ValueError(f"velocity_prior must have shape ({N}, {D}) with finite values.")
         if counts is not None:
-            if not sp.issparse(counts) and not hasattr(counts, "chunks"):
+            if not _is_lazy_matrix(counts):
                 counts = np.asarray(counts)
-            if getattr(counts, "ndim", 0) != 2 or counts.shape[0] != N:
+            if len(getattr(counts, "shape", ())) != 2 or counts.shape[0] != N:
                 raise ValueError(f"counts must be a 2D matrix with N={N} rows.")
 
         shannon_pot = None
@@ -655,7 +660,7 @@ class Rheon:
         """
         if not self.is_fitted_:
             raise RuntimeError("Call fit() before transform().")
-        if not sp.issparse(X_new) and not hasattr(X_new, "chunks"):
+        if not _is_lazy_matrix(X_new):
             X_new = np.asarray(X_new)
         N_new, _ = _validate_matrix_streaming(X_new, name="X_new", expected_cols=self.sub_["D"], min_rows=1)
 
