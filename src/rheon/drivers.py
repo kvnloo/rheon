@@ -1,6 +1,6 @@
 """
 Decision-Zone Pseudotime-Orthogonal Bifurcation-Switch Driver Gene Inference and
-Streaming Depth-Unbiased Transcriptional Diversity for Rheon v0.5.0.
+Streaming Depth-Unbiased Transcriptional Diversity for Rheon v0.6.0.
 
 Separates true early fate-biasing switch genes at bifurcation saddles from both:
   1. Generic pan-lineage pseudotime maturation genes (eliminated via exact Silverman-bandwidth
@@ -98,35 +98,42 @@ def score_switch_genes(
     mv = mv / mv.sum()
     Mv = len(phi)
 
-    # Silverman rule-of-thumb bandwidth for 1D Nadaraya-Watson regression E[. | Phi]
-    h_phi = max(1.06 * float(np.std(phi)) * (Mv ** (-0.2)), 1e-6)
-    K_phi = np.exp(-0.5 * ((phi[:, None] - phi[None, :]) / h_phi) ** 2) * mv[None, :]
-    K_phi /= np.maximum(K_phi.sum(axis=1, keepdims=True), 1e-30)
-
-    G_perp = Gv - (K_phi @ Gv)
-    Q_perp = qv - (K_phi @ qv)
-
-    dz = (4.0 * qv * (1.0 - qv)) ** 2
+    q_sorted = np.sort(qv, axis=1)
+    margin = np.clip(1.0 - 2.0 * (q_sorted[:, -1] - q_sorted[:, -2]), 0.0, 1.0) ** 2
+    dz = ((4.0 * qv * (1.0 - qv)) ** 2) * margin[:, None]
     w_dz = mv[:, None] * dz
     w_dz /= np.maximum(w_dz.sum(axis=0, keepdims=True), 1e-12)
 
+    phi_diff2 = (phi[:, None] - phi[None, :]) ** 2
     scores = np.zeros((G, K), dtype=np.float64)
     pvals = np.ones((G, K), dtype=np.float64)
     for k in range(K):
         wk = w_dz[:, k]
-        gp_k = G_perp - np.sum(wk[:, None] * G_perp, axis=0, keepdims=True)
-        qp_k = Q_perp[:, k] - float(np.sum(wk * Q_perp[:, k]))
+        n_eff = float((np.sum(wk) ** 2) / max(float(np.sum(wk ** 2)), 1e-12))
+        phi_mu_k = float(np.sum(wk * phi))
+        phi_std_k = np.sqrt(max(float(np.sum(wk * ((phi - phi_mu_k) ** 2))), 0.0))
+        # Per-fate decision-zone-conditioned Silverman Nadaraya-Watson smoother E[. | Phi, dz_k]
+        # prevents unrelated already-committed lineages at the same Phi from contaminating late forks.
+        h_phi_k = max(1.06 * phi_std_k * (max(n_eff, 1.0) ** (-0.2)), 1e-6)
+        K_k = np.exp(-0.5 * phi_diff2 / (h_phi_k ** 2)) * wk[None, :]
+        K_k /= np.maximum(K_k.sum(axis=1, keepdims=True), 1e-30)
+        G_perp_k = Gv - (K_k @ Gv)
+        q_perp_k = qv[:, k] - (K_k @ qv[:, k])
+        gp_k = G_perp_k - np.sum(wk[:, None] * G_perp_k, axis=0, keepdims=True)
+        qp_k = q_perp_k - float(np.sum(wk * q_perp_k))
         cov_k = (wk * qp_k) @ gp_k
         q_std = np.sqrt(float(np.sum(wk * (qp_k ** 2))) + 1e-12)
         scores[:, k] = cov_k / q_std
         if return_stats:
             g_var = np.sum(wk[:, None] * (gp_k ** 2), axis=0)
             r_k = np.clip(cov_k / (q_std * np.sqrt(g_var + 1e-12)), -1.0 + 1e-12, 1.0 - 1e-12)
-            # Kish effective landmark sample size inside the decision zone
-            n_eff = float((np.sum(wk) ** 2) / max(float(np.sum(wk ** 2)), 1e-12))
-            df = max(n_eff - 2.0, 1.0)
-            t_stat = np.abs(r_k) * np.sqrt(df / np.maximum(1.0 - r_k ** 2, 1e-12))
-            pvals[:, k] = np.clip(2.0 * student_t.sf(t_stat, df=df), 0.0, 1.0)
+            # Subtract weighted Hastie-Tibshirani smoother degrees of freedom tr(2K - KK^T)
+            dof_sm = float(np.sum(wk * (2.0 * np.diag(K_k) - np.sum(K_k ** 2, axis=1))) * n_eff)
+            dof_sm = max(1.0, dof_sm)
+            df = n_eff - dof_sm - 1.0
+            if df >= 1.0:
+                t_stat = np.abs(r_k) * np.sqrt(df / np.maximum(1.0 - r_k ** 2, 1e-12))
+                pvals[:, k] = np.clip(2.0 * student_t.sf(t_stat, df=df), 0.0, 1.0)
 
     if return_stats:
         return scores, pvals, _benjamini_hochberg(pvals)

@@ -756,3 +756,203 @@ def test_backed_sparse_anndata_fit_counts_and_transform(tmp_path):
             assert np.allclose(mc_mem.pseudotime_, mc_bk.pseudotime_, atol=1e-12)
         finally:
             ab.file.close()
+
+
+def test_v060_lambert_w_pilot_and_s3_scale_permutation_invariance():
+    """Asymmetric self-included Berry-Harlim pilot avoids Lambert-W collapse at K=50, 200; N>16384 1e-5 scale is permutation-invariant."""
+    from scipy.spatial.distance import cdist
+    from rheon.geometry import _berry_harlim_pilot, local_berry_harlim_bandwidths, _first_persistent_peak_1d
+
+    rng = np.random.default_rng(60)
+    for K in (50, 200):
+        centers = rng.standard_normal((K, 50))
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        centers *= 10.0
+        parts = []
+        for k in range(K):
+            v = rng.standard_normal(50)
+            v /= np.linalg.norm(v)
+            parts.append(centers[k] + rng.uniform(0.0, 1.0, 40)[:, None] * v[None, :] + rng.normal(0.0, 0.02, (40, 50)))
+        X_raw = np.vstack(parts)
+        rms = float(np.sqrt(np.mean(np.sum((X_raw - X_raw.mean(0)) ** 2, axis=1))))
+        D2_in = cdist(parts[0], parts[0], "sqeuclidean") / (rms ** 2)
+        eps_in = float(np.median(D2_in[D2_in > 0]) / 4.0)
+        Xp = (X_raw[rng.permutation(len(X_raw))] - X_raw.mean(0)) / rms
+        ep, _ = _berry_harlim_pilot(Xp[: min(len(Xp), 4096)])
+        assert ep / eps_in < 5.0, f"K={K} pilot collapsed: {ep / eps_in:.1f}x"
+        Zp = (np.vstack([p[:6] for p in parts]) - X_raw.mean(0)) / rms
+        ea, _, _ = local_berry_harlim_bandwidths(Zp, np.ones(len(Zp)) / len(Zp), ep, sigma_mp2=0.0)
+        assert float(np.median(ea)) / eps_in < 5.0, f"K={K} local BH collapsed: {np.median(ea) / eps_in:.1f}x"
+
+    # 1-D persistence picks first persistent peak over taller second peak, and argmax on unimodal
+    d_bimod = np.array([0.1, 0.5, 1.8, 0.2, 0.05, 0.3, 4.5, 1.2, 0.2])
+    assert _first_persistent_peak_1d(d_bimod) == 2
+    d_unimod = np.array([0.1, 0.4, 1.2, 2.5, 1.8, 0.6, 0.1])
+    assert _first_persistent_peak_1d(d_unimod) == 3
+
+    # S3: N = 20,000 preserves exact 1e-5 scale invariance and high permutation consistency
+    N3 = 20_000
+    s3 = rng.uniform(0.0, 1.0, N3)
+    X_s3_raw = _embed(np.column_stack([3.0 * s3, 0.6 * np.sin(np.pi * s3)]), 20, rng, 0.04)
+    X_s3 = X_s3_raw * 1e-5
+    perm = rng.permutation(N3)
+    r3 = int(np.argmin(s3))
+    r3p = int(np.where(perm == r3)[0][0])
+    m_raw = Rheon(device="cpu", random_state=0).fit(X_s3_raw, root=r3)
+    m0 = Rheon(device="cpu", random_state=0).fit(X_s3, root=r3)
+    mp = Rheon(device="cpu", random_state=0).fit(X_s3[perm], root=r3p)
+    assert float(np.max(np.abs(m_raw.sub_["gd"]["X_den"] - m0.sub_["gd"]["X_den"]))) < 1e-12
+    assert float(spearmanr(m0.pseudotime_[perm], mp.pseudotime_)[0]) > 0.99
+
+
+def test_v060_doob_h_transform_hierarchical_tree_and_switch_genes():
+    """Exact Doob h-transform committors eliminate hierarchical Gromov-core inversion and Arm-A switch-gene blindness."""
+    from scipy.sparse.csgraph import shortest_path
+    from rheon.tpt import solve_tpt_and_pseudotime
+    from rheon.drivers import score_switch_genes
+
+    h = 0.2
+    edges, coords = [], [(0.0, 0.0)]
+
+    def _chain(start, n_steps, dx, dy):
+        cur, out = start, []
+        for _ in range(n_steps):
+            nxt = len(coords)
+            coords.append((coords[cur][0] + dx, coords[cur][1] + dy))
+            edges.append((cur, nxt))
+            out.append(nxt)
+            cur = nxt
+        return out
+
+    trunk = _chain(0, 10, h, 0.0)
+    b1 = trunk[-1]
+    arm_a = _chain(b1, 50, h, h)
+    trunk_bc = _chain(b1, 40, h, -h)
+    b2 = trunk_bc[-1]
+    arm_b = _chain(b2, 2, h, 0.2 * h)
+    arm_c = _chain(b2, 2, h, -0.2 * h)
+
+    V = len(coords)
+    Zc = np.array(coords, dtype=np.float64)
+    A = np.zeros((V, V), dtype=np.float64)
+    for u, v in edges:
+        A[u, v] = A[v, u] = 1.0
+    deg = A.sum(axis=1, keepdims=True)
+    P = 0.5 * (np.eye(V) + A / deg)
+    pi = deg[:, 0] / deg.sum()
+    edge_mask = A > 0
+    edge_len = np.where(edge_mask, h, np.inf)
+    D_geo = shortest_path(sp.csr_matrix(A * h), directed=False)
+
+    res = solve_tpt_and_pseudotime(P, pi, D_geo, edge_mask, edge_len, [0], [arm_a[-1], arm_b[-1], arm_c[-1]], Zc)
+    fp = res["fate_probs"]
+    # Exact [1/3, 1/3, 1/3] at root and B1 (v0.5.0 Gromov cores produced [0.9529, 0.0235, 0.0235]!)
+    assert np.allclose(fp[0], [1.0 / 3.0] * 3, atol=1e-4)
+    assert np.allclose(fp[b1], [1.0 / 3.0] * 3, atol=1e-4)
+    assert float(np.mean(fp[arm_a, 0] > 0.999)) < 0.05
+
+    # Early switch genes on Arm A are recovered (v0.5.0 Gromov cores clamped 98% of Arm A -> AUROC 0.01)
+    rng = np.random.default_rng(61)
+    n_per = 15
+    nh = np.repeat(np.arange(V), n_per)
+    expr = rng.normal(0.0, 0.5, (len(nh), 60))
+    sw = np.zeros(60, dtype=bool)
+    sw[:6] = True
+    expr[np.isin(nh, arm_a[2:18]), :6] += 3.0
+    expr[:, 6:20] += (2.0 * res["pseudotime"][nh] / max(float(res["pseudotime"].max()), 1e-6))[:, None]
+    scores = score_switch_genes(expr, nh, res["pseudotime"], fp)
+    assert float(roc_auc_score(sw, scores[:, 0])) > 0.98
+
+    # Committed-only landmarks (zero uncommitted support) must return score 0 / p = 1 (no fallback cliff)
+    fp_comm = np.tile([0.9, 0.1], (80, 1))
+    fp_comm[40:] = [0.1, 0.9]
+    nh_c = np.repeat(np.arange(80), 5)
+    expr_c = rng.normal(0.0, 0.3, (400, 10))
+    expr_c[:200, :3] += 4.0
+    sc_c, pv_c, _ = score_switch_genes(expr_c, nh_c, np.linspace(0.0, 1.0, 80), fp_comm, return_stats=True)
+    assert np.allclose(sc_c, 0.0) and np.allclose(pv_c, 1.0)
+
+    # Exactly 2 uncommitted landmarks on pure noise (df < 1) must stay p = 1, q = 1 (no 100% FDR from df floor)
+    fp_two = fp_comm.copy()
+    fp_two[0] = [0.45, 0.55]
+    fp_two[1] = [0.55, 0.45]
+    expr_null = rng.standard_normal((400, 100))
+    _, pv_two, qv_two = score_switch_genes(expr_null, nh_c, np.linspace(0.0, 1.0, 80), fp_two, return_stats=True)
+    assert np.allclose(pv_two, 1.0) and np.allclose(qv_two, 1.0)
+
+
+def test_v060_finite_time_tpt_dt_scaling_and_velocity_tilt():
+    """Finite-time TPT runs cleanly at T=16, uneven dt_k, and actively tilts WFR when velocity_prior aligns with time."""
+    rng = np.random.default_rng(62)
+    # 1. T=16 chain (beyond v0.5.0 stationary-dist 1e-30 collapse wall)
+    T_n, m_per = 16, 40
+    ts = np.repeat(np.arange(T_n, dtype=float), m_per)
+    s_true = ts / (T_n - 1) + rng.normal(0.0, 0.01, len(ts))
+    Z = np.column_stack([8.0 * s_true, 0.4 * np.sin(3.0 * np.pi * s_true) + rng.normal(0.0, 0.04, len(ts))])
+    m = Rheon(device="cpu", random_state=0).fit(_embed(Z, 20, rng, 0.03), time_labels=ts)
+    assert np.all(np.isfinite(m.pseudotime_)) and float(spearmanr(s_true, m.pseudotime_)[0]) > 0.99
+
+    # 2. Aligned velocity_prior actively tilts WFR when combined with time_labels (v0.5.0 silently dropped it)
+    sv = rng.uniform(0.0, 1.0, 900)
+    Zv = np.column_stack([4.0 * sv, 0.4 * np.sin(3.0 * sv) + rng.normal(0.0, 0.05, 900)])
+    Qv, _ = np.linalg.qr(rng.standard_normal((20, 2)))
+    Xv = Zv @ Qv.T + rng.normal(0.0, 0.03, (900, 20))
+    tlv = np.floor(sv * 3.0).clip(0, 2)
+    V_al = np.column_stack([np.ones(900), np.zeros(900)]) @ Qv.T
+    m_base = Rheon(device="cpu", random_state=0).fit(Xv, time_labels=tlv)
+    m_al = Rheon(device="cpu", random_state=0).fit(Xv, time_labels=tlv, velocity_prior=V_al)
+    m_inv = Rheon(device="cpu", random_state=0).fit(Xv, time_labels=tlv, velocity_prior=-V_al)
+    # Model-level check: per-component re-solve with tilt forced to None matches no-velocity global fit (<= 1e-11)
+    import rheon.model as _rm
+    _orig_wfr = _rm.solve_unbalanced_wfr_timecourse
+    calls = {"tilted_cleared": 0}
+
+    def _zero_tilt_wfr(*args, **kwargs):
+        if kwargs.get("omega_tilt") is not None:
+            calls["tilted_cleared"] += 1
+            kwargs["omega_tilt"] = None
+        return _orig_wfr(*args, **kwargs)
+
+    _rm.solve_unbalanced_wfr_timecourse = _zero_tilt_wfr
+    try:
+        m_al_notilt = Rheon(device="cpu", random_state=0).fit(Xv, time_labels=tlv, velocity_prior=V_al)
+    finally:
+        _rm.solve_unbalanced_wfr_timecourse = _orig_wfr
+    assert calls["tilted_cleared"] >= 1
+    assert float(np.max(np.abs(m_al_notilt.growth_rate_ - m_base.growth_rate_))) < 1e-11
+    assert float(np.nanmax(np.abs(m_al_notilt.pseudotime_ - m_base.pseudotime_))) < 1e-11
+    assert m_al.vel_prior_weight_ > 0.0
+    assert float(np.max(np.abs(m_al.growth_rate_ - m_base.growth_rate_))) > 1e-5
+    assert m_inv.vel_prior_weight_ == 0.0
+
+
+def test_v060_weighted_hodge_orthogonality():
+    """Cocycle exports w_e satisfying exact W_e-orthogonality B^T W_e eta ~ 0, and _hodge_harmonic_vs_gradient preserves Pythagorean sum."""
+    from rheon.topology import weighted_rips_h1
+    from rheon.model import _hodge_harmonic_vs_gradient
+
+    rng = np.random.default_rng(63)
+    th = rng.uniform(0.0, 2.0 * np.pi, 120)
+    Z = np.column_stack([2.0 * np.cos(th), 2.0 * np.sin(th)])
+    from scipy.spatial.distance import cdist
+    D = cdist(Z, Z, "euclidean")
+    h1 = weighted_rips_h1(Z, D, np.full(len(Z), 0.1), 1.0, seed=0, n_null_draws=19)
+    assert h1["n_cycles"] == 1
+    coc = h1["cocycles"][0]
+    assert "w_e" in coc and len(coc["w_e"]) == len(coc["edges_u"])
+    # Check B^T W_e eta ~ 0
+    eu, ev, eta, w_e = coc["edges_u"], coc["edges_v"], coc["eta_e"], coc["w_e"]
+    n_e, Ms = len(eu), len(coc["sub_idx"])
+    B = sp.csr_matrix(
+        (np.concatenate([-np.ones(n_e), np.ones(n_e)]), (np.concatenate([np.arange(n_e), np.arange(n_e)]), np.concatenate([eu, ev]))),
+        shape=(n_e, Ms),
+    )
+    resid = float(np.linalg.norm(B.T @ (w_e * eta))) / max(float(np.linalg.norm(w_e * eta)), 1e-12)
+    assert resid < 1e-4
+
+    # Pure gradient flow has e_harm ~ 0 and e_grad > 0
+    phi_test = Z[:, 0]
+    J_grad = phi_test[None, :] - phi_test[:, None]
+    e_h, e_g = _hodge_harmonic_vs_gradient(J_grad, coc, len(Z))
+    assert e_g > 10.0 * e_h and e_h / (e_g + 1e-12) < 1e-4
+

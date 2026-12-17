@@ -1,6 +1,6 @@
 """
 Geodesic Entropic Unbalanced Transport (WFR / Schrodinger Bridge) and
-Velocity Prior Calibration for Rheon v0.5.0.
+Velocity Prior Calibration for Rheon v0.6.0.
 """
 from __future__ import annotations
 from typing import Optional
@@ -43,6 +43,7 @@ def solve_unbalanced_wfr_timecourse(
     eps_a: np.ndarray,
     d_global: float,
     adj_local: Optional[np.ndarray] = None,
+    omega_tilt: Optional[np.ndarray] = None,
 ) -> dict:
     """
     Chizat-stabilized BLAS + exact log-domain fallback Geodesic Entropic Unbalanced Transport
@@ -99,16 +100,30 @@ def solve_unbalanced_wfr_timecourse(
     tau_fr = delta_lms ** 2
 
     Pi_total = np.zeros((M, M), dtype=np.float64)
+    Pi_list: list[np.ndarray] = []
     all_converged = True
     growth_num = np.zeros(M, dtype=np.float64)
     growth_den = np.zeros(M, dtype=np.float64)
+    dts = np.maximum(np.diff(np.asarray(uniq_t, dtype=np.float64)), 1e-12)
+    dt_med = float(np.median(dts)) if len(dts) > 0 else 1.0
+    tilt_clipped = np.clip(0.5 * omega_tilt, -6.0, 6.0) if omega_tilt is not None else None
+    prev_eps_k = -1.0
+    K_log = None
+    K_shift = 0.0
+    K_base = None
     lam_ub = tau_fr / (tau_fr + eps_ent)
-    K_log = -C_cost / eps_ent
-    K_shift = float(np.max(K_log))
-    K_base = np.exp(np.clip(K_log - K_shift, -700.0, 0.0))
 
     for k in range(T - 1):
-        dt = max(float(uniq_t[k + 1] - uniq_t[k]), 1e-12)
+        dt = float(dts[k])
+        eps_k = max(eps_ent * (dt / dt_med), 1e-12)
+        if K_log is None or abs(eps_k - prev_eps_k) > 1e-12 * max(eps_k, 1.0):
+            lam_ub = tau_fr / (tau_fr + eps_k)
+            K_log = -C_cost / eps_k
+            if tilt_clipped is not None:
+                K_log = K_log + tilt_clipped
+            K_shift = float(np.max(K_log))
+            K_base = np.exp(np.clip(K_log - K_shift, -700.0, 0.0))
+            prev_eps_k = eps_k
         a_k = np.maximum(rhos[k], 1e-30)
         b_k = np.maximum(rhos[k + 1], 1e-30)
         log_a = np.log(a_k)
@@ -205,6 +220,7 @@ def solve_unbalanced_wfr_timecourse(
         all_converged = all_converged and step_conv
         Pi_k = np.exp(log_Pi - np.max(log_Pi))
         Pi_k /= (Pi_k.sum() + 1e-30)
+        Pi_list.append(Pi_k)
         Pi_total += Pi_k
         # Exact symmetric unbalanced WFR log-growth rate across BOTH outgoing t_k and incoming t_{k+1}
         # marginals (so final-timepoint proliferating/apoptotic arms receive exact WFR growth instead of 0!)
@@ -239,7 +255,7 @@ def solve_unbalanced_wfr_timecourse(
     P_fwd = alpha_fwd[:, None] * P_wfr_row + (1.0 - alpha_fwd[:, None]) * P_loc
 
     return {
-        "Pi_total": Pi_total, "J_wfr": J_wfr, "omega": omega,
+        "Pi_total": Pi_total, "Pi_list": Pi_list, "J_wfr": J_wfr, "omega": omega,
         "growth_lm": growth_lm, "div_J": div_J, "t_mean_lm": t_mean_lm,
         "rhos": rhos, "uniq_t": uniq_t, "D_geo": D_wfr,
         "delta_lms": delta_lms, "eps_bridge": eps_bridge,

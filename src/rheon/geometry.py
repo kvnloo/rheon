@@ -1,5 +1,5 @@
 """
-Canonical mesoscopic geometry engine for Rheon v0.5.0.
+Canonical mesoscopic geometry engine for Rheon v0.6.0.
 
 Provides O(N * M) streaming CPU and CUDA primitives with zero tuning knobs:
 - Chunked sparse/backed-safe float64 centering + RMS scale normalization
@@ -132,7 +132,8 @@ def gavish_donoho_denoise(
             s1 = min(N, s0 + chunk)
             xb = _read_rows_dense(X, slice(s0, s1), dtype=np.float64) - mean
             norms[s0:s1] = np.sum(xb * xb, axis=1)
-        order_n = np.argsort(np.round(norms * 1e4), kind="mergesort")
+        norms_mean = max(float(np.mean(norms)), 1e-300)
+        order_n = np.argsort(np.round((norms / norms_mean) * 1e4), kind="mergesort")
         step_idx = np.linspace(0, N - 1, num=max_rows, dtype=np.int64)
         idx = order_n[step_idx]
         Xs_raw = _read_rows_dense(X, idx, dtype=np.float64) - mean
@@ -249,7 +250,16 @@ def gavish_donoho_denoise(
             r_new = int(np.sum(s_nz > tau_q))
             if r_new <= r_it:
                 converged_mp = True
-                mp_lo_q = max(0.0, (1.0 - np.sqrt(beta_q)) / np.sqrt(max(mu_q, 1e-12)))
+                q_sm = float(min(m, q))
+                if n_big_q > q_sm:
+                    sq_n = np.sqrt(max(n_big_q - 1.0, q_sm))
+                    sq_q = np.sqrt(q_sm)
+                    mu_m = ((sq_n - sq_q) ** 2) / n_big_q
+                    sig_m = abs(np.sqrt(n_big_q) - sq_q) * (abs(1.0 / sq_q - 1.0 / np.sqrt(n_big_q)) ** (1.0 / 3.0)) / n_big_q
+                    # 99% Tracy-Widom TW1 lower-edge scaling (Ma, 2012) avoids ~25-50% finite-sample rejection
+                    mp_lo_q = max(0.0, np.sqrt(max(mu_m - 2.0234 * sig_m, 0.0)) / np.sqrt(max(mu_q, 1e-12)))
+                else:
+                    mp_lo_q = 0.0
                 if float(s_tail[-1] / max(s_med, 1e-12)) >= mp_lo_q:
                     r_gd = r_it
                     tau_gd = float(tau_q)
@@ -344,20 +354,77 @@ def twonn_intrinsic_dim(X: np.ndarray, max_pts: int = 16384, seed: int = 0) -> f
     return float(np.clip(d_mle, 0.5, float(D)))
 
 
+def _first_persistent_peak_1d(
+    d_arr: np.ndarray,
+    rel_prom_min: float = 0.25,
+    d_min: float = 0.5,
+) -> int:
+    """
+    Smallest-scale 1-D superlevel Morse persistent local maximum (Elder Rule on a 1-D path graph).
+    Stops at the within-lineage scaling-dimension peak before any spurious inter-lineage Lambert-W
+    phase-transition peak while remaining identical to argmax on unimodal curves (e.g. Gaussians).
+    """
+    n = len(d_arr)
+    if n <= 2:
+        return int(np.argmax(d_arr))
+    min_f = float(np.min(d_arr))
+    for i in range(n):
+        val = float(d_arr[i])
+        if val < d_min:
+            continue
+        if i > 0 and val < float(d_arr[i - 1]):
+            continue
+        if i < n - 1 and val <= float(d_arr[i + 1]):
+            continue
+        lh = -1
+        for j in range(i - 1, -1, -1):
+            if float(d_arr[j]) > val:
+                lh = j
+                break
+        rh = -1
+        for j in range(i + 1, n):
+            if float(d_arr[j]) > val:
+                rh = j
+                break
+        if lh == -1 and rh == -1:
+            prom = val - min_f
+        elif lh != -1 and rh != -1:
+            prom = val - max(float(np.min(d_arr[lh:i])), float(np.min(d_arr[i + 1 : rh + 1])))
+        elif lh != -1:
+            prom = val - float(np.min(d_arr[lh:i]))
+        else:
+            prom = val - float(np.min(d_arr[i + 1 : rh + 1]))
+        if prom / max(val - min_f, 1e-12) >= rel_prom_min:
+            return i
+    return int(np.argmax(d_arr))
+
+
 def _berry_harlim_pilot(X_sub: np.ndarray) -> tuple[float, float]:
-    """Berry-Harlim (2016) global scaling-dimension extremum on a 512-point canonical pilot."""
+    """
+    Asymmetric self-included Berry-Harlim (2016) pilot on up to 512 x 4,096 canonical points
+    with nn1-anchored lower bound and first persistent local maximum (eliminating inter-lineage
+    Lambert-W phase-transition collapse while keeping single Gaussians unimodal).
+    """
     n_p = X_sub.shape[0]
-    idx512 = np.linspace(0, n_p - 1, num=min(n_p, 512), dtype=np.int64)
-    D2 = cdist(X_sub[idx512], X_sub[idx512], metric="sqeuclidean")
-    off = D2[D2 > 1e-12]
-    if len(off) == 0:
+    if n_p > 4096:
+        idx_r = np.linspace(0, n_p - 1, num=4096, dtype=np.int64)
+        X_ref = X_sub[idx_r]
+    else:
+        X_ref = X_sub
+    n_r = X_ref.shape[0]
+    idx_q = np.linspace(0, n_r - 1, num=min(n_r, 512), dtype=np.int64)
+    D2 = cdist(X_ref[idx_q], X_ref, metric="sqeuclidean")
+    D2_pos = np.where(D2 > 1e-12, D2, np.inf)
+    nn1 = np.min(D2_pos, axis=1)
+    nn1_fin = nn1[np.isfinite(nn1)]
+    if len(nn1_fin) == 0:
         return 1.0, 1.0
-    lo_g = max(float(np.percentile(off, 0.5)) / 4.0, 1e-10)
-    hi_g = max(float(np.median(off)) * 2.0, lo_g * 10.0)
-    grid_g = np.geomspace(lo_g, hi_g, 48)
-    log_s_g = np.array([np.log(np.mean(np.exp(-D2 / (4.0 * e))) + 1e-30) for e in grid_g])
-    d_g = 2.0 * np.gradient(log_s_g, np.log(grid_g))
-    ig = int(np.argmax(d_g))
+    lo_g = max(float(np.percentile(nn1_fin, 1.0)) / (8.0 * np.log(max(n_r, 2))), 1e-12)
+    hi_g = max(float(np.median(D2)) * 2.0, lo_g * 10.0)
+    grid_g = np.geomspace(lo_g, hi_g, 96)
+    s_g = np.array([float(np.mean(np.exp(-D2 / (4.0 * e)))) for e in grid_g])
+    d_g = 2.0 * np.gradient(np.log(s_g + 1e-300), np.log(grid_g))
+    ig = _first_persistent_peak_1d(d_g, rel_prom_min=0.25, d_min=0.5)
     return float(grid_g[ig]), max(float(d_g[ig]), 0.5)
 
 
@@ -578,7 +645,7 @@ def select_rpcholesky_landmarks(
         return np.arange(N, dtype=int), eps_pilot
 
     order_c = _canonical_cell_order(X_den)
-    n_pil = min(N, 1024)
+    n_pil = min(N, 4096)
     pil_idx = order_c[np.linspace(0, N - 1, num=n_pil, dtype=np.int64)]
     eps_pilot, d_pil = _berry_harlim_pilot(X_den[pil_idx].astype(np.float64))
     eps_pilot = max(eps_pilot, 0.5 * sigma_mp2 * max(1.0, d_pil), 1e-8)
@@ -688,7 +755,9 @@ def local_berry_harlim_bandwidths(
 
     D2_pos = np.where(D2 > 1e-12, D2, np.inf)
     min_d2 = np.min(D2_pos, axis=1)
-    lo_global = max(1e-10, float(sigma_mp2), float(np.percentile(min_d2, 1.0)) * 0.25)
+    min_d2_fin = min_d2[np.isfinite(min_d2)]
+    nn1_lo = float(np.percentile(min_d2_fin, 1.0)) * 0.25 if len(min_d2_fin) > 0 else 1e-10
+    lo_global = max(1e-10, float(sigma_mp2), nn1_lo)
     hi_global = max(lo_global * 10.0, float(eps_fallback) * 16.0)
     eps_grid = np.geomspace(lo_global, hi_global, 48)
     log_e = np.log(eps_grid)

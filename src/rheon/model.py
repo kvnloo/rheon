@@ -1,6 +1,6 @@
 """
 Main Rheon estimator: unified splicing-free trajectory, cycle, and cell-fate inference
-with zero tuning knobs and exact zero-drift streaming transform() for Rheon v0.5.0.
+with zero tuning knobs and exact zero-drift streaming transform() for Rheon v0.6.0.
 """
 from __future__ import annotations
 from typing import Optional, Union
@@ -133,16 +133,20 @@ def _hodge_harmonic_vs_gradient(
     if n_e == 0:
         return 0.0, 1.0
     j_e = np.array([J_net[sub_i[u], sub_i[v]] for u, v in zip(eu, ev)], dtype=np.float64)
-    eta_norm2 = float(np.dot(eta, eta)) + 1e-30
-    e_harm = float(np.dot(j_e, eta) ** 2) / eta_norm2
+    w_e = coc.get("w_e")
+    sw = np.sqrt(np.maximum(np.asarray(w_e, dtype=np.float64), 1e-30)) if w_e is not None else np.ones(n_e, dtype=np.float64)
+    j_w = sw * j_e
+    eta_w = sw * eta
+    eta_norm2 = float(np.dot(eta_w, eta_w)) + 1e-30
+    e_harm = float(np.dot(j_w, eta_w) ** 2) / eta_norm2
     Ms = len(sub_i)
     rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
     cols = np.concatenate([eu, ev])
-    vals = np.concatenate([-np.ones(n_e), np.ones(n_e)])
-    B_sp = sp.csr_matrix((vals, (rows, cols)), shape=(n_e, Ms))
-    phi_j = lsmr(B_sp, j_e, atol=1e-8, btol=1e-8)[0]
-    j_grad = phi_j[ev] - phi_j[eu]
-    e_grad = float(np.dot(j_grad, j_grad))
+    vals = np.concatenate([-sw, sw])
+    B_w = sp.csr_matrix((vals, (rows, cols)), shape=(n_e, Ms))
+    phi_j = lsmr(B_w, j_w, atol=1e-8, btol=1e-8)[0]
+    j_grad_w = sw * (phi_j[ev] - phi_j[eu])
+    e_grad = float(np.dot(j_grad_w, j_grad_w))
     return e_harm, e_grad
 
 
@@ -251,13 +255,14 @@ class Rheon:
 
         # Unified multi-timepoint unbalanced transport on MST-augmented geodesic graph
         wfr = None
+        d_glob_wfr = float(np.median(sub["d_loc_a"])) if len(sub["d_loc_a"]) > 0 else 1.0
         if has_time:
             D_ZZ = np.sqrt(np.maximum(sub["D2"], 0.0))
             eps_g = np.sqrt(np.outer(sub["eps_a"], sub["eps_a"]))
             K_all = np.exp(-sub["D2"] / (4.0 * eps_g))
             wfr = solve_unbalanced_wfr_timecourse(
                 sub["rhos"], sub["uniq_t"], D_ZZ, K_all, sub["mass"], sub["eps_a"],
-                float(np.median(sub["d_loc_a"])),
+                d_glob_wfr,
             )
             self.growth_lm_ = wfr["growth_lm"]
             self.converged_["sinkhorn"] = bool(wfr.get("converged", True))
@@ -357,9 +362,13 @@ class Rheon:
 
             # Exact Bonferroni FWER <= 0.05 across all K components (with exact early exit in weighted_rips_h1)
             n_b_bonf = 20 * max(1, n_comps_tot) - 1
-            h1 = weighted_rips_h1(Zc, Dc, comp["eps_c"], comp["d_c"], seed=self.random_state + comp["cid"], n_null_draws=n_b_bonf)
+            h1 = weighted_rips_h1(
+                Zc, Dc, comp["eps_c"], comp["d_c"],
+                seed=self.random_state + comp["cid"], n_null_draws=n_b_bonf,
+            )
 
             comp_has_flux = False
+            time_has_flux = False
             omega_c = None
             t_mean_c = None
             if has_time and wfr is not None and time_labels is not None:
@@ -373,17 +382,20 @@ class Rheon:
                     r_dim = float(sub["X_den"].shape[1])
                     if -n_ft * float(np.log(1.0 - r2_t)) > r_dim * float(np.log(n_ft)):
                         comp_has_flux = True
+                        time_has_flux = True
                         omega_c = wfr["omega"][np.ix_(lm_c, lm_c)]
 
+            w_vel_c = None
+            w_cal_c = 0.0
             if velocity_prior is not None and sub["velocity_lm"] is not None:
-                w_vel, w_cal = calibrate_velocity_prior(
+                w_vel_c, w_cal_c = calibrate_velocity_prior(
                     Zc, sub["velocity_lm"][lm_c], sub["vel_den"][cell_c],
                     sub["argmax_lm"][cell_c], lm_c, comp["K_c"], comp["eps_c"], omega_time=omega_c,
                 )
-                self.vel_prior_weight_ = max(self.vel_prior_weight_, w_cal)
-                if w_cal > 0.0:
+                self.vel_prior_weight_ = max(self.vel_prior_weight_, w_cal_c)
+                if w_cal_c > 0.0:
                     comp_has_flux = True
-                    omega_c = w_vel if omega_c is None else (omega_c + w_vel)
+                    omega_c = w_vel_c if omega_c is None else (omega_c + w_vel_c)
 
             if len(cell_c) > 16384:
                 _rng_st = np.random.default_rng(self.random_state + comp["cid"])
@@ -421,11 +433,43 @@ class Rheon:
             P_c = op_one["P"].copy()
             pi_c = op_one["pi"].copy()
 
-            if has_time and comp_has_flux and wfr is not None:
-                P_fwd_c = wfr["P_fwd"][np.ix_(lm_c, lm_c)]
-                P_c = P_fwd_c / np.maximum(P_fwd_c.sum(axis=1, keepdims=True), 1e-30)
-                pi_c, st_conv = _stationary_dist(P_c, pi_c)
-                self.converged_["stationary"] = self.converged_["stationary"] and st_conv
+            Pi_list_c = None
+            rhos_c_use = None
+            J_c_hodge = None
+            D_cost_geo_c = None
+            if has_time and time_has_flux and wfr is not None and time_labels is not None:
+                tl_use = sub["tl_binned"] if sub.get("tl_binned") is not None else np.asarray(time_labels, dtype=np.float64)
+                tl_c_act = tl_use[cell_c]
+                fin_tl_c = tl_c_act[np.isfinite(tl_c_act)]
+                uniq_t_all = wfr["uniq_t"]
+                active_t_mask = np.isin(uniq_t_all, np.unique(fin_tl_c)) if len(fin_tl_c) > 0 else np.ones(len(uniq_t_all), dtype=bool)
+                if int(np.sum(active_t_mask)) < 2:
+                    active_t_mask = np.ones(len(uniq_t_all), dtype=bool)
+                rhos_c_raw = wfr["rhos"][np.ix_(active_t_mask, lm_c)]
+                row_sums_c = rhos_c_raw.sum(axis=1, keepdims=True)
+                valid_rows = row_sums_c[:, 0] > 1e-12
+                if int(np.sum(valid_rows)) >= 2:
+                    rhos_c_use = rhos_c_raw[valid_rows] / row_sums_c[valid_rows]
+                    uniq_t_c = uniq_t_all[active_t_mask][valid_rows]
+                else:
+                    rhos_c_use = rhos_c_raw / np.maximum(row_sums_c, 1e-15)
+                    uniq_t_c = uniq_t_all[active_t_mask]
+                is_staggered = len(uniq_t_c) < len(uniq_t_all)
+                if (w_cal_c > 0.0 and w_vel_c is not None) or is_staggered or len(comp_list) > 1:
+                    wfr_c = solve_unbalanced_wfr_timecourse(
+                        rhos_c_use, uniq_t_c, Dc, comp["K_c"], comp["mass_c"], comp["eps_c"],
+                        d_glob_wfr, omega_tilt=(w_vel_c if (w_cal_c > 0.0 and w_vel_c is not None) else None),
+                    )
+                    Pi_list_c = wfr_c["Pi_list"]
+                    J_c_hodge = wfr_c["J_wfr"]
+                    D_cost_geo_c = wfr_c["D_geo"]
+                    t_mean_c = wfr_c["t_mean_lm"]
+                    self.growth_lm_[lm_c] = wfr_c["growth_lm"]
+                    self.converged_["sinkhorn"] = self.converged_["sinkhorn"] and bool(wfr_c.get("converged", True))
+                else:
+                    Pi_list_c = [pk[np.ix_(lm_c, lm_c)] for pk in wfr["Pi_list"]]
+                    J_c_hodge = wfr["J_wfr"][np.ix_(lm_c, lm_c)]
+                    D_cost_geo_c = wfr["D_geo"][np.ix_(lm_c, lm_c)]
             elif omega_c is not None:
                 P_c = P_c * np.exp(np.clip(0.5 * omega_c, -6.0, 6.0))
                 P_c /= np.maximum(P_c.sum(axis=1, keepdims=True), 1e-30)
@@ -433,10 +477,9 @@ class Rheon:
                 self.converged_["stationary"] = self.converged_["stationary"] and st_conv
 
             has_h1 = h1["n_cycles"] > 0
-            # Exact zero-constant Hodge harmonic-vs-gradient energy test (separates convergent diamonds from cycles!)
-            if has_h1 and has_time and comp_has_flux and wfr is not None:
-                J_c = wfr["J_wfr"][np.ix_(lm_c, lm_c)]
-                e_harm, e_grad = _hodge_harmonic_vs_gradient(J_c, h1["cocycles"][0], Mc)
+            # Exact W_e-orthogonal Hodge harmonic-vs-gradient energy test (separates convergent diamonds from cycles!)
+            if has_h1 and J_c_hodge is not None:
+                e_harm, e_grad = _hodge_harmonic_vs_gradient(J_c_hodge, h1["cocycles"][0], Mc)
                 if e_grad > e_harm:
                     has_h1 = False
 
@@ -502,24 +545,9 @@ class Rheon:
                 roots = [explicit_root_lm]
                 sinks = _exclude_root_tips(explicit_root_lm)
                 orient_ok = True
-            elif has_time and comp_has_flux and not has_h1 and wfr is not None:
-                # Active-timeslice slicing for staggered multi-component timecourses
-                tl_use = sub["tl_binned"] if sub.get("tl_binned") is not None else np.asarray(time_labels, dtype=np.float64)
-                tl_c_act = tl_use[cell_c]
-                fin_tl_c = tl_c_act[np.isfinite(tl_c_act)]
-                uniq_t_all = wfr["uniq_t"]
-                active_t_mask = np.isin(uniq_t_all, np.unique(fin_tl_c)) if len(fin_tl_c) > 0 else np.ones(len(uniq_t_all), dtype=bool)
-                if int(np.sum(active_t_mask)) < 2:
-                    active_t_mask = np.ones(len(uniq_t_all), dtype=bool)
-                rhos_c = wfr["rhos"][np.ix_(active_t_mask, lm_c)]
-                row_sums_c = rhos_c.sum(axis=1, keepdims=True)
-                valid_rows = row_sums_c[:, 0] > 1e-12
-                if int(np.sum(valid_rows)) >= 2:
-                    rhos_c = rhos_c[valid_rows] / row_sums_c[valid_rows]
-                else:
-                    rhos_c = rhos_c / np.maximum(row_sums_c, 1e-15)
+            elif has_time and time_has_flux and not has_h1 and rhos_c_use is not None:
                 delta_lms_c = float((1.0 / np.pi) * np.sqrt(2.0 * comp["d_c"] / max(comp["mu1"], 1e-6)))
-                roots, sinks = find_timecourse_roots_and_sinks(rhos_c, Dc, comp["eps_c"], delta_lms=delta_lms_c)
+                roots, sinks = find_timecourse_roots_and_sinks(rhos_c_use, Dc, comp["eps_c"], delta_lms=delta_lms_c)
                 orient_ok = True
             elif has_h1 or explicit_pot_lm is not None or shannon_pot_lm is not None or omega_c is not None:
                 pot_use = explicit_pot_lm[lm_c] if explicit_pot_lm is not None else (
@@ -546,10 +574,12 @@ class Rheon:
 
             tpt = solve_tpt_and_pseudotime(
                 P_c, pi_c, D_geo_c, edge_mask_c, edge_len_c, roots, sinks, Zc,
-                t_mean_lm=t_mean_c if (has_time and comp_has_flux) else None,
-                D_cost_geo=wfr["D_geo"][np.ix_(lm_c, lm_c)] if (has_time and comp_has_flux and wfr is not None) else None,
+                t_mean_lm=t_mean_c if (has_time and time_has_flux) else None,
+                D_cost_geo=D_cost_geo_c,
                 op_local=op_one,
                 branch_offset=fate_offset,
+                Pi_list=Pi_list_c,
+                rhos_c=rhos_c_use,
             )
             fate_offset += tpt["fate_probs"].shape[1]
             self.phi_lm_[lm_c] = tpt["pseudotime"]

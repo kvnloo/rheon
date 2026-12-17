@@ -1,8 +1,8 @@
 """
 Neumann Heat-Kernel Reflection & 0-D Morse Persistence Tip Discovery,
 2-Step Smoothed Coifman-Lafon Diffusion-Tensor Unrooted Origin,
-Arm-Length-Invariant Gromov-Product Committed Cores, Exact M-Matrix TPT Committors,
-and Hodge-Integrated Reactive Arc-Length Pseudotime for Rheon v0.5.0.
+Exact Doob h-Transform & Finite-Time TPT Committors,
+and Crane Heat-Method Hodge Arc-Length Pseudotime for Rheon v0.6.0.
 """
 from __future__ import annotations
 from typing import Optional
@@ -181,6 +181,7 @@ def _test_directional_trend_calibrated(
     cell_sq: Optional[np.ndarray] = None,
     expect_decreasing: bool = True,
     n_comps: int = 1,
+    n_splits: int = 1,
 ) -> bool:
     """
     Calibrated FWER <= 0.05 directional trend test along the unoriented geodesic root-to-sink
@@ -198,7 +199,7 @@ def _test_directional_trend_calibrated(
     d_r = np.min(D_geo[roots], axis=0)
     d_s = np.min(D_geo[sinks], axis=0)
     s_lm = d_r / np.maximum(d_r + d_s, 1e-12)
-    alpha_k = 0.05 / max(1, int(n_comps))
+    alpha_k = 0.05 / max(1, int(n_comps) * max(1, int(n_splits)))
     sign_dir = -1.0 if expect_decreasing else 1.0
 
     if cell_cnt is not None and cell_sum is not None and cell_sq is not None:
@@ -301,7 +302,8 @@ def partition_tips_by_prior(
         rts, snk = _split_1d(t_sm[tips])
         ok_t = _test_directional_trend_calibrated(
             D_geo, rts, snk, t_sm,
-            time_cell_cnt, time_cell_sum, time_cell_sq, expect_decreasing=False, n_comps=n_comps,
+            time_cell_cnt, time_cell_sum, time_cell_sq, expect_decreasing=False,
+            n_comps=n_comps, n_splits=max(2, 2 * (len(tips) - 1)),
         )
         return rts, snk, ok_t
     if omega_ext is not None and np.max(np.abs(omega_ext)) > 1e-6:
@@ -327,10 +329,36 @@ def partition_tips_by_prior(
             snk = snk + lo_rts
         ok_p = _test_directional_trend_calibrated(
             D_geo, rts, snk, pot_sm, pot_cell_cnt, pot_cell_sum, pot_cell_sq,
-            expect_decreasing=True, n_comps=n_comps,
+            expect_decreasing=True, n_comps=n_comps, n_splits=max(2, 2 * (len(tips) - 1)),
         )
         return rts, snk, ok_p
     return [tips[0]], tips[1:], False
+
+
+def _solve_singleton_committors(P_mat: np.ndarray, sinks: list[int]) -> np.ndarray:
+    """Solve raw forward hitting probabilities q_k^+ to singleton Dirichlet tips S_k = {s_k}."""
+    Mc = P_mat.shape[0]
+    K = len(sinks)
+    q = np.zeros((Mc, max(K, 1)), dtype=np.float64)
+    if K <= 1:
+        q[:, 0] = 1.0
+        return q
+    Q_mat = P_mat - np.eye(Mc)
+    sink_mask = np.zeros(Mc, dtype=bool)
+    sink_mask[sinks] = True
+    free = np.where(~sink_mask)[0]
+    if len(free) == 0:
+        for k, s_k in enumerate(sinks):
+            q[s_k, k] = 1.0
+    else:
+        Q_ff = sp.csc_matrix(-Q_mat[np.ix_(free, free)] + 1e-12 * np.eye(len(free)))
+        lu_ff = splu(Q_ff)
+        for k, s_k in enumerate(sinks):
+            q[s_k, k] = 1.0
+            rhs = Q_mat[free, s_k]
+            q[free, k] = np.clip(lu_ff.solve(rhs), 0.0, 1.0)
+    rs = q.sum(axis=1, keepdims=True)
+    return np.divide(q, rs, out=np.full_like(q, 1.0 / K), where=rs > 1e-12)
 
 
 def solve_tpt_and_pseudotime(
@@ -346,94 +374,144 @@ def solve_tpt_and_pseudotime(
     D_cost_geo: Optional[np.ndarray] = None,
     op_local: Optional[dict] = None,
     branch_offset: int = 0,
+    Pi_list: Optional[list[np.ndarray]] = None,
+    rhos_c: Optional[np.ndarray] = None,
 ) -> dict:
     """
-    Unified Non-Equilibrium Transition Path Theory (TPT) forward committors with
-    arm-length-invariant Gromov-Product committed cores (applied identically across
-    BOTH snapshot and multi-timepoint regimes!), exact NESS reactive current J_eff,
-    and Hodge-integrated reactive arc-length pseudotime.
+    Exact Transition Path Theory (TPT) forward committors, reactive current J_eff, and
+    Crane heat-method continuous Hodge-integrated arc-length pseudotime:
+      - Snapshot mode: singleton Dirichlet tips + exact Doob h-transform (Bayesian uniform-prior
+        posterior q_k^+ / q_k^+(R)), eliminating hierarchical Gromov-core inversions and arm clamping.
+      - Time-course mode (when Pi_list and rhos_c are provided): exact time-inhomogeneous finite-time
+        TPT (backward/forward Chapman-Kolmogorov recursion on {Pi_k} with Coifman-Lafon equilibrium
+        terminal closure), avoiding sink-trapped stationary distribution collapse at large T.
+      - Pseudotime: continuous unit-tangent gradient projection <(X_u + X_v)/2, z_v - z_u>
+        (Crane et al., 2013), replacing discontinuous np.sign targets and tanh weights (falling
+        back to np.sign(d_from_root) only on edges whose midpoint tangent norm is <= 1e-12).
     """
     Mc = P.shape[0]
-    Q = P - np.eye(Mc)
     K = len(sinks)
-    D_use = D_cost_geo if D_cost_geo is not None else D_geo
-
-    # Unified Gromov-Product committed terminal cores for all K >= 2 regimes (zero snapshot-vs-timecourse swap!)
-    sink_cores: list[np.ndarray] = []
-    if K >= 2:
-        root_set = set(roots)
-        d_root_all = np.min(D_use[roots], axis=0)
-        reaches = []
-        for k, s_k in enumerate(sinks):
-            # Exact Gromov product: distance from bifurcation saddle to terminal tip s_k
-            gp_k = min(0.5 * (d_root_all[s_k] + D_use[s_k, sinks[j]] - d_root_all[sinks[j]]) for j in range(K) if j != k)
-            reaches.append(max(float(gp_k), 1e-6))
-        r_commit = 0.5 * min(reaches)
-        gp_mat = np.vstack([0.5 * (d_root_all + d_root_all[s_k] - D_use[s_k]) for s_k in sinks])
-        for k, s_k in enumerate(sinks):
-            other_gp = np.max(np.delete(gp_mat, k, axis=0), axis=0)
-            post_saddle = gp_mat[k] - other_gp
-            core = post_saddle >= r_commit
-            core[s_k] = True
-            for r in root_set:
-                core[r] = False
-            sink_cores.append(core)
-    else:
-        for s_k in sinks:
-            c = np.zeros(Mc, dtype=bool)
-            c[s_k] = True
-            sink_cores.append(c)
-
-    all_sink_mask = np.zeros(Mc, dtype=bool)
-    for c in sink_cores:
-        all_sink_mask |= c
-
-    # Forward committors q_k^+ via sparse M-matrix linear solve
-    fate_probs = np.zeros((Mc, max(K, 1)), dtype=np.float64)
-    if K == 1:
-        fate_probs[:, 0] = 1.0
-    else:
-        free = np.where(~all_sink_mask)[0]
-        if len(free) == 0:
-            for k, c in enumerate(sink_cores):
-                fate_probs[c, k] = 1.0
-        else:
-            Q_ff = sp.csc_matrix(-Q[np.ix_(free, free)] + 1e-12 * np.eye(len(free)))
-            lu_ff = splu(Q_ff)
-            for k, c in enumerate(sink_cores):
-                fate_probs[c, k] = 1.0
-                rhs = Q[np.ix_(free, np.where(c)[0])].sum(axis=1)
-                fate_probs[free, k] = np.clip(lu_ff.solve(rhs), 0.0, 1.0)
-        rs = fate_probs.sum(axis=1, keepdims=True)
-        fate_probs = np.divide(fate_probs, rs, out=np.full_like(fate_probs, 1.0 / K), where=rs > 1e-12)
-
-    fp_safe = np.clip(fate_probs, 1e-12, 1.0)
-    fate_entropy = -np.sum(fp_safe * np.log(fp_safe), axis=1)
-
-    # Exact NESS reactive current J_eff across BOTH snapshot and time-course regimes
     root_mask = np.zeros(Mc, dtype=bool)
     root_mask[roots] = True
     sink_tip_mask = np.zeros(Mc, dtype=bool)
     sink_tip_mask[sinks] = True
     bnd = root_mask | sink_tip_mask
     interior = np.where(~bnd)[0]
-    q_plus_tot = np.zeros(Mc, dtype=np.float64)
-    q_plus_tot[sink_tip_mask] = 1.0
-    q_minus = np.zeros(Mc, dtype=np.float64)
-    q_minus[root_mask] = 1.0
-    if len(interior) > 0:
-        Q_ii = sp.csr_matrix(-Q[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
-        q_plus_tot[interior] = np.clip(spsolve(Q_ii, Q[np.ix_(interior, np.where(sink_tip_mask)[0])].sum(axis=1)), 0.0, 1.0)
-        Q_rev = (pi[:, None] * Q).T / np.maximum(pi[:, None], 1e-30)
-        np.fill_diagonal(Q_rev, 0.0)
-        np.fill_diagonal(Q_rev, -Q_rev.sum(axis=1))
-        Qr_ii = sp.csr_matrix(-Q_rev[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
-        q_minus[interior] = np.clip(spsolve(Qr_ii, Q_rev[np.ix_(interior, np.where(root_mask)[0])].sum(axis=1)), 0.0, 1.0)
-    J_raw = pi[:, None] * q_minus[:, None] * P * q_plus_tot[None, :]
-    J_net = J_raw - J_raw.T
-    J_eff = np.maximum(J_net, 0.0)
 
-    # Single unified Hodge-integrated arc-length pseudotime: d_0^* d_0 Phi = d_0^*(w_e * sgn_e * ell_e)
+    use_finite_time = (
+        Pi_list is not None
+        and len(Pi_list) >= 1
+        and rhos_c is not None
+        and len(rhos_c) == len(Pi_list) + 1
+    )
+
+    if use_finite_time:
+        P_eq = op_local["P"] if (op_local is not None and "P" in op_local) else P
+        Q_eq = P_eq - np.eye(Mc)
+        q_eq = _solve_singleton_committors(P_eq, sinks)
+        q_eq_tot = np.zeros(Mc, dtype=np.float64)
+        q_eq_tot[sink_tip_mask] = 1.0
+        if len(interior) > 0:
+            Q_ii = sp.csr_matrix(-Q_eq[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
+            rhs_tot = Q_eq[np.ix_(interior, np.where(sink_tip_mask)[0])].sum(axis=1)
+            q_eq_tot[interior] = np.clip(spsolve(Q_ii, rhs_tot), 0.0, 1.0)
+
+        T_c = len(rhos_c)
+        P_steps: list[np.ndarray] = []
+        B_steps: list[np.ndarray] = []
+        for Pi_k in Pi_list:
+            m_out = Pi_k.sum(axis=1, keepdims=True)
+            m_in = Pi_k.sum(axis=0, keepdims=True).T
+            P_k = np.divide(Pi_k, m_out, out=np.eye(Mc, dtype=np.float64), where=m_out > 1e-30)
+            B_k = np.divide(Pi_k.T, m_in, out=np.eye(Mc, dtype=np.float64), where=m_in > 1e-30)
+            P_steps.append(P_k)
+            B_steps.append(B_k)
+
+        q_plus_seq = [None] * T_c
+        q_plus_seq[T_c - 1] = q_eq.copy()
+        q_pt_seq = [None] * T_c
+        q_pt_seq[T_c - 1] = q_eq_tot.copy()
+        for k in range(T_c - 2, -1, -1):
+            q_k = P_steps[k] @ q_plus_seq[k + 1]
+            if K >= 2:
+                for c_idx, s_c in enumerate(sinks):
+                    q_k[s_c, :] = 0.0
+                    q_k[s_c, c_idx] = 1.0
+            q_plus_seq[k] = q_k
+
+            qt_k = P_steps[k] @ q_pt_seq[k + 1]
+            qt_k[sink_tip_mask] = 1.0
+            qt_k[root_mask] = 0.0
+            q_pt_seq[k] = qt_k
+
+        q_minus_seq = [None] * T_c
+        q_m0 = np.clip(1.0 - q_eq_tot, 0.0, 1.0)
+        q_m0[root_mask] = 1.0
+        q_m0[sink_tip_mask] = 0.0
+        q_minus_seq[0] = q_m0
+        for k in range(T_c - 1):
+            qm_next = B_steps[k] @ q_minus_seq[k]
+            qm_next[root_mask] = 1.0
+            qm_next[sink_tip_mask] = 0.0
+            q_minus_seq[k + 1] = qm_next
+
+        # Exact time-integrated reactive current (zero division by vanishing stationary pi)
+        J_raw = np.zeros((Mc, Mc), dtype=np.float64)
+        for k, Pi_k in enumerate(Pi_list):
+            J_raw += q_minus_seq[k][:, None] * Pi_k * q_pt_seq[k + 1][None, :]
+        J_net = J_raw - J_raw.T
+        J_eff = np.maximum(J_net, 0.0)
+
+        # Occupancy-marginalized forward fate committors across observed slices
+        occ = np.sum(rhos_c, axis=0)
+        fate_num = np.zeros((Mc, max(K, 1)), dtype=np.float64)
+        for k in range(T_c):
+            fate_num += rhos_c[k][:, None] * q_plus_seq[k]
+        fate_probs = np.divide(fate_num, occ[:, None], out=q_eq.copy(), where=occ[:, None] > 1e-12)
+        if K >= 2:
+            for c_idx, s_c in enumerate(sinks):
+                fate_probs[s_c, :] = 0.0
+                fate_probs[s_c, c_idx] = 1.0
+            rs = fate_probs.sum(axis=1, keepdims=True)
+            fate_probs = np.divide(fate_probs, rs, out=np.full_like(fate_probs, 1.0 / K), where=rs > 1e-12)
+        else:
+            fate_probs[:, 0] = 1.0
+    else:
+        fate_probs = _solve_singleton_committors(P, sinks)
+        if K >= 2 and t_mean_lm is None:
+            # Exact Doob h-transform / Bayesian uniform-prior calibration removes harmonic arm-length bias
+            root_free = [r for r in roots if not sink_tip_mask[r]]
+            if not root_free:
+                root_free = list(roots)
+            q_root = np.mean(fate_probs[root_free], axis=0)
+            scale = np.where(q_root > 1e-12, 1.0 / np.maximum(q_root, 1e-12), 1.0)
+            fate_probs = fate_probs * scale[None, :]
+            rs = fate_probs.sum(axis=1, keepdims=True)
+            fate_probs = np.divide(fate_probs, rs, out=np.full_like(fate_probs, 1.0 / K), where=rs > 1e-12)
+
+        # Exact NESS reactive current J_eff
+        Q = P - np.eye(Mc)
+        q_plus_tot = np.zeros(Mc, dtype=np.float64)
+        q_plus_tot[sink_tip_mask] = 1.0
+        q_minus = np.zeros(Mc, dtype=np.float64)
+        q_minus[root_mask] = 1.0
+        if len(interior) > 0:
+            Q_ii = sp.csr_matrix(-Q[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
+            q_plus_tot[interior] = np.clip(spsolve(Q_ii, Q[np.ix_(interior, np.where(sink_tip_mask)[0])].sum(axis=1)), 0.0, 1.0)
+            Q_rev = (pi[:, None] * Q).T / np.maximum(pi[:, None], 1e-30)
+            np.fill_diagonal(Q_rev, 0.0)
+            np.fill_diagonal(Q_rev, -Q_rev.sum(axis=1))
+            Qr_ii = sp.csr_matrix(-Q_rev[np.ix_(interior, interior)] + 1e-12 * np.eye(len(interior)))
+            q_minus[interior] = np.clip(spsolve(Qr_ii, Q_rev[np.ix_(interior, np.where(root_mask)[0])].sum(axis=1)), 0.0, 1.0)
+        J_raw = pi[:, None] * q_minus[:, None] * P * q_plus_tot[None, :]
+        J_net = J_raw - J_raw.T
+        J_eff = np.maximum(J_net, 0.0)
+
+    fp_safe = np.clip(fate_probs, 1e-12, 1.0)
+    fate_entropy = -np.sum(fp_safe * np.log(fp_safe), axis=1)
+
+    # Crane heat-method continuous Hodge-integrated arc-length pseudotime:
+    # d_0^* W d_0 Phi = d_0^* W omega, with omega_uv = <(X_u + X_v)/2, z_v - z_u>
     d_from_root = np.min(D_geo[roots], axis=0)
     u_idx, v_idx = np.where(np.triu(edge_mask, k=1))
     if len(u_idx) == 0:
@@ -441,9 +519,14 @@ def solve_tpt_and_pseudotime(
     else:
         ell = edge_len[u_idx, v_idx]
         w_e = 1.0 / np.maximum(ell ** 2, 1e-12)
+        P_grad = op_local["P"] if (op_local is not None and "P" in op_local) else P
+
+        def _unit_rows(V: np.ndarray) -> np.ndarray:
+            nrm = np.linalg.norm(V, axis=1, keepdims=True)
+            return np.divide(V, nrm, out=np.zeros_like(V), where=nrm > 1e-12)
+
         if t_mean_lm is not None:
-            # Canonical spectral resolvent (I + L / mu_1)^{-1} t_mean_lm smooths discrete time slabs
-            # into a continuous progression along the manifold, blended with exact reactive current J_net
+            # Resolvent-smoothed time gradient (I + L / mu_1)^{-1} t_mean_lm + WFR reactive flux direction
             if op_local is not None and "psi" in op_local and "mu" in op_local and len(op_local["mu"]) >= 2:
                 psi_l = op_local["psi"]
                 mu_l = np.asarray(op_local["mu"], dtype=np.float64)
@@ -453,22 +536,21 @@ def solve_tpt_and_pseudotime(
                 t_smooth = psi_l @ (coeffs_t / (1.0 + mu_l / mu1_l))
             else:
                 t_smooth = t_mean_lm
-            j_uv = J_net[u_idx, v_idx]
-            j_nz = np.abs(j_uv[np.abs(j_uv) > 1e-12])
-            j_scale = float(np.median(j_nz)) if len(j_nz) > 0 else 1.0
-            dt_uv = t_smooth[v_idx] - t_smooth[u_idx]
-            dt_nz = np.abs(dt_uv[np.abs(dt_uv) > 1e-12])
-            dt_scale = float(np.median(dt_nz)) if len(dt_nz) > 0 else 1.0
-            dg_uv = d_from_root[v_idx] - d_from_root[u_idx]
-            dg_scale = float(np.std(dg_uv)) + 1e-12
-            sgn = np.sign(
-                np.tanh(dt_uv / dt_scale)
-                + 0.5 * np.tanh(j_uv / j_scale)
-                + 0.05 * np.tanh(dg_uv / dg_scale)
-            )
+            W_t = P_grad * (t_smooth[None, :] - t_smooth[:, None])
+            X_t = (W_t @ Zc) - (W_t.sum(axis=1, keepdims=True) * Zc)
+            X_j = (J_net @ Zc) - (J_net.sum(axis=1, keepdims=True) * Zc)
+            X_a = _unit_rows(X_t) + _unit_rows(X_j)
         else:
-            sgn = np.sign(d_from_root[v_idx] - d_from_root[u_idx])
-        target = sgn * ell
+            W_d = P_grad * (d_from_root[None, :] - d_from_root[:, None])
+            X_a = (W_d @ Zc) - (W_d.sum(axis=1, keepdims=True) * Zc)
+
+        X_hat = _unit_rows(X_a)
+        x_mid = 0.5 * (X_hat[u_idx] + X_hat[v_idx])
+        dz_e = Zc[v_idx] - Zc[u_idx]
+        target = np.sum(x_mid * dz_e, axis=1)
+        zero_mid = np.linalg.norm(x_mid, axis=1) <= 1e-12
+        if np.any(zero_mid):
+            target[zero_mid] = np.sign(d_from_root[v_idx[zero_mid]] - d_from_root[u_idx[zero_mid]]) * ell[zero_mid]
 
         n_e = len(u_idx)
         rows = np.concatenate([np.arange(n_e), np.arange(n_e)])

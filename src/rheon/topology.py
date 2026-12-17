@@ -1,6 +1,6 @@
 """
 Weighted-Rips / DTM Persistent H^1 Cohomology and Riemannian Harmonic Circular
-Coordinates for Rheon v0.5.0.
+Coordinates for Rheon v0.6.0.
 
 Computes Weighted-Rips / DTM persistent H^1 cohomology over Z/47Z in denoised manifold
 space Z_c using self-scaled 5-NN DTM births, calibrated via a Bobrowski-Kahle universal
@@ -69,7 +69,8 @@ def weighted_rips_h1(
 
     Ms = len(sub_idx)
     Ds = D_c[np.ix_(sub_idx, sub_idx)]
-    D_wr, eps_obs = _dtm_weighted_rips(Ds, d_c)
+    d_null = min(dim_z, 2)
+    D_wr, eps_obs = _dtm_weighted_rips(Ds, float(d_null))
 
     p_prime = 47
     res = ripser(D_wr, distance_matrix=True, maxdim=1, coeff=p_prime, do_cocycles=True)
@@ -99,7 +100,6 @@ def weighted_rips_h1(
         cov_z = np.array([[float(cov_z)]])
     ev_n, V_n = np.linalg.eigh(0.5 * (cov_z + cov_z.T))
     ord_ev = np.argsort(ev_n)[::-1]
-    d_null = min(dim_z, 2)
     ev_top = np.maximum(ev_n[ord_ev[:d_null]], 0.0)
     L_n = V_n[:, ord_ev[:d_null]] * np.sqrt(ev_top)[None, :]
 
@@ -189,7 +189,7 @@ def weighted_rips_h1(
             "birth": b_j, "death": d_j, "ratio": r_val, "null_ref": null_ref,
             "r_mid": r_mid, "theta": theta_full, "harm_speed": harm_speed,
             "core_mask": core_mask, "sub_idx": sub_idx,
-            "edges_u": edges_u, "edges_v": edges_v, "eta_e": eta_e,
+            "edges_u": edges_u, "edges_v": edges_v, "eta_e": eta_e, "w_e": w_e,
         })
         if len(accepted) >= 3:
             break
