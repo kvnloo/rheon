@@ -65,6 +65,9 @@ def gavish_donoho_denoise(
     """
     Gavish-Donoho (2014/2017) Marchenko-Pastur optimal Frobenius singular-value shrinkage
     with chunked float64 centering and internal RMS scale normalization.
+
+    Returns dict with ``r_gd`` (retained subspace rank ``V_r.shape[1]``), ``r_mp``
+    (raw Marchenko-Pastur spike count above ``tau_gd``), and ``r_subspace``.
     """
     X = np.asarray(X)
     N, D = X.shape
@@ -87,7 +90,8 @@ def gavish_donoho_denoise(
         return {
             "X_den": np.zeros((N, 1), dtype=np.float64),
             "mean": mean, "rms_scale": 0.0, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
-            "s": np.zeros(min(N, D)), "r_gd": 0, "sigma_mp2": 0.0, "tau_gd": 0.0,
+            "s": np.zeros(min(N, D)), "r_gd": 0, "r_mp": 0, "r_subspace": 0,
+            "sigma_mp2": 0.0, "tau_gd": 0.0,
         }
 
     Xs = Xs_raw / rms_scale
@@ -108,7 +112,8 @@ def gavish_donoho_denoise(
         return {
             "X_den": np.zeros((N, 1), dtype=np.float64),
             "mean": mean, "rms_scale": rms_scale, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
-            "s": s, "r_gd": 0, "sigma_mp2": 0.0, "tau_gd": 0.0,
+            "s": s, "r_gd": 0, "r_mp": 0, "r_subspace": 0,
+            "sigma_mp2": 0.0, "tau_gd": 0.0,
         }
 
     # Restrict to the exact nonzero-variance support subspace first (making zero-column padding
@@ -120,7 +125,8 @@ def gavish_donoho_denoise(
         return {
             "X_den": np.zeros((N, 1), dtype=np.float64),
             "mean": mean, "rms_scale": rms_scale, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
-            "s": s, "r_gd": 0, "sigma_mp2": 0.0, "tau_gd": 0.0,
+            "s": s, "r_gd": 0, "r_mp": 0, "r_subspace": 0,
+            "sigma_mp2": 0.0, "tau_gd": 0.0,
         }
 
     # Exact Gavish-Donoho bulk edge over the nonzero support singular values s_nz.
@@ -137,13 +143,16 @@ def gavish_donoho_denoise(
         # No low-rank covariance spikes above the isotropic Marchenko-Pastur bulk:
         # retain all r_nz support directions unshrunk and let the single unified Schwarz BIC
         # Gaussian-null law in test_component_static_null govern abstention identically on all paths.
+        # Keep r_gd == r_nz (retained subspace rank) for downstream projection callers, while
+        # exposing r_mp == 0 for the raw Marchenko-Pastur spike count.
         V_r = V[:, :r_nz]
         shrink = np.ones(r_nz, dtype=np.float64)
         proj = V_r / rms_scale
         X_den = _project_linear_streaming(X, mean, proj, device=device)
         return {
             "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
-            "s": s, "r_gd": r_nz, "sigma_mp2": 0.0, "tau_gd": float(tau_gd),
+            "s": s, "r_gd": r_nz, "r_mp": 0, "r_subspace": r_nz,
+            "sigma_mp2": 0.0, "tau_gd": float(tau_gd),
         }
 
     n_big = float(max(m, r_nz))
@@ -156,7 +165,8 @@ def gavish_donoho_denoise(
     X_den = _project_linear_streaming(X, mean, proj, device=device)
     return {
         "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
-        "s": s, "r_gd": r_gd, "sigma_mp2": sigma_mp2, "tau_gd": float(tau_gd),
+        "s": s, "r_gd": r_gd, "r_mp": r_gd, "r_subspace": r_gd,
+        "sigma_mp2": sigma_mp2, "tau_gd": float(tau_gd),
     }
 
 
@@ -867,7 +877,7 @@ def test_component_static_null(
     Tests the Gavish-Donoho signal subspace Y in R^{N_c x r} (whitened to zero mean,
     identity covariance) against the exact Gaussian null Y ~ N(0, I_r):
       - Marginal Jarque-Bera normality statistic T_JB = (N_c / 6) * sum_j (S_j^2 + K_j^2 / 4)  ~ chi^2_{2r}
-      - Radial chi^2_r variance statistic        T_R  = (N_c / (8 r^2)) * (Var(||y||^2) - 2r)^2 ~ chi^2_1
+      - Radial chi^2_r variance statistic        T_R  = (N_c / (8 r^2 + 48 r)) * (Var(||y||^2) - 2r)^2 ~ chi^2_1
       - Exact Schwarz BIC: delta_BIC = (T_JB + T_R) - (2r + 1) * ln(N_c)
 
     Single unified abstention law across both spike and isotropic-bulk paths:
@@ -889,14 +899,12 @@ def test_component_static_null(
         X_sub = np.asarray(X_orig_c, dtype=np.float64)
 
     gd_c = gavish_donoho_denoise(X_sub, seed=seed, device="cpu")
-    r_gd = gd_c["r_gd"]
-    if r_gd == 0:
+    r_gd = gd_c.get("r_subspace", gd_c["r_gd"])
+    if r_gd == 0 or gd_c["rms_scale"] <= 0.0:
         return {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
 
-    Xc = X_sub - X_sub.mean(axis=0, keepdims=True)
-    _, s, Vt = np.linalg.svd(Xc, full_matrices=False)
-    r_sig = min(r_gd, len(s))
-    U_sig = Xc @ Vt[:r_sig].T
+    Xc = X_sub - gd_c["mean"]
+    U_sig = Xc @ gd_c["V_r"]
     std_sig = np.std(U_sig, axis=0)
     keep = std_sig > 1e-10 * (float(np.max(std_sig)) + 1e-12)
     if not np.any(keep):
