@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rheon-sc"
-version = "0.6.0"
+version = "0.6.1"
 description = "Self-calibrating, splicing-free manifold flow, persistent-cohomology cycle, and non-equilibrium cell-fate inference at million-cell scale."
 readme = "README.md"
 license = "MIT"

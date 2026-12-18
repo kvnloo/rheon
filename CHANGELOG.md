@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.1 (2026-12-17)
+
+- Zero-safe, scale-invariant `velocity_prior` calibration (#6, @birnayt): removes `+ 1e-12` denominator bias driving `w -> 1.0` on zero/tiny priors.
+- Deterministic row-permutation-invariant subsampling above `N = 16,384` (#7, @birnayt): `float64`-accumulated sparse column sums (safe on `scipy 1.16+`), deterministic TWO-NN norm-rank sampling, and in-memory `X_den` multi-component ranking (`Hydra 22.7k` `1.0e-14`, `Zebrafish 36.7k` `2.2e-12`, `60k float32` `1.2e-11`).
+- Constant-input (`rms_scale == 0`) velocity-projection guard (#8, @birnayt): avoids `(N, 1)` vs `(N, D)` broadcast crash and removes unreachable `transform()` branch.
+
 ## v0.6.0
 
 Rheon v0.6.0 fixes four mathematical limitations in bandwidth selection, hierarchical fate calibration, longitudinal transition-path theory, and Hodge pseudotime integration. It retains zero tuning knobs, 0/852 Gaussian static-null false trajectories, CPU/CUDA parity within 1.64e-14, and constant 0.149 GB peak allocated VRAM across 200k–2M cells on an H100 GPU.
