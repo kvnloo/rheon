@@ -3,7 +3,7 @@ message: "If you use this software in your research, please cite it as below."
 title: "Rheon: Splicing-Free Manifold Flow, Pseudotime, and Cell-Fate Inference"
 type: software
 version: "0.7.0"
-date-released: "2026-12-17"
+date-released: "2026-12-19"
 license: MIT
 repository-code: "https://github.com/openevidence/rheon"
 url: "https://github.com/openevidence/rheon"

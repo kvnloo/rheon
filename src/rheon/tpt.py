@@ -1,8 +1,8 @@
 """
 Neumann Heat-Kernel Reflection & 0-D Morse Persistence Tip Discovery,
-2-Step Smoothed Coifman-Lafon Diffusion-Tensor Unrooted Origin,
-Exact Doob h-Transform & Finite-Time TPT Committors,
-and Crane Heat-Method Hodge Arc-Length Pseudotime for Rheon v0.6.0.
+Multi-Scale Dyadic Coifman-Lafon Diffusion-Tensor Unrooted Origin,
+Screened Feynman-Kac Robin & Finite-Time TPT Committors,
+and Fermat-2 Crane Hodge Arc-Length Pseudotime for Rheon v0.7.0.
 """
 from __future__ import annotations
 from typing import Optional
@@ -160,9 +160,9 @@ def discover_tips_and_origin(
     adj_local: Optional[np.ndarray] = None,
 ) -> dict:
     """
-    1. Neumann heat-kernel return diagonal p_{1/mu_2}(z, z) tip isolation via exact 0-D Morse
-       superlevel persistence (Elder-Rule Union-Find; zero spherical-shell veto or diameter NMS).
-    2. 2-step smoothed Coifman-Lafon diffusion-tensor rank unrooted origin discovery.
+    1. Continuous-rank integrated band-pass Neumann heat-kernel return diagonal over
+       [1/mu_{k_eff}, 1/mu_1] (1-step smoothed) with exact 0-D Morse superlevel persistence.
+    2. Multi-scale dyadic Coifman-Lafon diffusion-tensor rank unrooted origin discovery.
     """
     P1 = op_one["P"]
     Mc = P1.shape[0]
@@ -501,8 +501,9 @@ def solve_tpt_and_pseudotime(
     """
     Exact Transition Path Theory (TPT) forward committors, reactive current J_eff, and
     Crane heat-method continuous Hodge-integrated arc-length pseudotime:
-      - Snapshot mode: singleton Dirichlet tips + exact Doob h-transform (Bayesian uniform-prior
-        posterior q_k^+ / q_k^+(R)), eliminating hierarchical Gromov-core inversions and arm clamping.
+      - Snapshot mode: spectrally-screened (killed-walk) Feynman-Kac Robin committors at
+        gamma = 1 - lambda_1 + exact Doob h-transform (q_k^+ / q_k^+(R)), avoiding both
+        high-dimensional singleton transience collapse and hard arm clamping.
       - Time-course mode (when Pi_list and rhos_c are provided): exact time-inhomogeneous finite-time
         TPT (backward/forward Chapman-Kolmogorov recursion on {Pi_k} with Coifman-Lafon equilibrium
         terminal closure), avoiding sink-trapped stationary distribution collapse at large T.

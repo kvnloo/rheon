@@ -1,6 +1,6 @@
 """
 Main Rheon estimator: unified splicing-free trajectory, cycle, and cell-fate inference
-with zero tuning knobs and exact zero-drift streaming transform() for Rheon v0.6.0.
+with zero tuning knobs and exact zero-drift streaming transform() for Rheon v0.7.0.
 """
 from __future__ import annotations
 from typing import Optional, Union
@@ -37,7 +37,7 @@ from .drivers import (
 )
 
 
-def _stationary_dist(P: np.ndarray, pi_init: np.ndarray, tol: float = 1e-9, max_iter: int = 500) -> tuple[np.ndarray, bool]:
+def _stationary_dist(P: np.ndarray, pi_init: np.ndarray, tol: float = 1e-9, max_iter: int = 5000) -> tuple[np.ndarray, bool]:
     pi = pi_init.copy()
     for _ in range(max_iter):
         pi_new = pi @ P
@@ -121,7 +121,7 @@ def _hodge_decompose_cycle(
     coc: dict,
 ) -> tuple[float, float, float]:
     """
-    Exact W_e-weighted Hodge decomposition of an antisymmetric edge 1-form on the cycle core:
+    W_e-weighted Hodge decomposition of an antisymmetric edge 1-form restricted to the cycle core:
     returns (e_harm, e_grad, circ), where circ = <J, eta_harm>_{W_e} gives signed circulation
     aligned with increasing circular coordinate theta, e_harm = circ^2 / ||eta_harm||^2_{W_e},
     and e_grad = ||P_grad(J)||^2_{W_e}. Restricting to coc['core_mask'] keeps gradient flow on
@@ -480,10 +480,11 @@ class Rheon:
                     rhos_c_use = rhos_c_raw / np.maximum(row_sums_c, 1e-15)
                     uniq_t_c = uniq_t_all[active_t_mask]
                 is_staggered = len(uniq_t_c) < len(uniq_t_all)
-                if (w_cal_c > 0.0 and w_vel_c is not None) or is_staggered or len(comp_list) > 1:
+                use_vel_tilt = (w_cal_c > 0.0 and w_vel_c is not None and Mc >= 3)
+                if use_vel_tilt or is_staggered or len(comp_list) > 1:
                     wfr_c = solve_unbalanced_wfr_timecourse(
                         rhos_c_use, uniq_t_c, Dc, comp["K_c"], comp["mass_c"], comp["eps_c"],
-                        d_glob_wfr, omega_tilt=(w_vel_c if (w_cal_c > 0.0 and w_vel_c is not None) else None),
+                        d_glob_wfr, omega_tilt=(w_vel_c if use_vel_tilt else None),
                     )
                     Pi_list_c = wfr_c["Pi_list"]
                     J_c_hodge = wfr_c["J_wfr"]
@@ -507,7 +508,7 @@ class Rheon:
                 phi_vel_c = solve_hodge_potential(omega_c, edge_mask_c, edge_len_c, comp["eps_c"])
 
             has_h1 = h1["n_cycles"] > 0
-            # Exact W_e-orthogonal Hodge harmonic-vs-gradient test & signed orientation on the cycle core
+            # W_e-weighted Hodge harmonic-vs-gradient test & signed orientation on the cycle core
             if has_h1 and J_c_hodge is not None:
                 e_harm, e_grad, circ = _hodge_decompose_cycle(J_c_hodge, h1["cocycles"][0])
                 if e_grad > e_harm:
@@ -607,12 +608,13 @@ class Rheon:
                 p_cnt = sub["pot_cell_cnt"][lm_c] if sub.get("pot_cell_cnt") is not None else None
                 p_sum = sub["pot_cell_sum"][lm_c] if sub.get("pot_cell_sum") is not None else None
                 p_sq = sub["pot_cell_sq"][lm_c] if sub.get("pot_cell_sq") is not None else None
-                t_cnt = sub["time_cell_cnt"][lm_c] if (t_mean_c is not None and sub.get("time_cell_cnt") is not None) else None
-                t_sum = sub["time_cell_sum"][lm_c] if (t_mean_c is not None and sub.get("time_cell_sum") is not None) else None
-                t_sq = sub["time_cell_sq"][lm_c] if (t_mean_c is not None and sub.get("time_cell_sq") is not None) else None
+                t_use_c = t_mean_c if time_has_flux else None
+                t_cnt = sub["time_cell_cnt"][lm_c] if (t_use_c is not None and sub.get("time_cell_cnt") is not None) else None
+                t_sum = sub["time_cell_sum"][lm_c] if (t_use_c is not None and sub.get("time_cell_sum") is not None) else None
+                t_sq = sub["time_cell_sq"][lm_c] if (t_use_c is not None and sub.get("time_cell_sq") is not None) else None
                 roots, sinks, orient_ok = partition_tips_by_prior(
                     vp["tips"], D_geo_c, op_one["P"], has_h1, core_mask,
-                    t_mean_lm=t_mean_c, potency_lm=pot_use, omega_ext=omega_c,
+                    t_mean_lm=t_use_c, potency_lm=pot_use, omega_ext=omega_c,
                     pot_cell_cnt=p_cnt, pot_cell_sum=p_sum, pot_cell_sq=p_sq,
                     time_cell_cnt=t_cnt, time_cell_sum=t_sum, time_cell_sq=t_sq,
                     n_comps=n_comps_tot,

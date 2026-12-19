@@ -1,6 +1,6 @@
 """
 Geodesic Entropic Unbalanced Transport (WFR / Schrodinger Bridge) and
-Velocity Prior Calibration for Rheon v0.6.0.
+Velocity Prior Calibration for Rheon v0.7.0.
 """
 from __future__ import annotations
 from typing import Optional
@@ -62,7 +62,7 @@ def _solve_uot_slice(
     au = np.zeros(n, dtype=np.float64)
     av = np.zeros(m, dtype=np.float64)
     ks = float(np.max(K))
-    K_mat = np.exp(np.clip(K - ks, -745.0, 0.0))
+    K_mat = np.exp(K - ks)
     n_abs = 0
 
     def _lse_mv(vec: np.ndarray, anchor: np.ndarray, other: np.ndarray, axis: int) -> np.ndarray:
@@ -81,10 +81,10 @@ def _solve_uot_slice(
             ks = float(np.max(L))
             au = u_in.copy()
             av = v_out.copy()
-            K_mat = np.exp(np.clip(L - ks, -745.0, 0.0))
+            K_mat = np.exp(L - ks)
             n_abs += 1
         u_out = lam_ub * (la - _lse_mv(v_out, av, au, 1))
-        if gamma > 1e-15:
+        if gamma > 1e-10:
             c = (0.5 / gamma) * (
                 float(_logsumexp_axis(la - gamma * u_out, 0))
                 - float(_logsumexp_axis(lb - gamma * v_out, 0))
@@ -154,7 +154,7 @@ def solve_unbalanced_wfr_timecourse(
     omega_tilt: Optional[np.ndarray] = None,
 ) -> dict:
     """
-    Chizat-stabilized BLAS + exact log-domain fallback Geodesic Entropic Unbalanced Transport
+    Active-support Anderson-accelerated TI-Sinkhorn Geodesic Entropic Unbalanced Transport
     across T >= 2 timepoints. Uses a single unified inter-slice manifold-geodesic ground cost
     C = D_wfr^2 and the mesh-invariant Liero-Mielke-Savare length scale delta_* = (1/pi)*sqrt(2*d/mu_1).
     """

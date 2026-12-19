@@ -1,6 +1,6 @@
 """
 Decision-Zone Pseudotime-Orthogonal Bifurcation-Switch Driver Gene Inference and
-Streaming Depth-Unbiased Transcriptional Diversity for Rheon v0.6.0.
+Streaming Depth-Unbiased Transcriptional Diversity for Rheon v0.7.0.
 
 Separates true early fate-biasing switch genes at bifurcation saddles from both:
   1. Generic pan-lineage pseudotime maturation genes (eliminated via exact Silverman-bandwidth

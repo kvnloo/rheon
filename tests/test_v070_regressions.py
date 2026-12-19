@@ -15,7 +15,7 @@ def _embed(Z: np.ndarray, D: int, rng: np.random.Generator, noise: float = 0.04)
 
 
 def test_plateau_bandwidth_circle_density_and_1d_gaussian_nulls():
-    """Plateau-interpolated local bandwidths keep pure circles intact across densities and abstain on 1D Gaussians."""
+    """Plateau-interpolated local bandwidths keep the 5 test circles intact and abstain on 1D Gaussian nulls."""
     for nc in (400, 600, 900, 1200, 1800):
         rng = np.random.default_rng(12)
         th = rng.uniform(0.0, 2.0 * np.pi, nc)
@@ -48,7 +48,7 @@ def test_screened_feynman_kac_committors_balance_and_confidence():
     yt = (arm[arm > 0] == 1).astype(float)
     assert max(abs(float(pearsonr(yt, my.fate_probs_[arm > 0, k])[0])) for k in range(2)) > 0.88
 
-    # Hierarchical 3-fate tree root remains uniform [1/3, 1/3, 1/3] with 1.0 switch-gene AUROC
+    # Hierarchical 3-fate tree keeps 3 terminals, root balance (by Doob h-transform), and 1.0 switch-gene AUROC
     rh = np.random.default_rng(17)
     s0, sa, sbc, sb, sc = rh.uniform(0, 1, 400), rh.uniform(0, 1.5, 400), rh.uniform(0, 1, 350), rh.uniform(0, 1.5, 350), rh.uniform(0, 1.5, 350)
     Zh = np.vstack([
@@ -129,3 +129,43 @@ def test_sinkhorn_convergence_deg0_root_and_velocity_scale_invariance():
     assert float(spearmanr(s, mvo_p.pseudotime_)[0]) > 0.99
     assert float(spearmanr(s, mvo_m.pseudotime_)[0]) < -0.99
     assert float(np.max(np.abs(mvo_p.pseudotime_ - mvo_hi.pseudotime_))) < 1e-12
+    assert mvo_p.converged_["stationary"] is True
+    assert mvo_m.converged_["stationary"] is True
+
+
+def test_null_time_labels_do_not_shadow_valid_velocity_prior():
+    """Shuffled time_labels failing the BIC flux test must not override a valid velocity_prior."""
+    rng = np.random.default_rng(71)
+    s = rng.uniform(0.0, 1.0, 600)
+    Q, _ = np.linalg.qr(rng.standard_normal((20, 2)))
+    X = np.column_stack([4.0 * s, 0.5 * np.sin(2.0 * np.pi * s)]) @ Q.T + rng.normal(0.0, 0.03, (600, 20))
+    V = np.column_stack([np.full(600, 4.0), np.pi * np.cos(2.0 * np.pi * s)]) @ Q.T
+    tl_null = rng.choice([0.0, 1.0, 2.0, 3.0], size=600)
+    m = Rheon(device="cpu", random_state=0).fit(X, time_labels=tl_null, velocity_prior=V)
+    assert m.vel_prior_weight_ > 0.9
+    assert float(spearmanr(s, m.pseudotime_)[0]) > 0.99
+    assert m.converged_["stationary"] is True
+
+
+def test_uot_slice_no_subnormal_clip_and_near_balanced_gamma():
+    """TI-Sinkhorn stays accurate on extreme underflow entries and converges on asymmetric gamma=1e-14."""
+    from scipy.special import logsumexp
+    from rheon.transport import _solve_uot_slice
+
+    K = np.array([[0.0, -900.0], [-900.0, 0.0]], dtype=np.float64)
+    la = np.log(np.array([0.7, 0.3]))
+    lb = np.log(np.array([0.4, 0.6]))
+    u, v, conv = _solve_uot_slice(K, la, lb, lam_ub=0.9)
+    assert conv is True
+    assert float(np.max(np.abs(u - 0.9 * (la - logsumexp(K + v[None, :], axis=1))))) < 1e-8
+    assert float(np.max(np.abs(v - 0.9 * (lb - logsumexp(K + u[:, None], axis=0))))) < 1e-8
+
+    rng = np.random.default_rng(7)
+    n = 25
+    Ka = -rng.uniform(0.0, 2.0, (n, n))
+    a = np.full(n, 0.01 / (n - 1)); a[0] = 0.99
+    b = np.full(n, 1.0 / n)
+    lam = 1.0 / (1.0 + 1e-14)
+    ua, va, ca = _solve_uot_slice(Ka, np.log(a), np.log(b), lam_ub=lam)
+    assert ca is True
+    assert float(np.max(np.abs(ua - lam * (np.log(a) - logsumexp(Ka + va[None, :], axis=1))))) < 1e-9

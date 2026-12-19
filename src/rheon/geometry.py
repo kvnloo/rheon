@@ -1,5 +1,5 @@
 """
-Canonical mesoscopic geometry engine for Rheon v0.6.0.
+Canonical mesoscopic geometry engine for Rheon v0.7.0.
 
 Provides O(N * M) streaming CPU and CUDA primitives with zero tuning knobs:
 - Chunked sparse/backed-safe float64 centering + RMS scale normalization
@@ -813,7 +813,7 @@ def _plateau_bandwidth_1d(
     Since the lower discrete-sampling edge scales as eps_lo ~ n_c^{-2/d} and the upper
     curvature/extent edge scales as eps_hi ~ R_c^2, the convex log-scale combination
     alpha * log(eps_lo) + (1 - alpha) * log(eps_hi) with alpha = d / (d + 2) attains the
-    exact scale-invariant asymptotic rate eps ~ R_c^2 * n_c^{-2/(d+2)} without latching
+    exact scale-invariant asymptotic rate eps ~ R_c^{4/(d+2)} * n_c^{-2/(d+2)} without latching
     onto microscopic jitter along a flat scaling plateau.
     """
     n = len(d_arr)
