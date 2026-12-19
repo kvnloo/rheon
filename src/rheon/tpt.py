@@ -8,7 +8,9 @@ from __future__ import annotations
 from typing import Optional
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import spsolve, splu
+from scipy.linalg import eigvalsh as _eigvalsh
+from scipy.sparse.csgraph import shortest_path
+from scipy.sparse.linalg import spsolve, splu, eigsh as _eigsh
 from scipy.stats import norm as _sp_norm, spearmanr as _spearmanr
 
 
@@ -89,26 +91,61 @@ def morse_superlevel_peaks(
     return peaks, prominence, basin
 
 
-def diffusion_tensor_origin(P1: np.ndarray, Z_c: np.ndarray) -> tuple[int, np.ndarray]:
-    """
-    2-step smoothed Coifman-Lafon diffusion metric tensor rank:
-      Gamma(z, z)_a = sum_b P1_{ab} (z_b - mu_a)(z_b - mu_a)^T,
-      d_eff(a) = exp(H_vN(Gamma_a)), smoothed by 2 steps P1 @ (P1 @ d_eff).
-    Uncommitted multipotent progenitors diffuse locally across the highest effective
-    dimensionality; committed terminal tips are quasi-1D.
-    """
-    Mc = P1.shape[0]
-    mu_t = P1 @ Z_c
-    d_eff = np.ones(Mc, dtype=np.float64)
+def _cov_effective_rank(Pt: np.ndarray, Z0: np.ndarray, ZZ_flat: Optional[np.ndarray]) -> np.ndarray:
+    """Von Neumann effective rank exp(H_vN(Cov_{Pt}(Z0))) for every row of Pt."""
+    Mc, r = Z0.shape
+    mu_t = Pt @ Z0
+    out = np.ones(Mc, dtype=np.float64)
+    if ZZ_flat is not None:
+        cov = (Pt @ ZZ_flat).reshape(Mc, r, r) - mu_t[:, :, None] * mu_t[:, None, :]
+        cov = 0.5 * (cov + cov.swapaxes(-1, -2))
+        ev = np.maximum(np.linalg.eigvalsh(cov), 0.0)
+        s = ev.sum(axis=1)
+        ok = s > 1e-12
+        p = ev[ok] / s[ok, None]
+        out[ok] = np.exp(-np.sum(p * np.log(np.maximum(p, 1e-12)), axis=1))
+        return out
     for a in range(Mc):
-        pa = P1[a]
-        cov_a = (Z_c.T * pa) @ Z_c - np.outer(mu_t[a], mu_t[a])
-        ev_a = np.maximum(np.linalg.eigvalsh(cov_a), 0.0)
+        cov_a = (Z0.T * Pt[a]) @ Z0 - np.outer(mu_t[a], mu_t[a])
+        ev_a = np.maximum(np.linalg.eigvalsh(0.5 * (cov_a + cov_a.T)), 0.0)
         s_a = float(ev_a.sum())
         if s_a > 1e-12:
             p_a = ev_a / s_a
-            d_eff[a] = np.exp(-float(np.sum(p_a * np.log(np.maximum(p_a, 1e-12)))))
-    d_eff_sm = P1 @ (P1 @ d_eff)
+            out[a] = np.exp(-float(np.sum(p_a * np.log(np.maximum(p_a, 1e-12)))))
+    return out
+
+
+def diffusion_tensor_origin(
+    P1: np.ndarray,
+    Z_c: np.ndarray,
+    evals: Optional[np.ndarray] = None,
+) -> tuple[int, np.ndarray]:
+    """
+    Multi-scale dyadic Coifman-Lafon diffusion metric tensor rank:
+      Gamma_t(a) = sum_b (P1^t)_{ab} (z_b - mu_{t,a})(z_b - mu_{t,a})^T,
+      d_eff(a) = (1 / (s_max + 1)) * sum_{s=0}^{s_max} exp(H_vN(Gamma_{2^s}(a))),
+    integrated from 1 step up to the canonical 2nd-mode relaxation horizon 1 / (1 - lam_2)
+    (matching the heat-kernel tip-isolation scale) and smoothed by P1 @ (P1 @ d_eff).
+    Averaging across dyadic diffusion scales rejects microscopic noise-tube fluctuations
+    while isolating multipotent branch hubs and high-dimensional progenitor states.
+    """
+    Mc = P1.shape[0]
+    r = Z_c.shape[1]
+    if Mc <= 1 or r <= 1:
+        return 0, np.ones(Mc, dtype=np.float64)
+    Z0 = Z_c - Z_c.mean(axis=0, keepdims=True)
+    ZZ_flat = (Z0[:, :, None] * Z0[:, None, :]).reshape(Mc, r * r) if r * r <= 1024 else None
+    s_max = 0
+    if evals is not None and len(evals) >= 2:
+        lam2 = float(evals[min(2, len(evals) - 1)])
+        s_max = min(10, max(1, int(np.ceil(np.log2(max(1.0 / max(1.0 - lam2, 1e-4), 2.0))))))
+    d_sum = np.zeros(Mc, dtype=np.float64)
+    Ps = P1
+    for s in range(s_max + 1):
+        d_sum += _cov_effective_rank(Ps, Z0, ZZ_flat)
+        if s < s_max:
+            Ps = Ps @ Ps
+    d_eff_sm = P1 @ (P1 @ (d_sum / float(s_max + 1)))
     return int(np.argmax(d_eff_sm)), d_eff_sm
 
 
@@ -132,15 +169,29 @@ def discover_tips_and_origin(
     psi = op_one["psi"]
     mu = op_one["mu"]
 
-    # Heat-kernel return diagonal p_{t_2}(z, z) at 2nd-mode relaxation time t_2 = 1 / mu_2
-    mu1 = max(float(mu[1]) if len(mu) > 1 else 1.0, 1e-12)
-    mu2 = max(float(mu[2]) if len(mu) > 2 else mu1, 1e-12)
+    # Multi-scale integrated Neumann heat-kernel return diagonal over [1/mu_{k_eff}, 1/mu_1],
+    # where k_eff = exp(H_vN(Cov(Z_c))) is the von Neumann effective rank (log-interpolated, >= 2).
     mu_pos = np.maximum(mu[1:], 1e-12)
-    g_weights = np.exp(-mu_pos / mu2)
-    h_raw = (psi[:, 1:] ** 2) @ g_weights
-    h_refl = P1 @ (P1 @ h_raw)
+    if len(mu_pos) == 0:
+        h_refl = np.ones(Mc, dtype=np.float64)
+    else:
+        Zc0 = Z_c - np.mean(Z_c, axis=0, keepdims=True)
+        sv2 = np.linalg.svd(Zc0, compute_uv=False) ** 2
+        s_tot = float(sv2.sum())
+        p_sv = sv2 / max(s_tot, 1e-30)
+        k_eff = float(np.exp(-np.sum(p_sv * np.log(np.maximum(p_sv, 1e-12))))) if s_tot > 1e-30 else 2.0
+        k_pos = float(np.clip(k_eff - 1.0, min(1.0, float(len(mu_pos) - 1)), float(len(mu_pos) - 1)))
+        mu_hi = float(np.exp(np.interp(k_pos, np.arange(len(mu_pos), dtype=np.float64), np.log(mu_pos))))
+        t_lo = 1.0 / mu_hi
+        t_hi = 1.0 / float(mu_pos[0])
+        x = -mu_pos * max(t_hi - t_lo, 0.0)
+        x_safe = np.where(np.abs(x) > 1e-12, x, 1.0)
+        phi1 = np.where(np.abs(x) > 1e-12, np.expm1(x_safe) / x_safe, 1.0 + 0.5 * x)
+        g_weights = np.exp(-mu_pos * t_lo) * phi1
+        h_raw = (psi[:, 1:] ** 2) @ g_weights
+        h_refl = P1 @ h_raw
 
-    tensor_origin, d_eff_sm = diffusion_tensor_origin(P1, Z_c)
+    tensor_origin, d_eff_sm = diffusion_tensor_origin(P1, Z_c, evals=op_one.get("evals"))
 
     if adj_local is not None:
         adj = adj_local.copy()
@@ -167,7 +218,7 @@ def discover_tips_and_origin(
     return {
         "h_refl": h_refl, "tips": tips, "tip_basin": tip_basin,
         "prominence": prominence, "tensor_origin": tensor_origin,
-        "d_eff_sm": d_eff_sm,
+        "d_eff_sm": d_eff_sm, "tip_adj": adj,
     }
 
 
@@ -255,6 +306,9 @@ def partition_tips_by_prior(
     time_cell_sum: Optional[np.ndarray] = None,
     time_cell_sq: Optional[np.ndarray] = None,
     n_comps: int = 1,
+    phi_vel: Optional[np.ndarray] = None,
+    edge_mask: Optional[np.ndarray] = None,
+    eps_c: Optional[np.ndarray] = None,
 ) -> tuple[list[int], list[int], bool]:
     """Partition tips into unrestricted sources |A| >= 1 and sinks |B| >= 1 with calibrated orientation identifiability."""
     if has_cycle and np.any(cycle_core_mask) and len(tips) >= 1:
@@ -270,9 +324,9 @@ def partition_tips_by_prior(
                 time_cell_cnt, time_cell_sum, time_cell_sq, expect_decreasing=False, n_comps=n_comps,
             )
         elif omega_ext is not None and np.max(np.abs(omega_ext)) > 1e-6:
-            div_all = P1 @ omega_ext.sum(axis=1)
+            field_v = phi_vel if phi_vel is not None else (P1 * omega_ext).sum(axis=1)
             ok_cyc = _test_directional_trend_calibrated(
-                D_geo, core_roots, tips, div_all, expect_decreasing=True, n_comps=n_comps,
+                D_geo, core_roots, tips, field_v, expect_decreasing=(phi_vel is None), n_comps=n_comps,
             )
         if not ok_cyc and potency_lm is not None:
             ok_cyc = _test_directional_trend_calibrated(
@@ -280,7 +334,11 @@ def partition_tips_by_prior(
                 pot_cell_cnt, pot_cell_sum, pot_cell_sq, expect_decreasing=True, n_comps=n_comps,
             )
         return core_roots, tips, ok_cyc
-    if len(tips) == 0:
+    has_vel_pot = (
+        omega_ext is not None and phi_vel is not None and t_mean_lm is None
+        and float(np.max(np.abs(omega_ext))) > 1e-6 and float(np.ptp(phi_vel)) > 1e-12
+    )
+    if len(tips) == 0 and not has_vel_pot:
         return [0], [len(D_geo) - 1], False
     if len(tips) == 1:
         # Promote single-tip arc to its two antipodal geodesic endpoints so directional priors
@@ -307,13 +365,33 @@ def partition_tips_by_prior(
         )
         return rts, snk, ok_t
     if omega_ext is not None and np.max(np.abs(omega_ext)) > 1e-6:
-        div_all = P1 @ omega_ext.sum(axis=1)
-        div = div_all[tips]
-        rts = [tips[i] for i in range(len(tips)) if div[i] > 0]
-        snk = [tips[i] for i in range(len(tips)) if div[i] <= 0]
-        if rts and snk:
+        if phi_vel is not None:
+            # Morse-Smale sources (maxima of -phi_vel) and sinks (maxima of +phi_vel) of gradient potential
+            Mc = len(D_geo)
+            adj_v = (edge_mask if edge_mask is not None else (P1 >= (1.0 / max(Mc, 2)))) & (~np.eye(Mc, dtype=bool))
+            span_v = float(np.max(phi_vel) - np.min(phi_vel)) + 1e-12
+
+            def _ms_peaks(f_v: np.ndarray) -> list[int]:
+                cp, pr, _ = morse_superlevel_peaks(f_v, adj_v, rel_prom_min=0.25)
+                kept = []
+                for a in cp:
+                    min_d = (lambda b: 3.0 * np.sqrt(eps_c[a] + eps_c[b])) if eps_c is not None else (lambda b: 0.0)
+                    if pr[a] >= 0.05 * span_v and all(D_geo[a, b] >= min_d(b) for b in kept):
+                        kept.append(a)
+                return kept if kept else [int(np.argmax(f_v))]
+
+            rts = _ms_peaks(-phi_vel)
+            snk = [s for s in _ms_peaks(phi_vel) if s not in rts] or [int(np.argmax(phi_vel))]
+            field_v, exp_dec = phi_vel, False
+        else:
+            field_v = (P1 * omega_ext).sum(axis=1)
+            rts = [t for t in tips if field_v[t] > 0.0]
+            snk = [t for t in tips if field_v[t] <= 0.0]
+            exp_dec = True
+        if rts and snk and rts != snk:
             ok_v = _test_directional_trend_calibrated(
-                D_geo, rts, snk, div_all, expect_decreasing=True, n_comps=n_comps,
+                D_geo, rts, snk, field_v, expect_decreasing=exp_dec,
+                n_comps=n_comps, n_splits=max(2, len(rts) + len(snk)),
             )
             return rts, snk, ok_v
     if potency_lm is not None:
@@ -335,30 +413,72 @@ def partition_tips_by_prior(
     return [tips[0]], tips[1:], False
 
 
-def _solve_singleton_committors(P_mat: np.ndarray, sinks: list[int]) -> np.ndarray:
-    """Solve raw forward hitting probabilities q_k^+ to singleton Dirichlet tips S_k = {s_k}."""
+def _fundamental_spectral_gap(
+    P_mat: np.ndarray,
+    pi: Optional[np.ndarray] = None,
+    op_local: Optional[dict] = None,
+) -> float:
+    """Return the smallest nonzero relaxation rate 1 - lambda_1 of the reversible Markov operator."""
+    if op_local is not None and "evals" in op_local and len(op_local["evals"]) > 1:
+        return max(float(1.0 - op_local["evals"][1]), 0.0)
+    Mc = P_mat.shape[0]
+    if Mc <= 1:
+        return 0.0
+    w_pi = np.asarray(pi, dtype=np.float64) if pi is not None else np.full(Mc, 1.0 / Mc)
+    sp_i = np.sqrt(np.maximum(w_pi, 1e-30))
+    S = (sp_i[:, None] * P_mat) / sp_i[None, :]
+    S = 0.5 * (S + S.T)
+    if Mc > 256:
+        try:
+            ev = _eigsh(sp.csr_matrix(S), k=2, which="LA", v0=np.ones(Mc) / np.sqrt(float(Mc)), return_eigenvectors=False)
+        except Exception:
+            ev = _eigvalsh(S)
+    else:
+        ev = _eigvalsh(S)
+    return max(float(1.0 - np.sort(ev)[-2]), 0.0)
+
+
+def _solve_singleton_committors(
+    P_mat: np.ndarray,
+    sinks: list[int],
+    edge_mask: Optional[np.ndarray] = None,
+    pi: Optional[np.ndarray] = None,
+    op_local: Optional[dict] = None,
+) -> np.ndarray:
+    """
+    Solve laziness-invariant spectrally-screened Feynman-Kac Robin committors:
+      (gamma * I - Q + diag(sum_m kappa_m)) q_k = kappa_k,
+    where gamma = 1 - lambda_1 is the fundamental spectral gap and kappa_k(j) = (1 - P_jj) * w_k(j)
+    distributes soft absorption smoothly over the local tangent neighborhood of each tip s_k,
+    eliminating Wiener-capacity transience collapse in d >= 3 without hard clamping.
+    """
     Mc = P_mat.shape[0]
     K = len(sinks)
     q = np.zeros((Mc, max(K, 1)), dtype=np.float64)
     if K <= 1:
         q[:, 0] = 1.0
         return q
-    Q_mat = P_mat - np.eye(Mc)
-    sink_mask = np.zeros(Mc, dtype=bool)
-    sink_mask[sinks] = True
-    free = np.where(~sink_mask)[0]
-    if len(free) == 0:
-        for k, s_k in enumerate(sinks):
-            q[s_k, k] = 1.0
-    else:
-        Q_ff = sp.csc_matrix(-Q_mat[np.ix_(free, free)] + 1e-12 * np.eye(len(free)))
-        lu_ff = splu(Q_ff)
-        for k, s_k in enumerate(sinks):
-            q[s_k, k] = 1.0
-            rhs = Q_mat[free, s_k]
-            q[free, k] = np.clip(lu_ff.solve(rhs), 0.0, 1.0)
+    gamma = _fundamental_spectral_gap(P_mat, pi=pi, op_local=op_local)
+    P_ref = op_local["P"] if (op_local is not None and "P" in op_local) else P_mat
+    exit_r = np.maximum(1.0 - np.diag(P_mat), 1e-12)
+    kappa = np.zeros((Mc, K), dtype=np.float64)
+    for k, s_k in enumerate(sinks):
+        vec = P_ref[s_k, :].copy()
+        vec[s_k] = 0.0
+        if edge_mask is not None:
+            vec *= edge_mask[s_k]
+        vmax = float(vec.max())
+        w_k = (vec / vmax) if vmax > 1e-30 else np.zeros(Mc, dtype=np.float64)
+        w_k[s_k] = 1.0
+        kappa[:, k] = exit_r * w_k
+        kappa[s_k, k] = max(float(kappa[s_k, k]), gamma, 1e-12)
+    diag_add = gamma + kappa.sum(axis=1) + 1e-12
+    A_sp = sp.csc_matrix(-P_mat + np.diag(1.0 + diag_add))
+    lu_a = splu(A_sp)
+    for k in range(K):
+        q[:, k] = np.clip(lu_a.solve(kappa[:, k]), 0.0, None)
     rs = q.sum(axis=1, keepdims=True)
-    return np.divide(q, rs, out=np.full_like(q, 1.0 / K), where=rs > 1e-12)
+    return np.divide(q, rs, out=np.full_like(q, 1.0 / K), where=rs > 1e-30)
 
 
 def solve_tpt_and_pseudotime(
@@ -376,6 +496,7 @@ def solve_tpt_and_pseudotime(
     branch_offset: int = 0,
     Pi_list: Optional[list[np.ndarray]] = None,
     rhos_c: Optional[np.ndarray] = None,
+    phi_vel: Optional[np.ndarray] = None,
 ) -> dict:
     """
     Exact Transition Path Theory (TPT) forward committors, reactive current J_eff, and
@@ -408,7 +529,7 @@ def solve_tpt_and_pseudotime(
     if use_finite_time:
         P_eq = op_local["P"] if (op_local is not None and "P" in op_local) else P
         Q_eq = P_eq - np.eye(Mc)
-        q_eq = _solve_singleton_committors(P_eq, sinks)
+        q_eq = _solve_singleton_committors(P_eq, sinks, edge_mask=edge_mask, pi=pi, op_local=op_local)
         q_eq_tot = np.zeros(Mc, dtype=np.float64)
         q_eq_tot[sink_tip_mask] = 1.0
         if len(interior) > 0:
@@ -477,7 +598,7 @@ def solve_tpt_and_pseudotime(
         else:
             fate_probs[:, 0] = 1.0
     else:
-        fate_probs = _solve_singleton_committors(P, sinks)
+        fate_probs = _solve_singleton_committors(P, sinks, edge_mask=edge_mask, pi=pi, op_local=op_local)
         if K >= 2 and t_mean_lm is None:
             # Exact Doob h-transform / Bayesian uniform-prior calibration removes harmonic arm-length bias
             root_free = [r for r in roots if not sink_tip_mask[r]]
@@ -540,8 +661,34 @@ def solve_tpt_and_pseudotime(
             X_t = (W_t @ Zc) - (W_t.sum(axis=1, keepdims=True) * Zc)
             X_j = (J_net @ Zc) - (J_net.sum(axis=1, keepdims=True) * Zc)
             X_a = _unit_rows(X_t) + _unit_rows(X_j)
+        elif phi_vel is not None:
+            W_d = P_grad * (phi_vel[None, :] - phi_vel[:, None])
+            X_a = (W_d @ Zc) - (W_d.sum(axis=1, keepdims=True) * Zc)
         else:
-            W_d = P_grad * (d_from_root[None, :] - d_from_root[:, None])
+            # p=2 Fermat (Riemannian action) direction potential avoids chord-cutting across
+            # low-density gaps; isotropic heat-kernel weighted directional derivative restores
+            # local 1/ell^2 tangent normalization before Crane-Hodge arc-length integration.
+            el_sc = max(float(np.median(ell)), 1e-12)
+            el2_n = (edge_len / el_sc) ** 2
+            d_f2 = np.atleast_2d(
+                shortest_path(sp.csr_matrix(np.where(edge_mask, np.maximum(el2_n, 1e-24), 0.0)), directed=False, indices=roots)
+            )
+            u_pot = np.sqrt(np.maximum(np.min(d_f2, axis=0), 0.0)) * el_sc
+            has_op_scale = (
+                op_local is not None
+                and len(op_local.get("mu", ())) >= 2
+                and len(op_local.get("evals", ())) >= 2
+                and float(op_local["mu"][1]) > 1e-12
+            )
+            eb = (1.0 - float(op_local["evals"][1])) / float(op_local["mu"][1]) if has_op_scale else (el_sc ** 2)
+            eb_n = max(eb / (el_sc ** 2), 1e-12)
+            has_nb = np.any(edge_mask, axis=1, keepdims=True)
+            el2_min = np.where(has_nb, np.min(np.where(edge_mask, el2_n, np.inf), axis=1, keepdims=True), 0.0)
+            valid_e = edge_mask & np.isfinite(u_pot[None, :]) & np.isfinite(u_pot[:, None])
+            arg = np.where(valid_e, -(el2_n - el2_min) / (4.0 * eb_n), -np.inf)
+            w_grad = np.where(valid_e, np.exp(arg) / np.maximum(el2_n, 1e-12), 0.0)
+            u_fin = np.where(np.isfinite(u_pot), u_pot, 0.0)
+            W_d = np.where(valid_e, w_grad * (u_fin[None, :] - u_fin[:, None]), 0.0)
             X_a = (W_d @ Zc) - (W_d.sum(axis=1, keepdims=True) * Zc)
 
         X_hat = _unit_rows(X_a)
@@ -550,7 +697,8 @@ def solve_tpt_and_pseudotime(
         target = np.sum(x_mid * dz_e, axis=1)
         zero_mid = np.linalg.norm(x_mid, axis=1) <= 1e-12
         if np.any(zero_mid):
-            target[zero_mid] = np.sign(d_from_root[v_idx[zero_mid]] - d_from_root[u_idx[zero_mid]]) * ell[zero_mid]
+            fb = phi_vel if (t_mean_lm is None and phi_vel is not None) else d_from_root
+            target[zero_mid] = np.sign(fb[v_idx[zero_mid]] - fb[u_idx[zero_mid]]) * ell[zero_mid]
 
         n_e = len(u_idx)
         rows = np.concatenate([np.arange(n_e), np.arange(n_e)])

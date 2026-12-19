@@ -8,7 +8,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import eigh
 from scipy.sparse.csgraph import minimum_spanning_tree, shortest_path
-from scipy.sparse.linalg import eigsh
+from scipy.sparse.linalg import eigsh, spsolve
 
 
 def sparse_local_graph(
@@ -34,6 +34,114 @@ def sparse_local_graph(
     return mask, edge_len, D_geo
 
 
+def _logsumexp_axis(A: np.ndarray, axis: int) -> np.ndarray:
+    m = np.max(A, axis=axis, keepdims=True)
+    return np.squeeze(m, axis=axis) + np.log(np.sum(np.exp(A - m), axis=axis) + 1e-300)
+
+
+def _solve_uot_slice(
+    K_log: np.ndarray,
+    log_a: np.ndarray,
+    log_b: np.ndarray,
+    lam_ub: float,
+    tol: float = 1e-10,
+    max_iter: int = 1000,
+    m_hist: int = 6,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """
+    Active-support Chizat-stabilized, Anderson-accelerated Translation-Invariant unbalanced
+    Sinkhorn (Sejourne, Vialard & Peyre 2022) solving the exact dual fixed point:
+      u = lam_ub * (log_a - lse_row(K_log + v)),  v = lam_ub * (log_b - lse_col(K_log + u)).
+    """
+    na, nb = K_log.shape
+    transposed = na > nb
+    K, la, lb = (K_log.T, log_b, log_a) if transposed else (K_log, log_a, log_b)
+    n, m = K.shape
+    gamma = (1.0 - lam_ub) / max(lam_ub, 1e-15)
+
+    au = np.zeros(n, dtype=np.float64)
+    av = np.zeros(m, dtype=np.float64)
+    ks = float(np.max(K))
+    K_mat = np.exp(np.clip(K - ks, -745.0, 0.0))
+    n_abs = 0
+
+    def _lse_mv(vec: np.ndarray, anchor: np.ndarray, other: np.ndarray, axis: int) -> np.ndarray:
+        dv = vec - anchor
+        if float(np.max(np.abs(dv))) < 250.0 and n_abs < 40:
+            s = (K_mat.T @ np.exp(dv)) if axis == 0 else (K_mat @ np.exp(dv))
+            if np.all(np.isfinite(s)) and float(np.min(s)) > 1e-250:
+                return np.log(s) + ks - other
+        return _logsumexp_axis(K + (vec[:, None] if axis == 0 else vec[None, :]), axis=axis)
+
+    def _ti_step(u_in: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        nonlocal au, av, ks, K_mat, n_abs
+        v_out = lam_ub * (lb - _lse_mv(u_in, au, av, 0))
+        if float(np.max(np.abs(v_out - av))) > 120.0 and n_abs < 40:
+            L = K + u_in[:, None] + v_out[None, :]
+            ks = float(np.max(L))
+            au = u_in.copy()
+            av = v_out.copy()
+            K_mat = np.exp(np.clip(L - ks, -745.0, 0.0))
+            n_abs += 1
+        u_out = lam_ub * (la - _lse_mv(v_out, av, au, 1))
+        if gamma > 1e-15:
+            c = (0.5 / gamma) * (
+                float(_logsumexp_axis(la - gamma * u_out, 0))
+                - float(_logsumexp_axis(lb - gamma * v_out, 0))
+            )
+            u_out = u_out + c
+            v_out = v_out - c
+        return u_out, v_out
+
+    u = np.zeros(n, dtype=np.float64)
+    gu, v = _ti_step(u)
+    f = gu - u
+    err = float(np.max(np.abs(f)))
+    if err < tol:
+        return (v, gu, True) if transposed else (gu, v, True)
+
+    f_hist: list[np.ndarray] = []
+    g_hist: list[np.ndarray] = []
+    gu_prev, f_prev, err_prev = gu, f, err
+    gu_safe = gu
+    u = gu
+    converged = False
+    for it in range(2, max_iter + 1):
+        gu, v = _ti_step(u)
+        f = gu - u
+        err = float(np.max(np.abs(f))) if np.all(np.isfinite(f)) else np.inf
+        if err > 50.0 * max(err_prev, tol):
+            f_hist.clear()
+            g_hist.clear()
+            gu, v = _ti_step(gu_safe)
+            f = gu - gu_safe
+            err = float(np.max(np.abs(f)))
+            u = gu_safe
+        if err < tol:
+            v_chk = lam_ub * (lb - _lse_mv(gu, au, av, 0))
+            if float(np.max(np.abs(v_chk - v))) < 10.0 * tol:
+                v, converged = v_chk, True
+                break
+        f_hist = (f_hist + [f - f_prev])[-m_hist:]
+        g_hist = (g_hist + [gu - gu_prev])[-m_hist:]
+        gu_prev, f_prev, err_prev, gu_safe = gu, f, err, gu
+        u_next = gu
+        if it >= 3:
+            Fm = np.column_stack(f_hist)
+            FtF = Fm.T @ Fm
+            reg = 1e-10 * (float(np.trace(FtF)) / len(f_hist) + 1e-30)
+            try:
+                u_aa = gu - np.column_stack(g_hist) @ np.linalg.solve(FtF + reg * np.eye(len(f_hist)), Fm.T @ f)
+                if np.all(np.isfinite(u_aa)) and float(np.max(np.abs(u_aa - gu))) < 1e4 * max(err, 1.0):
+                    u_next = u_aa
+                else:
+                    f_hist, g_hist = [], []
+            except np.linalg.LinAlgError:
+                f_hist, g_hist = [], []
+        u = u_next
+    return (v, gu, converged) if transposed else (gu, v, converged)
+
+
 def solve_unbalanced_wfr_timecourse(
     rhos: np.ndarray,
     uniq_t: np.ndarray,
@@ -53,7 +161,7 @@ def solve_unbalanced_wfr_timecourse(
     T, M = rhos.shape
     eps_bar = float(np.average(eps_a, weights=mass))
     mst_max = float(minimum_spanning_tree(D_ZZ).max())
-    eps_bridge = max(eps_bar, (mst_max ** 2) / (4.0 * np.log(max(M, 2))))
+    eps_bridge = max(eps_bar, (mst_max ** 2) / (2.0 * (d_global + np.sqrt(2.0 * max(d_global, 1e-6)))))
     K_br = np.exp(-(D_ZZ ** 2) / (4.0 * eps_bridge))
     q_br = np.maximum(K_br @ mass, 1e-30)
     K1 = K_br / np.outer(q_br, q_br)
@@ -107,119 +215,27 @@ def solve_unbalanced_wfr_timecourse(
     dts = np.maximum(np.diff(np.asarray(uniq_t, dtype=np.float64)), 1e-12)
     dt_med = float(np.median(dts)) if len(dts) > 0 else 1.0
     tilt_clipped = np.clip(0.5 * omega_tilt, -6.0, 6.0) if omega_tilt is not None else None
-    prev_eps_k = -1.0
-    K_log = None
-    K_shift = 0.0
-    K_base = None
-    lam_ub = tau_fr / (tau_fr + eps_ent)
-
     for k in range(T - 1):
         dt = float(dts[k])
         eps_k = max(eps_ent * (dt / dt_med), 1e-12)
-        if K_log is None or abs(eps_k - prev_eps_k) > 1e-12 * max(eps_k, 1.0):
-            lam_ub = tau_fr / (tau_fr + eps_k)
-            K_log = -C_cost / eps_k
+        lam_ub = tau_fr / (tau_fr + eps_k)
+        max_a = float(np.max(rhos[k]))
+        max_b = float(np.max(rhos[k + 1]))
+        Pi_k = np.zeros((M, M), dtype=np.float64)
+        if max_a > 0.0 and max_b > 0.0:
+            act_a = np.where(rhos[k] > 1e-12 * max_a)[0]
+            act_b = np.where(rhos[k + 1] > 1e-12 * max_b)[0]
+            K_sub = -C_cost[np.ix_(act_a, act_b)] / eps_k
             if tilt_clipped is not None:
-                K_log = K_log + tilt_clipped
-            K_shift = float(np.max(K_log))
-            K_base = np.exp(np.clip(K_log - K_shift, -700.0, 0.0))
-            prev_eps_k = eps_k
-        a_k = np.maximum(rhos[k], 1e-30)
-        b_k = np.maximum(rhos[k + 1], 1e-30)
-        log_a = np.log(a_k)
-        log_b = np.log(b_k)
-
-        # Chizat-stabilized BLAS Sinkhorn with automatic fallback to exact log-domain Sinkhorn
-        alpha_l = np.zeros(M, dtype=np.float64)
-        beta_l = np.zeros(M, dtype=np.float64)
-        u_sc = np.ones(M, dtype=np.float64)
-        v_sc = np.ones(M, dtype=np.float64)
-        K_cur = K_base
-        K_cur_shift = K_shift
-        n_absorb = 0
-        use_log_fallback = False
-        just_absorbed = False
-
-        step_conv = False
-        for _ in range(500):
-            Kv = K_cur @ v_sc
-            if not np.all(np.isfinite(Kv)) or np.min(Kv) <= 1e-250:
-                use_log_fallback = True
-                break
-            exp_u = -(1.0 - lam_ub) * alpha_l - lam_ub * K_cur_shift
-            if np.max(np.abs(exp_u)) > 600.0:
-                use_log_fallback = True
-                break
-            u_new = ((a_k / Kv) ** lam_ub) * np.exp(exp_u)
-            if not np.all(np.isfinite(u_new)) or np.max(u_new) > 1e100 or np.min(u_new) < 1e-100:
-                n_absorb += 1
-                if n_absorb > 8:
-                    use_log_fallback = True
-                    break
-                alpha_l = alpha_l + np.log(np.maximum(u_sc, 1e-300))
-                beta_l = beta_l + np.log(np.maximum(v_sc, 1e-300))
-                L_abs = K_log + alpha_l[:, None] + beta_l[None, :]
-                K_cur_shift = float(np.max(L_abs))
-                K_cur = np.exp(L_abs - K_cur_shift)
-                u_sc = np.ones(M, dtype=np.float64)
-                v_sc = np.ones(M, dtype=np.float64)
-                just_absorbed = True
-                continue
-            Ktu = K_cur.T @ u_new
-            if not np.all(np.isfinite(Ktu)) or np.min(Ktu) <= 1e-250:
-                use_log_fallback = True
-                break
-            exp_v = -(1.0 - lam_ub) * beta_l - lam_ub * K_cur_shift
-            if np.max(np.abs(exp_v)) > 600.0:
-                use_log_fallback = True
-                break
-            v_new = ((b_k / Ktu) ** lam_ub) * np.exp(exp_v)
-            if not np.all(np.isfinite(v_new)) or np.max(v_new) > 1e100 or np.min(v_new) < 1e-100:
-                n_absorb += 1
-                if n_absorb > 8:
-                    use_log_fallback = True
-                    break
-                alpha_l = alpha_l + np.log(np.maximum(u_sc, 1e-300))
-                beta_l = beta_l + np.log(np.maximum(v_sc, 1e-300))
-                L_abs = K_log + alpha_l[:, None] + beta_l[None, :]
-                K_cur_shift = float(np.max(L_abs))
-                K_cur = np.exp(L_abs - K_cur_shift)
-                u_sc = np.ones(M, dtype=np.float64)
-                v_sc = np.ones(M, dtype=np.float64)
-                just_absorbed = True
-                continue
-            rel_err = float(np.max(np.abs(np.log(u_new) - np.log(u_sc))))
-            u_sc, v_sc = u_new, v_new
-            if not just_absorbed and rel_err < 1e-5:
-                step_conv = True
-                break
-            just_absorbed = False
-
-        if use_log_fallback:
-            u = np.zeros(M, dtype=np.float64)
-            v = np.zeros(M, dtype=np.float64)
-            for _ in range(500):
-                u_prev = u
-                M_u = K_log + v[None, :]
-                m_u = np.max(M_u, axis=1)
-                lse_u = m_u + np.log(np.sum(np.exp(M_u - m_u[:, None]), axis=1) + 1e-300)
-                u = lam_ub * (log_a - lse_u)
-                M_v = K_log + u[:, None]
-                m_v = np.max(M_v, axis=0)
-                lse_v = m_v + np.log(np.sum(np.exp(M_v - m_v[None, :]), axis=0) + 1e-300)
-                v = lam_ub * (log_b - lse_v)
-                if np.max(np.abs(u - u_prev)) < 1e-5:
-                    step_conv = True
-                    break
-            log_Pi = K_log + u[:, None] + v[None, :]
-        else:
-            u_tot = alpha_l + np.log(u_sc)
-            v_tot = beta_l + np.log(v_sc)
-            log_Pi = K_log + u_tot[:, None] + v_tot[None, :]
-
-        all_converged = all_converged and step_conv
-        Pi_k = np.exp(log_Pi - np.max(log_Pi))
-        Pi_k /= (Pi_k.sum() + 1e-30)
+                K_sub = K_sub + tilt_clipped[np.ix_(act_a, act_b)]
+            u_sub, v_sub, step_conv = _solve_uot_slice(
+                K_sub, np.log(rhos[k, act_a]), np.log(rhos[k + 1, act_b]), lam_ub,
+            )
+            all_converged = all_converged and step_conv
+            log_Pi_sub = K_sub + u_sub[:, None] + v_sub[None, :]
+            Pi_sub = np.exp(log_Pi_sub - float(np.max(log_Pi_sub)))
+            Pi_sub /= (float(Pi_sub.sum()) + 1e-30)
+            Pi_k[np.ix_(act_a, act_b)] = Pi_sub
         Pi_list.append(Pi_k)
         Pi_total += Pi_k
         # Exact symmetric unbalanced WFR log-growth rate across BOTH outgoing t_k and incoming t_{k+1}
@@ -268,27 +284,40 @@ def find_timecourse_roots_and_sinks(
     D_ZZ: np.ndarray,
     eps_a: np.ndarray,
     delta_lms: Optional[float] = None,
+    adj_local: Optional[np.ndarray] = None,
+    D_geo: Optional[np.ndarray] = None,
+    P_smooth: Optional[np.ndarray] = None,
 ) -> tuple[list[int], list[int]]:
     """
     Spectral-scale 0-D Morse superlevel mode discovery at t_0 (roots) and t_{T-1} (sinks).
-    Uses the mesh-invariant Liero-Mielke-Savare length delta_* for mode separation
-    (zero global diameter heuristics).
+    Uses the component's canonical tangent graph and Coifman-Lafon diffusion smoother when
+    supplied (falling back to a lazy self-looped local Gaussian kernel so degree-0 isolated
+    landmarks are preserved) and the mesh-invariant length scale delta_* for mode separation.
     """
     from .tpt import morse_superlevel_peaks
 
     M = D_ZZ.shape[0]
-    eps_geom = np.sqrt(np.outer(eps_a, eps_a))
-    K_loc = np.exp(-(D_ZZ ** 2) / (4.0 * np.maximum(eps_geom, 1e-12)))
-    adj_t = (K_loc >= np.exp(-2.0)) & (~np.eye(M, dtype=bool))
-    P_sm = np.where(adj_t, K_loc, 0.0)
-    P_sm /= np.maximum(P_sm.sum(axis=1, keepdims=True), 1e-30)
+    eye_m = np.eye(M, dtype=bool)
+    if adj_local is None or P_smooth is None:
+        eps_geom = np.sqrt(np.outer(eps_a, eps_a))
+        K_loc = np.exp(-(D_ZZ ** 2) / (4.0 * np.maximum(eps_geom, 1e-12)))
+        loc_keep = K_loc >= np.exp(-2.0)
+    adj_t = (adj_local if adj_local is not None else loc_keep) & (~eye_m)
+    if P_smooth is not None:
+        P_sm = P_smooth
+        n_smooth = 2
+    else:
+        # Keep diagonal (K_loc[i, i] = 1) so isolated degree-0 modes retain their density
+        P_sm = np.where(loc_keep | eye_m, K_loc, 0.0)
+        P_sm /= np.maximum(P_sm.sum(axis=1, keepdims=True), 1e-30)
+        n_smooth = 4
 
     sep_spec = 0.5 * float(delta_lms) if (delta_lms is not None and delta_lms > 0.0) else 0.0
-    D_loc_graph = shortest_path(sp.csr_matrix(np.where(adj_t, D_ZZ, 0.0)), directed=False)
+    D_loc_graph = D_geo if D_geo is not None else shortest_path(sp.csr_matrix(np.where(adj_t, D_ZZ, 0.0)), directed=False)
 
     def _find_modes(rho_vec: np.ndarray) -> list[int]:
         rho_sm = rho_vec.copy()
-        for _ in range(4):
+        for _ in range(n_smooth):
             rho_sm = P_sm @ rho_sm
         cand_peaks, prom_r, _ = morse_superlevel_peaks(rho_sm, adj_t, rel_prom_min=0.25)
         rho_max = float(np.max(rho_sm)) + 1e-30
@@ -308,6 +337,38 @@ def find_timecourse_roots_and_sinks(
     return roots, sinks
 
 
+def solve_hodge_potential(
+    omega_ext: np.ndarray,
+    edge_mask: np.ndarray,
+    edge_len: np.ndarray,
+    eps_c: np.ndarray,
+) -> np.ndarray:
+    """
+    Minimum-norm W_e-weighted Hodge gradient potential phi minimizing
+      sum_e ell_e^{-2} (phi_v - phi_u - alpha_uv)^2,
+    where alpha_uv = 2 * sqrt(eps_g) * omega_uv recovers the pullback tangent 1-form.
+    """
+    Mc = len(eps_c)
+    u, v = np.where(np.triu(edge_mask, k=1))
+    if len(u) == 0:
+        return np.zeros(Mc, dtype=np.float64)
+    eps_g = np.sqrt(np.maximum(eps_c[u] * eps_c[v], 1e-24))
+    alpha = omega_ext[u, v] * (2.0 * np.sqrt(eps_g))
+    w_e = 1.0 / np.maximum(edge_len[u, v] ** 2, 1e-12)
+    n_e = len(u)
+    rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
+    cols = np.concatenate([u, v])
+    vals = np.concatenate([-np.ones(n_e), np.ones(n_e)])
+    B_sp = sp.csr_matrix((vals, (rows, cols)), shape=(n_e, Mc))
+    L_h = (B_sp.T @ sp.diags(w_e) @ B_sp).tolil()
+    rhs = B_sp.T @ (w_e * alpha)
+    L_h[0, :] = 0.0
+    L_h[0, 0] = 1.0
+    rhs[0] = 0.0
+    phi = spsolve(L_h.tocsr() + 1e-10 * sp.eye(Mc, format="csr"), rhs)
+    return phi - float(np.min(phi))
+
+
 def calibrate_velocity_prior(
     Zc: np.ndarray,
     vel_lm: np.ndarray,
@@ -317,20 +378,49 @@ def calibrate_velocity_prior(
     Kc: np.ndarray,
     eps_c: np.ndarray,
     omega_time: Optional[np.ndarray] = None,
+    edge_weight: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, float]:
     """
-    Tangent-projected 1-form for an optional external velocity prior, calibrated continuously:
-    - When temporal transport omega_time is present: positive-part cosine alignment max(0, cos)^2.
-    - Without time labels: within-landmark signal-to-noise shrinkage max(0, 1 - sigma_within^2 / sigma_total^2).
+    Dimensionless, scale-invariant tangent-projected 1-form for an external velocity prior:
+      omega_vel(i, j) = (z_j - z_i) . (v_hat_i + v_hat_j) / (4 * sqrt(eps_g)),
+    with v_hat = v / sqrt(mean(||v||^2)), strictly invariant to positive rescaling c * V.
+    Calibrated by within-landmark empirical-Bayes SNR shrinkage max(0, 1 - sigma_within^2 / (n_eff * sigma_total^2)),
+    and (when temporal transport omega_time is present) multiplied by flux-weighted positive
+    cosine alignment max(0, cos_W(omega_vel, omega_time))^2.
     """
     Mc = Zc.shape[0]
-    # Exact algebraic decomposition without allocating 3 dense (Mc, Mc, r) tensors:
-    # (z_j - z_i) . (v_i + v_j)/2 = 0.5 * (z_j.v_i - z_i.v_i + z_j.v_j - z_i.v_j)
-    # Computed via 2 BLAS GEMMs in O(Mc^2) memory instead of O(Mc^2 * r)!
-    zv_diag = np.sum(Zc * vel_lm, axis=1)
-    proj_ij = 0.5 * ((vel_lm @ Zc.T) - (Zc @ vel_lm.T) + zv_diag[None, :] - zv_diag[:, None])
+    zeros = np.zeros((Mc, Mc), dtype=np.float64)
+    v_lm = np.asarray(vel_lm, dtype=np.float64)
+    max_lm = float(np.max(np.abs(v_lm))) if (v_lm.size > 0 and np.all(np.isfinite(v_lm))) else 0.0
+    if max_lm <= 0.0:
+        return zeros, 0.0
+
+    # Within-landmark empirical-Bayes SNR shrinkage strictly on cells assigned inside this component
+    lm_map = {int(g): idx for idx, g in enumerate(lm_c)}
+    valid_cells = np.array([int(g) in lm_map for g in argmax_lm_cells], dtype=bool)
+    if int(valid_cells.sum()) < 2:
+        return zeros, 0.0
+    local_ids = np.array([lm_map[int(g)] for g in argmax_lm_cells[valid_cells]], dtype=int)
+    v_sub = np.asarray(vel_den_cells[valid_cells], dtype=np.float64)
+    if not np.all(np.isfinite(v_sub)):
+        return zeros, 0.0
+    v_scale = max(float(np.max(np.abs(v_sub))), max_lm)
+    v_sub_s = v_sub / v_scale
+    v_lm_s = v_lm / v_scale
+    sig_var = float(np.mean(np.sum(v_lm_s ** 2, axis=1)))
+    resid_var = float(np.mean(np.sum((v_sub_s - v_lm_s[local_ids]) ** 2, axis=1)))
+    n_eff = max(1.0, float(len(v_sub_s)) / max(Mc, 1))
+    w_snr = float(max(0.0, 1.0 - (resid_var / n_eff) / sig_var)) if (sig_var > 0.0 and np.isfinite(sig_var)) else 0.0
+    if w_snr <= 0.0:
+        return zeros, 0.0
+
+    # Underflow/overflow-safe RMS-normalized dimensionless tangent 1-form via 2 BLAS GEMMs
+    v_lm_u = v_lm / max_lm
+    v_hat = v_lm_u / float(np.sqrt(np.mean(np.sum(v_lm_u ** 2, axis=1))))
+    zv_diag = np.sum(Zc * v_hat, axis=1)
+    proj_ij = 0.5 * ((v_hat @ Zc.T) - (Zc @ v_hat.T) + zv_diag[None, :] - zv_diag[:, None])
     eps_g = np.sqrt(np.outer(eps_c, eps_c))
-    omega_vel = proj_ij / (2.0 * np.maximum(eps_g, 1e-12))
+    omega_vel = proj_ij / (2.0 * np.sqrt(np.maximum(eps_g, 1e-12)))
     omega_vel = 0.5 * (omega_vel - omega_vel.T)
 
     if omega_time is not None:
@@ -338,43 +428,22 @@ def calibrate_velocity_prior(
         a = np.asarray(omega_vel[mask], dtype=np.float64)
         b = np.asarray(omega_time[mask], dtype=np.float64)
         if a.size == 0 or not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
-            return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+            return zeros, 0.0
+        ew = np.asarray(edge_weight[mask], dtype=np.float64) if edge_weight is not None else np.ones_like(a)
+        max_w = float(np.max(ew)) if np.all(np.isfinite(ew)) else 0.0
         max_a = float(np.max(np.abs(a)))
         max_b = float(np.max(np.abs(b)))
-        if max_a <= 0.0 or max_b <= 0.0:
-            return np.zeros((Mc, Mc), dtype=np.float64), 0.0
+        if max_a <= 0.0 or max_b <= 0.0 or max_w <= 0.0:
+            return zeros, 0.0
         a_s = a / max_a
         b_s = b / max_b
-        norm_a = float(np.linalg.norm(a_s))
-        norm_b = float(np.linalg.norm(b_s))
-        if norm_a <= 0.0 or norm_b <= 0.0:
-            return np.zeros((Mc, Mc), dtype=np.float64), 0.0
-        cos_agree = float(np.clip(np.dot(a_s / norm_a, b_s / norm_b), -1.0, 1.0))
-        w = max(0.0, cos_agree) ** 2
+        w_s = np.maximum(ew, 0.0) / max_w
+        na2 = float(np.sum(w_s * a_s * a_s))
+        nb2 = float(np.sum(w_s * b_s * b_s))
+        if na2 <= 0.0 or nb2 <= 0.0:
+            return zeros, 0.0
+        cos_agree = float(np.clip(np.sum(w_s * a_s * b_s) / np.sqrt(na2 * nb2), -1.0, 1.0))
+        w = w_snr * (max(0.0, cos_agree) ** 2)
         return w * omega_vel, float(w)
 
-    # Filter strictly to cells assigned to landmarks inside this component (never corrupting landmark 0!)
-    lm_map = {int(g): idx for idx, g in enumerate(lm_c)}
-    valid_cells = np.array([int(g) in lm_map for g in argmax_lm_cells], dtype=bool)
-    if valid_cells.sum() < 2:
-        return np.zeros((Mc, Mc), dtype=np.float64), 0.0
-    local_ids = np.array([lm_map[int(g)] for g in argmax_lm_cells[valid_cells]], dtype=int)
-    v_sub = np.asarray(vel_den_cells[valid_cells], dtype=np.float64)
-    v_lm = np.asarray(vel_lm, dtype=np.float64)
-    if not (np.all(np.isfinite(v_sub)) and np.all(np.isfinite(v_lm))):
-        return np.zeros((Mc, Mc), dtype=np.float64), 0.0
-    max_sub = float(np.max(np.abs(v_sub)))
-    max_lm = float(np.max(np.abs(v_lm)))
-    if max_sub <= 0.0 or max_lm <= 0.0:
-        return np.zeros((Mc, Mc), dtype=np.float64), 0.0
-    v_scale = max(max_sub, max_lm)
-    v_sub_s = v_sub / v_scale
-    v_lm_s = v_lm / v_scale
-    sig_var = float(np.mean(np.sum(v_lm_s ** 2, axis=1)))
-    if sig_var <= 0.0 or not np.isfinite(sig_var):
-        return np.zeros((Mc, Mc), dtype=np.float64), 0.0
-    resid = v_sub_s - v_lm_s[local_ids]
-    resid_var = float(np.mean(np.sum(resid ** 2, axis=1)))
-    n_eff = max(1.0, float(len(v_sub_s)) / max(Mc, 1))
-    w = float(max(0.0, 1.0 - (resid_var / n_eff) / sig_var))
-    return w * omega_vel, w
+    return w_snr * omega_vel, w_snr

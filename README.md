@@ -1,4 +1,4 @@
-# Rheon (v0.6.0)
+# Rheon (v0.7.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](paper/RHEON.pdf)
 
@@ -220,7 +220,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026rheon,
   author  = {Tarashansky, Alexander},
   title   = {Rheon: Splicing-Free Manifold Flow, Pseudotime, and Cell-Fate Inference},
-  version = {0.6.0},
+  version = {0.7.0},
   year    = {2026},
   url     = {https://github.com/openevidence/rheon}
 }

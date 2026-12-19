@@ -800,6 +800,37 @@ def select_rpcholesky_landmarks(
     return np.array(sorted(set(chosen_all)), dtype=int), eps_pilot
 
 
+def _plateau_bandwidth_1d(
+    d_arr: np.ndarray,
+    log_e: np.ndarray,
+    pk: int,
+    rel_prom_min: float = 0.25,
+) -> tuple[float, float]:
+    """
+    Berry-Harlim (2016) minimax log-scale interpolation across the Elder-Rule persistent
+    superlevel plateau {i : d_arr[i] >= (1 - rel_prom_min) * d_arr[pk]} containing pk.
+
+    Since the lower discrete-sampling edge scales as eps_lo ~ n_c^{-2/d} and the upper
+    curvature/extent edge scales as eps_hi ~ R_c^2, the convex log-scale combination
+    alpha * log(eps_lo) + (1 - alpha) * log(eps_hi) with alpha = d / (d + 2) attains the
+    exact scale-invariant asymptotic rate eps ~ R_c^2 * n_c^{-2/(d+2)} without latching
+    onto microscopic jitter along a flat scaling plateau.
+    """
+    n = len(d_arr)
+    thr = (1.0 - rel_prom_min) * float(d_arr[pk])
+    lo = pk
+    while lo > 0 and float(d_arr[lo - 1]) >= thr:
+        lo -= 1
+    hi = pk
+    while hi < n - 1 and float(d_arr[hi + 1]) >= thr:
+        hi += 1
+    d_hat = max(float(np.median(d_arr[lo : hi + 1])), 0.5)
+    alpha = d_hat / (d_hat + 2.0)
+    u = alpha * float(log_e[lo]) + (1.0 - alpha) * float(log_e[hi])
+    im = int(np.argmin(np.abs(log_e - u)))
+    return float(np.exp(u)), max(float(d_arr[im]), 0.5)
+
+
 def local_berry_harlim_bandwidths(
     Z: np.ndarray,
     mass: np.ndarray,
@@ -807,8 +838,8 @@ def local_berry_harlim_bandwidths(
     sigma_mp2: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Per-landmark Berry-Harlim (2016) local tangent bandwidths via unimodal scaling-dimension
-    extremum argmax_eps 2 * d(log S_a)/d(log eps) inside the local mesoscopic window
+    Per-landmark Berry-Harlim (2016) local tangent bandwidths via Elder-Rule superlevel
+    plateau interpolation of 2 * d(log S_a)/d(log eps) inside the local mesoscopic window
     [lo_global, 16 * eps_pilot], followed by 1-hop log-harmonic smoothing.
     """
     M = Z.shape[0]
@@ -835,8 +866,10 @@ def local_berry_harlim_bandwidths(
     d_mat = 2.0 * np.gradient(log_S, log_e, axis=1)
 
     best_idx = np.argmax(d_mat, axis=1)
-    best_eps = eps_grid[best_idx]
-    best_d = d_mat[np.arange(M), best_idx]
+    best_eps = eps_grid[best_idx].copy()
+    best_d = d_mat[np.arange(M), best_idx].copy()
+    for a in np.flatnonzero(best_d >= 0.5):
+        best_eps[a], best_d[a] = _plateau_bandwidth_1d(d_mat[a], log_e, int(best_idx[a]))
 
     still_bad = best_d <= 0.1
     if np.any(still_bad):

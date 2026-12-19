@@ -22,6 +22,7 @@ from .transport import (
     solve_unbalanced_wfr_timecourse,
     find_timecourse_roots_and_sinks,
     calibrate_velocity_prior,
+    solve_hodge_potential,
 )
 from .tpt import (
     discover_tips_and_origin,
@@ -115,39 +116,55 @@ def _streaming_time_flux_r2(X_den: np.ndarray, cell_c: np.ndarray, t_vals: np.nd
     return max(0.0, min(1.0 - 1e-12, ss_reg / ss_tot))
 
 
-def _hodge_harmonic_vs_gradient(
+def _hodge_decompose_cycle(
     J_net: np.ndarray,
     coc: dict,
-    M_c: int,
-) -> tuple[float, float]:
+) -> tuple[float, float, float]:
     """
-    Exact zero-constant Hodge energy decomposition on the cycle cocycle graph:
-    compare harmonic circulation energy ||<J, eta_harm>||^2 / ||eta_harm||^2
-    against gradient energy ||P_grad(J)||^2. On a true cycle, harmonic flow dominates;
-    on a convergent diamond (acyclic parallel flow around a hole), gradient flow dominates!
+    Exact W_e-weighted Hodge decomposition of an antisymmetric edge 1-form on the cycle core:
+    returns (e_harm, e_grad, circ), where circ = <J, eta_harm>_{W_e} gives signed circulation
+    aligned with increasing circular coordinate theta, e_harm = circ^2 / ||eta_harm||^2_{W_e},
+    and e_grad = ||P_grad(J)||^2_{W_e}. Restricting to coc['core_mask'] keeps gradient flow on
+    long exiting branches from masking harmonic circulation on the cycle itself.
     """
     eu = coc["edges_u"]
     ev = coc["edges_v"]
     sub_i = coc["sub_idx"]
     eta = coc["eta_e"]
+    w_e = coc.get("w_e")
+    sw = np.sqrt(np.maximum(np.asarray(w_e, dtype=np.float64), 1e-30)) if w_e is not None else np.ones(len(eu), dtype=np.float64)
+    core_mask = coc.get("core_mask")
+    keep = (np.asarray(core_mask, dtype=bool)[sub_i][eu] & np.asarray(core_mask, dtype=bool)[sub_i][ev]) if core_mask is not None else None
+    if keep is not None and int(np.sum(keep)) >= 3:
+        eu, ev, eta, sw = eu[keep], ev[keep], eta[keep], sw[keep]
     n_e = len(eu)
     if n_e == 0:
-        return 0.0, 1.0
-    j_e = np.array([J_net[sub_i[u], sub_i[v]] for u, v in zip(eu, ev)], dtype=np.float64)
-    w_e = coc.get("w_e")
-    sw = np.sqrt(np.maximum(np.asarray(w_e, dtype=np.float64), 1e-30)) if w_e is not None else np.ones(n_e, dtype=np.float64)
-    j_w = sw * j_e
+        return 0.0, 1.0, 0.0
+    j_w = sw * np.asarray(J_net[sub_i[eu], sub_i[ev]], dtype=np.float64)
+    j_scale = float(np.max(np.abs(j_w)))
+    if j_scale <= 0.0 or not np.isfinite(j_scale):
+        return 0.0, 0.0, 0.0
     eta_w = sw * eta
-    eta_norm2 = float(np.dot(eta_w, eta_w)) + 1e-30
-    e_harm = float(np.dot(j_w, eta_w) ** 2) / eta_norm2
+    circ = float(np.dot(j_w, eta_w))
+    e_harm = (circ * circ) / (float(np.dot(eta_w, eta_w)) + 1e-30)
     Ms = len(sub_i)
     rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
     cols = np.concatenate([eu, ev])
     vals = np.concatenate([-sw, sw])
     B_w = sp.csr_matrix((vals, (rows, cols)), shape=(n_e, Ms))
-    phi_j = lsmr(B_w, j_w, atol=1e-8, btol=1e-8)[0]
+    phi_j = lsmr(B_w, j_w / j_scale, atol=1e-10, btol=1e-10)[0] * j_scale
     j_grad_w = sw * (phi_j[ev] - phi_j[eu])
     e_grad = float(np.dot(j_grad_w, j_grad_w))
+    return e_harm, e_grad, circ
+
+
+def _hodge_harmonic_vs_gradient(
+    J_net: np.ndarray,
+    coc: dict,
+    M_c: int,
+) -> tuple[float, float]:
+    """Return (e_harm, e_grad) from exact W_e-weighted Hodge decomposition on the cycle core."""
+    e_harm, e_grad, _ = _hodge_decompose_cycle(J_net, coc)
     return e_harm, e_grad
 
 
@@ -389,12 +406,14 @@ class Rheon:
             w_vel_c = None
             w_cal_c = 0.0
             if velocity_prior is not None and sub["velocity_lm"] is not None:
+                pi_sym_c = (wfr["Pi_total"] + wfr["Pi_total"].T)[np.ix_(lm_c, lm_c)] if (omega_c is not None and wfr is not None) else None
                 w_vel_c, w_cal_c = calibrate_velocity_prior(
                     Zc, sub["velocity_lm"][lm_c], sub["vel_den"][cell_c],
-                    sub["argmax_lm"][cell_c], lm_c, comp["K_c"], comp["eps_c"], omega_time=omega_c,
+                    sub["argmax_lm"][cell_c], lm_c, comp["K_c"], comp["eps_c"],
+                    omega_time=omega_c, edge_weight=pi_sym_c,
                 )
-                self.vel_prior_weight_ = max(self.vel_prior_weight_, w_cal_c)
-                if w_cal_c > 0.0:
+                if w_cal_c > 0.0 and Mc >= 3:
+                    self.vel_prior_weight_ = max(self.vel_prior_weight_, w_cal_c)
                     comp_has_flux = True
                     omega_c = w_vel_c if omega_c is None else (omega_c + w_vel_c)
 
@@ -441,6 +460,8 @@ class Rheon:
             rhos_c_use = None
             J_c_hodge = None
             D_cost_geo_c = None
+            phi_vel_c = None
+            delta_lms_wfr_c = None
             if has_time and time_has_flux and wfr is not None and time_labels is not None:
                 tl_use = sub["tl_binned"] if sub.get("tl_binned") is not None else np.asarray(time_labels, dtype=np.float64)
                 tl_c_act = tl_use[cell_c]
@@ -467,6 +488,7 @@ class Rheon:
                     Pi_list_c = wfr_c["Pi_list"]
                     J_c_hodge = wfr_c["J_wfr"]
                     D_cost_geo_c = wfr_c["D_geo"]
+                    delta_lms_wfr_c = wfr_c["delta_lms"]
                     t_mean_c = wfr_c["t_mean_lm"]
                     self.growth_lm_[lm_c] = wfr_c["growth_lm"]
                     self.converged_["sinkhorn"] = self.converged_["sinkhorn"] and bool(wfr_c.get("converged", True))
@@ -474,18 +496,26 @@ class Rheon:
                     Pi_list_c = [pk[np.ix_(lm_c, lm_c)] for pk in wfr["Pi_list"]]
                     J_c_hodge = wfr["J_wfr"][np.ix_(lm_c, lm_c)]
                     D_cost_geo_c = wfr["D_geo"][np.ix_(lm_c, lm_c)]
+                    delta_lms_wfr_c = wfr["delta_lms"]
             elif omega_c is not None:
                 P_c = P_c * np.exp(np.clip(0.5 * omega_c, -6.0, 6.0))
                 P_c /= np.maximum(P_c.sum(axis=1, keepdims=True), 1e-30)
                 pi_c, st_conv = _stationary_dist(P_c, pi_c)
                 self.converged_["stationary"] = self.converged_["stationary"] and st_conv
+                eps_g_c = np.sqrt(np.outer(comp["eps_c"], comp["eps_c"]))
+                J_c_hodge = omega_c * (2.0 * np.sqrt(np.maximum(eps_g_c, 1e-12)))
+                phi_vel_c = solve_hodge_potential(omega_c, edge_mask_c, edge_len_c, comp["eps_c"])
 
             has_h1 = h1["n_cycles"] > 0
-            # Exact W_e-orthogonal Hodge harmonic-vs-gradient energy test (separates convergent diamonds from cycles!)
+            # Exact W_e-orthogonal Hodge harmonic-vs-gradient test & signed orientation on the cycle core
             if has_h1 and J_c_hodge is not None:
-                e_harm, e_grad = _hodge_harmonic_vs_gradient(J_c_hodge, h1["cocycles"][0], Mc)
+                e_harm, e_grad, circ = _hodge_decompose_cycle(J_c_hodge, h1["cocycles"][0])
                 if e_grad > e_harm:
                     has_h1 = False
+                elif circ < 0.0:
+                    h1["theta"] = (-h1["theta"]) % (2.0 * np.pi)
+                    h1["cocycles"][0]["theta"] = h1["theta"]
+                    h1["cocycles"][0]["eta_e"] = -h1["cocycles"][0]["eta_e"]
 
             core_mask = h1["cycle_core_mask"] if has_h1 else np.zeros(Mc, dtype=bool)
             vp = discover_tips_and_origin(
@@ -528,21 +558,35 @@ class Rheon:
                                 explicit_root_lm = int(pos[0])
                                 break
 
-            tip_basin_c = vp["tip_basin"]
             h_refl_c = vp["h_refl"]
-            prom_c = vp["prominence"]
 
             def _exclude_root_tips(r_lm: int) -> list[int]:
-                r_owner = int(tip_basin_c[r_lm])
-                kept = []
-                for t in vp["tips"]:
-                    if t == r_lm:
-                        continue
-                    if D_geo_c[t, r_lm] < 3.0 * np.sqrt(comp["eps_c"][t] + comp["eps_c"][r_lm]):
-                        continue
-                    if t == r_owner and float(h_refl_c[r_lm]) >= float(h_refl_c[t] - prom_c[t]):
-                        continue
-                    kept.append(t)
+                tips_c = vp["tips"]
+                r_owner = -1
+                if len(tips_c) >= 2:
+                    adj_t = vp.get("tip_adj", edge_mask_c)
+                    cap = np.full(Mc, -np.inf, dtype=np.float64)
+                    cap[r_lm] = float(h_refl_c[r_lm])
+                    vis = np.zeros(Mc, dtype=bool)
+                    for _ in range(Mc):
+                        u = int(np.argmax(np.where(vis, -np.inf, cap)))
+                        cu = float(cap[u])
+                        if not np.isfinite(cu):
+                            break
+                        vis[u] = True
+                        nb = adj_t[u] & (~vis)
+                        cap[nb] = np.maximum(cap[nb], np.minimum(cu, h_refl_c[nb]))
+                    tb = cap[tips_c]
+                    ord_b = np.argsort(tb)
+                    t_top = int(tips_c[int(ord_b[-1])])
+                    b1, b2 = float(tb[ord_b[-1]]), float(tb[ord_b[-2]])
+                    if np.isfinite(b1) and np.isfinite(b2) and (b1 - b2) >= 0.5 * max(float(h_refl_c[t_top]) - b2, 1e-12):
+                        r_owner = t_top
+                kept = [
+                    t for t in tips_c
+                    if t != r_lm and t != r_owner
+                    and D_geo_c[t, r_lm] >= 3.0 * np.sqrt(comp["eps_c"][t] + comp["eps_c"][r_lm])
+                ]
                 return kept if kept else [int(np.argmax(D_geo_c[r_lm]))]
 
             if explicit_root_lm is not None:
@@ -550,8 +594,11 @@ class Rheon:
                 sinks = _exclude_root_tips(explicit_root_lm)
                 orient_ok = True
             elif has_time and time_has_flux and not has_h1 and rhos_c_use is not None:
-                delta_lms_c = float((1.0 / np.pi) * np.sqrt(2.0 * comp["d_c"] / max(comp["mu1"], 1e-6)))
-                roots, sinks = find_timecourse_roots_and_sinks(rhos_c_use, Dc, comp["eps_c"], delta_lms=delta_lms_c)
+                delta_lms_c = delta_lms_wfr_c if delta_lms_wfr_c is not None else float((1.0 / np.pi) * np.sqrt(2.0 * comp["d_c"] / max(comp["mu1"], 1e-6)))
+                roots, sinks = find_timecourse_roots_and_sinks(
+                    rhos_c_use, Dc, comp["eps_c"], delta_lms=delta_lms_c,
+                    adj_local=edge_mask_c, D_geo=D_geo_c, P_smooth=op_one["P"],
+                )
                 orient_ok = True
             elif has_h1 or explicit_pot_lm is not None or shannon_pot_lm is not None or omega_c is not None:
                 pot_use = explicit_pot_lm[lm_c] if explicit_pot_lm is not None else (
@@ -569,6 +616,7 @@ class Rheon:
                     pot_cell_cnt=p_cnt, pot_cell_sum=p_sum, pot_cell_sq=p_sq,
                     time_cell_cnt=t_cnt, time_cell_sum=t_sum, time_cell_sq=t_sq,
                     n_comps=n_comps_tot,
+                    phi_vel=phi_vel_c, edge_mask=edge_mask_c, eps_c=comp["eps_c"],
                 )
             else:
                 hub = vp["tensor_origin"]
@@ -584,6 +632,7 @@ class Rheon:
                 branch_offset=fate_offset,
                 Pi_list=Pi_list_c,
                 rhos_c=rhos_c_use,
+                phi_vel=(phi_vel_c if (phi_vel_c is not None and orient_ok and explicit_root_lm is None and not has_h1) else None),
             )
             fate_offset += tpt["fate_probs"].shape[1]
             self.phi_lm_[lm_c] = tpt["pseudotime"]

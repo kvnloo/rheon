@@ -298,11 +298,11 @@ def test_sinkhorn_blas_exact_parity_with_log_domain():
     K_log = -C / eps_ent
     u = np.zeros(M); v = np.zeros(M)
     la, lb = np.log(np.maximum(rhos[0], 1e-30)), np.log(np.maximum(rhos[1], 1e-30))
-    for _ in range(500):
+    for _ in range(5000):
         up = u
         u = lam_ub * (la - logsumexp(K_log + v[None, :], axis=1))
         v = lam_ub * (lb - logsumexp(K_log + u[:, None], axis=0))
-        if float(np.max(np.abs(u - up))) < 1e-5:
+        if float(np.max(np.abs(u - up))) < 1e-13:
             break
     lp = K_log + u[:, None] + v[None, :]
     Pi_ref = np.exp(lp - float(np.max(lp))); Pi_ref /= (Pi_ref.sum() + 1e-30)
