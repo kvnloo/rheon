@@ -407,10 +407,20 @@ class Rheon:
             w_cal_c = 0.0
             if velocity_prior is not None and sub["velocity_lm"] is not None:
                 pi_sym_c = (wfr["Pi_total"] + wfr["Pi_total"].T)[np.ix_(lm_c, lm_c)] if (omega_c is not None and wfr is not None) else None
+                vr_lm_all = sub.get("vel_raw_lm")
+                vp_lm_all = sub.get("vel_par_lm")
+                vg_all = sub.get("vel_raw_gram")
                 w_vel_c, w_cal_c = calibrate_velocity_prior(
                     Zc, sub["velocity_lm"][lm_c], sub["vel_den"][cell_c],
                     sub["argmax_lm"][cell_c], lm_c, comp["K_c"], comp["eps_c"],
                     omega_time=omega_c, edge_weight=pi_sym_c,
+                    op_one=comp["op_one"], eps_bar=comp["eps_bar"],
+                    h1_cocycles=h1.get("cocycles"),
+                    vel_raw_lm=(vr_lm_all[lm_c] if vr_lm_all is not None else None),
+                    vel_par_lm=(vp_lm_all[lm_c] if vp_lm_all is not None else None),
+                    vel_raw_gram=(vg_all[np.ix_(lm_c, lm_c)] if vg_all is not None else None),
+                    v_subspace=gd["V_r"],
+                    n_comps=n_comps_tot,
                 )
                 if w_cal_c > 0.0 and Mc >= 3:
                     self.vel_prior_weight_ = max(self.vel_prior_weight_, w_cal_c)
@@ -664,6 +674,9 @@ class Rheon:
                 "orientation_identifiable": bool(orient_ok),
                 "h1_ratio": round(h1["max_ratio"], 2),
             })
+
+        for _k_tmp in ("vel_raw_lm", "vel_par_lm", "vel_raw_gram"):
+            sub.pop(_k_tmp, None)
 
         total_fates = sum(fb.shape[1] for _, fb in fate_blocks)
         self.fate_lm_ = np.zeros((M, total_fates), dtype=np.float64)

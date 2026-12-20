@@ -9,6 +9,7 @@ import scipy.sparse as sp
 from scipy.linalg import eigh
 from scipy.sparse.csgraph import minimum_spanning_tree, shortest_path
 from scipy.sparse.linalg import eigsh, spsolve
+from scipy.stats import f as _sp_f, gamma as _sp_gamma
 
 
 def sparse_local_graph(
@@ -369,6 +370,151 @@ def solve_hodge_potential(
     return phi - float(np.min(phi))
 
 
+def _haar_or_quad_pvalue(a_mat: np.ndarray, r: int) -> float:
+    """Exact Haar-O(r) upper tail for the PSD quadratic form E(Q) = sum_j (tr(A_j Q))^2."""
+    a_scale = float(np.max(np.abs(a_mat)))
+    if a_scale <= 0.0 or not np.isfinite(a_scale):
+        return 1.0
+    a_s = a_mat / a_scale
+    k_tot = a_s.shape[0]
+    a_ten = a_s.reshape(k_tot, r, r)
+    tr_all = np.einsum("jaa->j", a_ten)
+    obs = float(np.dot(tr_all, tr_all))
+
+    if r == 2:
+        s_mat = 0.5 * (a_s.T @ a_s + (a_s.T @ a_s).T)
+        basis_pairs = (
+            (np.array([1.0, 0.0, 0.0, 1.0]), np.array([0.0, -1.0, 1.0, 0.0])),
+            (np.array([1.0, 0.0, 0.0, -1.0]), np.array([0.0, 1.0, 1.0, 0.0])),
+        )
+        p_sum = 0.0
+        for u1, u2 in basis_pairs:
+            a11 = float(u1 @ (s_mat @ u1))
+            a22 = float(u2 @ (s_mat @ u2))
+            a12 = float(u1 @ (s_mat @ u2))
+            mid = 0.5 * (a11 + a22)
+            amp = float(np.hypot(0.5 * (a11 - a22), a12))
+            if amp <= 1e-14 * max(abs(mid), 1e-30):
+                p_sum += 1.0 if mid >= obs - 1e-14 * max(abs(obs), 1e-30) else 0.0
+            else:
+                p_sum += float(np.arccos(np.clip((obs - mid) / amp, -1.0, 1.0)) / np.pi)
+        return 0.5 * p_sum
+
+    tr_s = float(np.sum(a_s * a_s))
+    mean = tr_s / float(r)
+    if mean <= 0.0 or not np.isfinite(mean):
+        return 1.0
+    m_col = np.einsum("jab,jcb->ac", a_ten, a_ten)
+    m_row = np.einsum("jab,jad->bd", a_ten, a_ten)
+    c12 = float(np.sum(m_row * m_row))
+    c21 = float(np.sum(m_col * m_col))
+    if r <= 32:
+        s_mat = a_s.T @ a_s
+        t_ten = s_mat.reshape(r, r, r, r)
+        c22 = float(np.sum(s_mat * s_mat))
+        c23 = float(np.sum(t_ten * t_ten.transpose(0, 3, 2, 1)))
+    else:
+        g_a = a_s @ a_s.T
+        c22 = float(np.sum(g_a * g_a))
+        c23 = 0.0
+        # Exact streaming contraction avoiding O(r^4) tensor when r > 32
+        for j in range(k_tot):
+            prod = np.einsum("ab,kad->kbd", a_ten[j], a_ten)
+            c23 += float(np.sum(prod * prod.transpose(0, 2, 1)))
+    denom = float(r * (r - 1) * (r + 2))
+    e2 = ((r + 1) * (tr_s * tr_s + 2.0 * c22) - 2.0 * (c12 + c21 + c23)) / denom
+    var = max(0.0, e2 - mean * mean)
+    if var <= 1e-24 * max(mean * mean, 1e-30):
+        return 1.0 if obs <= mean else 0.0
+    p_val = float(_sp_gamma.sf(obs, (mean * mean) / var, scale=var / mean))
+    return p_val if np.isfinite(p_val) else 1.0
+
+
+def _haar_or_hodge_pvalue(
+    Zc: np.ndarray,
+    v_unit: np.ndarray,
+    C: np.ndarray,
+    psi_p: np.ndarray,
+    mu_p: np.ndarray,
+    h1_cocycles: Optional[list[dict]] = None,
+) -> tuple[float, float]:
+    """
+    Exact deterministic Haar-O(r) rotational alignment test for the pullback 1-form
+    alpha(Qv)_ab = 0.5 * (z_b - z_a) . Q(v_a + v_b) under the isotropic smoothed-noise
+    null V = S xi (xi ~ N(0, sigma^2 I), invariant in distribution under Q in O(r) for
+    any scalar spatial smoother S).
+
+    Evaluates both closed-form Coifman-Lafon Sobolev norms of the same null — local
+    Dirichlet energy (1 / sqrt(mu_j) mode weights, capturing multi-lineage radial and
+    curved flows) and global potential variance Var_pi(phi) (1 / mu_j mode weights,
+    capturing global drift along thick bands and curved sheets) — combined via exact
+    Bonferroni p_rot = min(1, 2 * min(p_dir, p_pot)).
+    """
+    Mc, r = Zc.shape
+    u_e, v_e = np.where(np.triu(C > 1e-12 * max(float(np.max(C)), 1e-30), k=1))
+    if len(u_e) == 0 or len(mu_p) == 0:
+        return 1.0, 1.0
+    c_e = C[u_e, v_e]
+    dz = Zc[v_e] - Zc[u_e]
+    v_mid = 0.5 * (v_unit[u_e] + v_unit[v_e])
+    alpha_obs = np.sum(dz * v_mid, axis=1)
+    et_c_obs = float(np.sum(c_e * alpha_obs * alpha_obs))
+    if et_c_obs <= 0.0 or not np.isfinite(et_c_obs):
+        return 1.0, 0.0
+    if r < 2:
+        div_obs = np.zeros(Mc, dtype=np.float64)
+        np.add.at(div_obs, v_e, c_e * alpha_obs)
+        np.add.at(div_obs, u_e, -c_e * alpha_obs)
+        e_ex = float(np.sum(((psi_p.T @ div_obs) ** 2) / mu_p))
+        return 1.0, min(1.0, e_ex / et_c_obs)
+
+    d_c = C.sum(axis=1)
+    t_a = d_c[:, None] * Zc - (C @ Zc)
+    cv = C @ v_unit
+    inv_sm = 1.0 / np.sqrt(mu_p)
+    kp = len(mu_p)
+    a_dir_cols = [
+        (psi_p.T @ (0.5 * (v_unit * t_a[:, q : q + 1] + cv * Zc[:, q : q + 1] - C @ (v_unit * Zc[:, q : q + 1]))))
+        * inv_sm[:, None]
+        for q in range(r)
+    ]
+    a_dir = np.stack(a_dir_cols, axis=2).reshape(kp, r * r)
+    tr_a = np.einsum("jaa->j", a_dir.reshape(kp, r, r))
+    ex_obs = float(np.dot(tr_a, tr_a)) / et_c_obs
+    a_pot = a_dir * inv_sm[:, None]
+    hm_obs = 0.0
+
+    # Combine exact and persistent H^1 harmonic modes normalized by their Haar-expected scale
+    harm_rows: list[np.ndarray] = []
+    if h1_cocycles:
+        et_c_q = float(np.sum(c_e * np.sum(dz * dz, axis=1) * np.sum(v_mid * v_mid, axis=1))) / float(r)
+        if et_c_q > 0.0 and np.isfinite(et_c_q):
+            a_dir = a_dir / np.sqrt(et_c_q)
+            a_pot = a_pot / np.sqrt(et_c_q / max(float(mu_p[0]), 1e-12))
+            for coc in h1_cocycles:
+                eu, ev_, sub_i, eta, we_c = coc["edges_u"], coc["edges_v"], coc["sub_idx"], coc["eta_e"], coc["w_e"]
+                if len(eu) == 0:
+                    continue
+                dz_k = Zc[sub_i[ev_]] - Zc[sub_i[eu]]
+                vm_k = 0.5 * (v_unit[sub_i[eu]] + v_unit[sub_i[ev_]])
+                eta2 = float(np.sum(we_c * eta * eta))
+                et_k_obs = float(np.sum(we_c * (np.sum(dz_k * vm_k, axis=1) ** 2)))
+                et_k_q = float(np.sum(we_c * np.sum(dz_k * dz_k, axis=1) * np.sum(vm_k * vm_k, axis=1))) / float(r)
+                if eta2 > 0.0 and et_k_obs > 0.0 and et_k_q > 0.0:
+                    ah = ((vm_k * (we_c * eta)[:, None]).T @ dz_k) / np.sqrt(eta2)
+                    hm_obs = max(hm_obs, (float(np.trace(ah)) ** 2) / et_k_obs)
+                    harm_rows.append(ah.reshape(-1) / np.sqrt(et_k_q))
+    if harm_rows:
+        h_blk = np.vstack(harm_rows)
+        a_dir = np.vstack([a_dir, h_blk])
+        a_pot = np.vstack([a_pot, h_blk])
+    ex_harm = min(1.0, ex_obs + hm_obs)
+
+    p_dir = _haar_or_quad_pvalue(a_dir, r)
+    p_pot = _haar_or_quad_pvalue(a_pot, r)
+    return min(1.0, 2.0 * min(p_dir, p_pot)), ex_harm
+
+
 def calibrate_velocity_prior(
     Zc: np.ndarray,
     vel_lm: np.ndarray,
@@ -379,13 +525,31 @@ def calibrate_velocity_prior(
     eps_c: np.ndarray,
     omega_time: Optional[np.ndarray] = None,
     edge_weight: Optional[np.ndarray] = None,
+    op_one: Optional[dict] = None,
+    eps_bar: Optional[float] = None,
+    h1_cocycles: Optional[list[dict]] = None,
+    vel_raw_lm: Optional[np.ndarray] = None,
+    vel_par_lm: Optional[np.ndarray] = None,
+    vel_raw_gram: Optional[np.ndarray] = None,
+    v_subspace: Optional[np.ndarray] = None,
+    n_comps: int = 1,
 ) -> tuple[np.ndarray, float]:
     """
     Dimensionless, scale-invariant tangent-projected 1-form for an external velocity prior:
       omega_vel(i, j) = (z_j - z_i) . (v_hat_i + v_hat_j) / (4 * sqrt(eps_g)),
     with v_hat = v / sqrt(mean(||v||^2)), strictly invariant to positive rescaling c * V.
-    Calibrated by within-landmark empirical-Bayes SNR shrinkage max(0, 1 - sigma_within^2 / (n_eff * sigma_total^2)),
-    and (when temporal transport omega_time is present) multiplied by flux-weighted positive
+
+    Calibrated against the isotropic locally-smoothed noise null V = S xi (covering white
+    noise, kNN-smoothed noise for arbitrary k, and Gaussian/diffusion-smoothed noise) via
+    three exact scale-, shift-, rotation-, and permutation-invariant factors:
+      1. Within-landmark empirical-Bayes SNR shrinkage w_snr (eliminates i.i.d. white noise).
+      2. Ambient-to-signal-subspace F-test shrinkage w_sub when D > r with Satterthwaite
+         spatial effective degrees of freedom (eliminates ambient-isotropic noise for any k).
+      3. Intrinsic Haar-O(r) Bonferroni-combined Dirichlet + potential-variance rotational alignment
+         (exact O(2) tail / Collins-Sniady Weingarten calculus) with continuous quadratic
+         Stein shrinkage max(0, 1 - (p_rot / alpha_k)^2) at alpha_k = 0.05 / n_comps,
+         weighted by exact+harmonic 1-form purity.
+    When temporal transport omega_time is present, also multiplied by flux-weighted positive
     cosine alignment max(0, cos_W(omega_vel, omega_time))^2.
     """
     Mc = Zc.shape[0]
@@ -395,7 +559,7 @@ def calibrate_velocity_prior(
     if max_lm <= 0.0:
         return zeros, 0.0
 
-    # Within-landmark empirical-Bayes SNR shrinkage strictly on cells assigned inside this component
+    # 1. Within-landmark empirical-Bayes SNR shrinkage strictly on cells inside this component
     lm_map = {int(g): idx for idx, g in enumerate(lm_c)}
     valid_cells = np.array([int(g) in lm_map for g in argmax_lm_cells], dtype=bool)
     if int(valid_cells.sum()) < 2:
@@ -412,6 +576,80 @@ def calibrate_velocity_prior(
     n_eff = max(1.0, float(len(v_sub_s)) / max(Mc, 1))
     w_snr = float(max(0.0, 1.0 - (resid_var / n_eff) / sig_var)) if (sig_var > 0.0 and np.isfinite(sig_var)) else 0.0
     if w_snr <= 0.0:
+        return zeros, 0.0
+
+    alpha_k = 0.05 / max(1, int(n_comps))
+    w_sub = 1.0
+    w_coh = 1.0
+    r_dim = Zc.shape[1]
+
+    if op_one is not None and Mc >= 3:
+        P_c = op_one["P"]
+        pi_c = op_one["pi"]
+        psi_c = op_one["psi"]
+        mu_c = op_one["mu"]
+
+        # 2. Ambient-to-signal-subspace F-test shrinkage when D > r
+        if v_subspace is not None and v_subspace.shape[0] > v_subspace.shape[1]:
+            d_amb, r_sub = int(v_subspace.shape[0]), int(v_subspace.shape[1])
+            e_all = 0.0
+            e_par = 0.0
+            aj_r2 = None
+            if vel_raw_lm is not None and np.all(np.isfinite(vel_raw_lm)):
+                rm = float(np.max(np.abs(vel_raw_lm)))
+                if rm > 0.0:
+                    vr_c = np.asarray(vel_raw_lm, dtype=np.float64) / rm
+                    e_all = float(np.sum(pi_c[:, None] * (vr_c * vr_c)))
+                    if e_all > 0.0:
+                        v_par = vr_c @ v_subspace
+                        e_par = float(np.sum(pi_c[:, None] * (v_par * v_par)))
+                        aj_r = psi_c.T @ (pi_c[:, None] * (vr_c / np.sqrt(e_all)))
+                        aj_r2 = np.sum(aj_r * aj_r, axis=1)
+            elif vel_raw_gram is not None and vel_par_lm is not None:
+                gm = float(np.max(np.abs(vel_raw_gram)))
+                if gm > 0.0 and np.all(np.isfinite(vel_raw_gram)) and np.all(np.isfinite(vel_par_lm)):
+                    g_s = vel_raw_gram / gm
+                    vp_s = vel_par_lm / np.sqrt(gm)
+                    e_all = float(np.dot(pi_c, np.diag(g_s)))
+                    if e_all > 0.0:
+                        e_par = float(np.sum(pi_c[:, None] * (vp_s * vp_s)))
+                        w_psi = pi_c[:, None] * psi_c
+                        aj_r2 = np.maximum(np.sum(w_psi * (g_s @ w_psi), axis=0), 0.0) / e_all
+            if e_all > 0.0 and aj_r2 is not None:
+                e_perp = max(e_all - e_par, 0.0)
+                if e_perp > 0.0:
+                    f_sub = (e_par / float(r_sub)) / (e_perp / float(d_amb - r_sub))
+                    rem_r = max(0.0, 1.0 - float(np.sum(aj_r2)))
+                    n_tail = max(Mc - len(aj_r2), 1)
+                    denom_m = float(np.sum(aj_r2 * aj_r2)) + (rem_r * rem_r) / float(n_tail)
+                    m_eff = float(np.clip(((float(d_amb) + 2.0) / float(d_amb)) / max(denom_m, 1e-30), 1.0, float(Mc)))
+                    f_crit = float(_sp_f.isf(alpha_k, float(r_sub) * m_eff, float(d_amb - r_sub) * m_eff))
+                    w_sub = float(max(0.0, 1.0 - f_crit / f_sub)) if (f_sub > 0.0 and np.isfinite(f_crit)) else 0.0
+        if w_sub <= 0.0:
+            return zeros, 0.0
+
+        # 3. Intrinsic Haar-O(r) global Hodge-Helmholtz rotational alignment (continuous Stein shrinkage)
+        e_soft = float(np.sum(pi_c[:, None] * (v_lm_s * v_lm_s)))
+        if e_soft <= 0.0:
+            return zeros, 0.0
+        v_unit = v_lm_s / np.sqrt(e_soft)
+        eb = float(eps_bar) if (eps_bar is not None and eps_bar > 0.0) else float(np.median(eps_c))
+        c_mat = (pi_c[:, None] * P_c) / max(eb, 1e-12)
+        c_mat = 0.5 * (c_mat + c_mat.T)
+        np.fill_diagonal(c_mat, 0.0)
+        pos_m = mu_c > 1e-10 * max(float(np.max(mu_c)), 1e-30)
+        p_rot, ex_harm = _haar_or_hodge_pvalue(Zc, v_unit, c_mat, psi_c[:, pos_m], mu_c[pos_m], h1_cocycles)
+        if r_dim < 2:
+            # No non-trivial rotation group in 1-D; embedded r=1 relies on ambient F-test w_sub.
+            has_amb = (v_subspace is not None and v_subspace.shape[0] > v_subspace.shape[1])
+            w_coh = ex_harm if has_amb else 0.0
+        else:
+            # Continuous quadratic Stein shrinkage matching the O(2) energy-gap law 1 - cos(pi*p) ~ (pi*p)^2/2
+            w_rot = float(max(0.0, 1.0 - (p_rot / max(alpha_k, 1e-30)) ** 2))
+            w_coh = w_rot * ex_harm
+
+    w_base = w_snr * w_sub * w_coh
+    if w_base <= 0.0:
         return zeros, 0.0
 
     # Underflow/overflow-safe RMS-normalized dimensionless tangent 1-form via 2 BLAS GEMMs
@@ -443,7 +681,7 @@ def calibrate_velocity_prior(
         if na2 <= 0.0 or nb2 <= 0.0:
             return zeros, 0.0
         cos_agree = float(np.clip(np.sum(w_s * a_s * b_s) / np.sqrt(na2 * nb2), -1.0, 1.0))
-        w = w_snr * (max(0.0, cos_agree) ** 2)
+        w = w_base * (max(0.0, cos_agree) ** 2)
         return w * omega_vel, float(w)
 
-    return w_snr * omega_vel, w_snr
+    return w_base * omega_vel, float(w_base)

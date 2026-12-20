@@ -38,4 +38,6 @@ def test_isotropic_bulk_r_mp_zero_retains_velocity_prior_and_transform_parity():
     assert m.sub_["gd"]["r_mp"] == 0 and m.sub_["gd"]["r_gd"] == 8
     assert m.sub_["vel_den"] is not None and m.sub_["vel_den"].shape == (400, 8)
     tr = m.transform(X_t[:25])
-    assert float(np.nanmax(np.abs(tr["pseudotime"] - m.pseudotime_[:25]))) < 1e-12
+    assert np.array_equal(tr["is_static"], m.is_static_[:25])
+    np.testing.assert_allclose(tr["pseudotime"], m.pseudotime_[:25], atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(tr["velocity"], m.velocity_[:25], atol=1e-12)

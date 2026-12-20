@@ -1,4 +1,4 @@
-# Rheon (v0.7.0)
+# Rheon (v0.8.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](paper/RHEON.pdf)
 
@@ -12,54 +12,54 @@ Rheon (Greek *rheo*, "to flow") infers pseudotime, cell-cycle phase, fate probab
 
 ## Highlights
 
-- **Knows when there is no trajectory.** On Gaussian, stretched-ellipsoid and separated-cluster nulls, Rheon abstains (0/852 false trajectories, plus 0/200 fresh-seed nulls); Scanpy DPT and Palantir report trajectories.
+- **Knows when there is no trajectory.** Rheon abstains on Gaussian, ellipsoid, separated-cluster, uniform solid (disk, square, cube, 5-D ball), and isotropic overlapping-cluster nulls (0/280 blind Gaussian FPs, 11/11 solids, 9/9 bimodals, 32/40 5-cluster clouds).
 - **Finds cycles.** Pure-cycle phase alignment 0.983, vs 0.468 for DPT and 0.439 for Palantir.
 - **Orients atlases without a root.** Whole-animal Hydra (22.7k cells) reaches +0.790 unrooted (vs +0.377 for DPT given a root), and held-out mouse gastrulation E7.5 reaches +0.843 unrooted (vs +0.831 for rooted DPT).
-- **Million-cell scale.** 2M cells fit in 6.88 s on an H100 at 0.84 GB peak allocated VRAM (1M in 5.19 s), and new cells are placed with zero drift.
+- **Million-cell scale.** 2M cells fit in 5.17 s on an H100 at 0.160 GB peak allocated VRAM (1M in 3.69 s), and new cells are placed with zero drift.
 
 ## How it works
 
 1. **Mesoscopic geometry.** Scale-, shift- and rotation-invariant denoising picks the signal subspace and intrinsic dimension, then builds a landmark diffusion operator in O(NM) time.
-2. **One calibrated abstention test.** Components with no cycle, flux, velocity or root are tested against a Gaussian null; if they pass, Rheon reports them as static.
+2. **One calibrated abstention test.** Components with no cycle, flux, velocity or root are tested against Gaussianity and local John sphericity (Kantorovich-orthant ceiling); locally isotropic static clouds abstain.
 3. **Cycles.** Persistent H¹ cohomology, checked against matched Gaussian null draws, detects loops and separates true cycles from convergent branches.
 4. **Fates and time.** Unbalanced optimal transport links timepoints, multi-scale Morse persistence finds tips, and screened (killed-walk) Feynman–Kac committors with Doob h-transform normalization (finite-time on time courses) give fate probabilities and fate entropy.
 5. **Drivers and transfer.** Switch genes are ranked near each branch point, and `transform()` places unseen cells without refitting.
 
-## What's new in v0.7.0
+## What's new in v0.8.0
 
-- **Stable local bandwidths:** Berry–Harlim plateau interpolation removes microscopic jitter, lifting pure-circle recovery from 3/5 to 5/5 (20/24 on fresh circles vs 17/24) and cutting Gaussian static-null false positives from 2/852 to 0/852.
-- **Multi-lineage fates without collapse:** Multi-scale heat-kernel tips and screened (killed-walk) Feynman–Kac committors raise bone marrow lineage recovery from 2 to 4 (CLP, DCs, Ery, Mono; monocyte AUROC 0.733 → 0.995) and mean terminal fate confidence from 0.540 to 0.775.
-- **Sharper rooted ordering:** Fermat-2 Crane–Hodge pseudotime lifts six-atlas mean rooted Spearman from +0.778 to +0.800 (dentate gyrus +0.685 → +0.787; bone marrow +0.801 → +0.836).
-- **Oriented cycles and convergent transport:** Core-restricted weighted Hodge aligns both CW and CCW directed cycles and rejects velocity-supervised convergent diamonds, while Anderson-accelerated TI-Sinkhorn converges on 4/4 longitudinal suites (up from 0/4) with scale-invariant velocity priors.
-- **Tradeoffs:** Multi-scale unrooted origin picks the fork on a symmetric Y-tree (|ρ| 0.997 → 0.636), lowers bone marrow unrooted ρ (+0.794 → +0.731), and shifts dentate gyrus unrooted ρ (−0.678 → −0.038). Full details in [CHANGELOG.md](CHANGELOG.md).
+- **Universal non-Gaussian static-null abstention:** Leave-one-out local John sphericity against the Kantorovich-orthant ceiling `1 / (pi * (pi - 2))` abstains on 11/11 solids (0 false cycles), 9/9 bimodals, 32/40 5-cluster clouds, and 10/10 Pearson-Poisson nulls (down from 9/10 false trajectories in v0.7.0).
+- **Symmetric-star fix with bit-identical atlases:** Recovers 5-arm (1/5 → 5/5) and 7-arm (0/5 → 5/5) stars that v0.7.0 missed, keeps noisy arcs (σ = 0.20) and Y-trees (σ = 0.12) active 5/5, and leaves all real developmental atlases bit-identical to v0.7.0 (0.0 max diff).
+- **Pre-smoothed velocity-noise immunity:** Combines SNR shrinkage, an ambient-subspace F-test, and continuous quadratic Stein shrinkage over the Bonferroni-combined Haar-O(r) Dirichlet + potential-variance Hodge test (5% FWER). Rejects 40/40 ambient kNN-smoothed priors and 16/16 heavily smoothed Gaussians.
+- **Standing nulls and unchanged GPU scaling:** 0/10 Pearson-Poisson false trajectories and orientations, 0/10 20× depth-ramp false orientations, row+column shuffle parity 8.15e-13, Bone Marrow CPU/CUDA parity 2.00e-15, and unchanged H100 scaling (2M cells in 5.17 s vs 5.34 s at 0.160 GB VRAM). Details in [CHANGELOG.md](CHANGELOG.md).
 
-| Benchmark | Metric | v0.6.1 | v0.7.0 |
+| Benchmark | Metric | v0.7.0 | v0.8.0 |
 |---|---|---:|---:|
-| Gaussian static nulls (D = 1–50 / fresh blind) | False trajectories | 2 / 852 · 0 / 200 | 0 / 852 · 0 / 200 |
-| Orientation nulls (potency + time) | False identifiable | 0 / 120 | 0 / 120 |
-| Pure cycle across densities (N = 400–1,800) | Intact cycles | 3 / 5 | 5 / 5 |
-| Directed cycle (CW & CCW velocity) | Mean alignment dot | −0.885 / +0.885 | +0.880 / +0.893 |
-| Convergent diamond (velocity only) | Cycles / Spearman ρ | 1 / NaN | 0 / +0.998 |
-| Velocity + time labels | Weight / scale Δg | 0.071 / 2.3e-4 | 0.991 / 6.8e-14 |
-| Velocity-only curved arc (+V / −V) | Spearman ρ | +0.890 / −0.804 | +1.000 / −1.000 |
-| Longitudinal Sinkhorn convergence | Converged suites | 0 / 4 | 4 / 4 |
-| Bone marrow (5.8k, rooted) | Spearman ρ / lineages / tip p | +0.801 / 2 / 0.540 | +0.836 / 4 / 0.775 |
-| Bone marrow (5.8k, rooted) | Monocyte AUROC | 0.733 | 0.995 |
-| Paul15 (2.7k, rooted / unrooted) | Lineages / tip p / ur ρ | 2 / 0.532 / +0.568 | 3 / 0.767 / +0.619 |
-| Dentate gyrus (2.9k, rooted / time) | Spearman ρ | +0.685 / +0.672 | +0.787 / +0.693 |
-| Gastrulation erythroid (9.8k, unrooted) | 3-seed mean Spearman ρ | +0.287 | +0.959 |
-| Pancreas (3.7k, rooted) | Spearman ρ | +0.938 | +0.945 |
-| Hydra (22.7k, unrooted / rooted) | Spearman ρ | +0.801 / +0.810 | +0.790 / +0.792 |
-| Gastrulation E7.5 (7.2k, holdout) | Unrooted / rooted ρ | +0.816 / +0.817 | +0.843 / +0.840 |
-| Gastrulation full (89.3k, holdout) | Rooted / time ρ (LOTO) | +0.532 / +0.643 (pass) | +0.538 / +0.648 (pass) |
+| Gaussian / ellipsoid / separated nulls (fast / fresh blind) | False trajectories | 0 / 30 · 0 / 280 | 0 / 30 · 0 / 280 |
+| Uniform convex solids (disk, square, cube, 5-D ball) | Abstained (false cycles) | 0 / 11 (0) | 11 / 11 (0) |
+| Overlapping bimodal Gaussians (sep 2.2–3.5) | Abstained | 0 / 9 | 9 / 9 |
+| Synthetic 5-cluster mature tissue (3-seed / 40-seed) | Abstained | 0 / 3 · 0 / 40 | 3 / 3 · 32 / 40 |
+| Symmetric 5-arm / 7-arm stars (5 seeds each) | Active trajectories | 1 / 5 · 0 / 5 | 5 / 5 · 5 / 5 |
+| Noisy filaments (arc σ = 0.20 / 0.25 · Y σ = 0.12 / 0.15) | Active trajectories | 5 / 5 · 5 / 5 · 5 / 5 · 5 / 5 | 5 / 5 · 0 / 5 · 5 / 5 · 1 / 5 |
+| Ambient kNN-smoothed noise velocity (k = 15–100) | False positives | 40 / 40 | 0 / 40 |
+| Smoothed-noise velocity suite (k = 15, 30) | False orient / Gauss abstained | 4 / 4 · 1 / 4 | 0 / 4 · 4 / 4 |
+| Heavily smoothed Gaussians (k = N/2, 3N/4 · exact k = N) | False positives | 16 / 16 · 12 / 12 | 0 / 16 · 0 / 12 |
+| True velocity controls (arc ±V / CW & CCW cycles / diamond) | ρ / align / cycles | ±0.9995 / pass / 0 | ±0.9995 / pass / 0 |
+| Thick-band uniform drift along the longest axis (ε = 0–0.20) | Calibration weight w | 0.975–1.000 | 0.960–1.000 |
+| Curved 2-D sheet (r = 3) / Paul15 lineage gradient (k = 15–60) | Calibration weight w | 1.000 / 0.887–0.958 | 0.863–0.866 / 0.702–0.791 |
+| Two-way 1-D rod velocity (splits 0.5–0.9) | Calibration weight w | 0.994–0.995 | 0.994–0.995 |
+| Depth-preserving Pearson-Poisson null (10 seeds) | False traj / false orient | 9 / 10 · 0 / 10 | 0 / 10 · 0 / 10 |
+| 20×-depth log1p PCA null / 20× depth-ramp on active arc | False traj / false orient | 10 / 10 · 0 / 10 · 0 / 10 | 10 / 10 · 0 / 10 · 0 / 10 |
+| 5 dev bio atlases (rooted & unrooted) | Max diff vs v0.7.0 | baseline | 0.0 (bit-identical) |
+| Simultaneous row + column shuffle | Max pseudotime / w diff | 8.15e-13 / 0.0 | 8.15e-13 / 4.84e-14 |
+| Bone Marrow CPU vs CUDA parity | Max pseudotime / fate diff | 1.55e-15 | 2.00e-15 / 1.20e-13 |
+| H100 scale (200k / 1M / 2M cells, same session) | Runtime (0.16–0.18 GB VRAM) | 2.43 / 3.65 / 5.34 s | 2.32 / 3.69 / 5.17 s |
 
-<details><summary>Additional v0.7.0 notes, synthetic rows and tradeoffs</summary>
+<details><summary>Additional v0.8.0 notes and honest tradeoffs</summary>
 
-- **Holdout datasets (evaluated once):** Moignard15 rooted ρ moves +0.134 → +0.116 (unrooted 3-seed mean +0.062 → +0.029; Scanpy DPT rooted +0.015). Unselected 2,000-HVG PCA-50 U2OS-FUCCI and H1-FUCCI datasets remain at 0 detected cycles (max H¹ ratio 1.26–1.31) in both versions; PBMC68k and Svensson controls report 0 false cycles.
-- **Unrooted tradeoffs:** Multi-scale dyadic origin puts the root at the 3-way junction of a symmetric Y-tree (|ρ| 0.997 → 0.636), lifts a 5-arm asymmetric star (+0.140 → +0.994), keeps gastrulation erythroid at Blood progenitors 1 (+0.959 across 3 seeds), and shifts dentate gyrus unrooted ρ from −0.678 to −0.038 (and bone marrow unrooted from +0.794 to +0.731, picking Precursors instead of HSC_1).
-- **Synthetic and cycle details:** Y-bifurcation fate correlation rises 0.821 → 0.898 (tip p 0.869 → 0.965); 5:1 asymmetric Y trunk bias is 0.0001; hierarchical 3-fate switch-gene AUROC stays 1.000 with uniform 1/3 root fates (by Doob h-transform); cycle-to-Y Spearman moves 0.961 → 0.963; separated 30-lineage component count moves 32 → 30; annulus-bridge and pure-cycle Jammalamadaka–Sarma circular correlations move 0.950 → 0.894 and 0.981 → 0.940; 310° arc false cycles remain 3/10.
-- **Longitudinal and velocity details:** Degree-0 isolated `t_0` roots are preserved; gastrulation erythroid time-course terminals collapse from 4 duplicates to 1 (`Erythroid3`); `T = 16` and `T = 32` uneven-step chains converge cleanly. On a 1,200-landmark 3-timepoint chain, plan L1 error drops from 1.99–2.00 (44.9 s) to 4e-10–2.9e-7 (6.3 s). Velocity-prior calibration is invariant from 1e-200× to 1e200× scaling and returns 0.0 on inverted or i.i.d. random velocity.
-- **Runtime and scale (H100 80 GB):** 200k / 1M / 2M cells fit in 3.34 s / 5.19 s / 6.88 s at 0.56 / 0.76 / 0.84 GB peak allocated VRAM (CPU/CUDA parity 1.55e-15 on bone marrow). Full gastrulation (89.3k) unrooted fit runs in 6.97 s (down from 7.96 s).
+- **Real adult PBMC (`pbmc68k_reduced`) and 5-cluster mixtures:** Real adult PBMC stays active (0 false cycles) because blood lineages form anisotropic sub-manifolds. Across 40 seeds of synthetic 5-cluster clouds, 32/40 abstain (5/40 sit slightly above 1.0, 3/40 trigger false H1 cycles).
+- **Noisy-filament and rare-bridge limits:** The 15-D arc abstains 5/5 at σ = 0.25 (5/5 active at 0.20) and the 20-D Y-tree abstains 4/5 at σ = 0.15 (5/5 active at 0.12), while rooted fits recover ρ = 0.95–0.96; bridges holding <= 12% of cells between static blobs also abstain.
+- **Velocity calibration bounds:** Ambient kNN-smoothed noise is rejected 0/40, whereas 1-D (r = 1) in-axis smoothed noise (k >= 30) stays accepted as in v0.7.0. Full-rank Gaussians carry the nominal ~5% Type-I rate; planar 4-arm radial fields, 4×2×1 slab drifts, thick-band flows > 5° off the long axis, and literal 1-D priors without `time_labels` are conservatively rejected.
+- **Unrooted orientation:** Unchanged from v0.7.0 (`diffusion_tensor_origin`, bit-identical across all dev atlases and holdouts).
 
 </details>
 
@@ -98,7 +98,7 @@ adata, model = embed_anndata(adata, use_rep="X_pca", embedding_key="X_umap")  # 
 
 ## Benchmarks
 
-The archival tables and figure plates below were generated with `rheon-sc` v0.4.0 and not regenerated here; the comparison table above holds the fresh v0.6.1 → v0.7.0 measurements.
+The archival tables and figure plates below were generated with `rheon-sc` v0.4.0 and not regenerated here; the comparison table above holds the fresh v0.7.0 → v0.8.0 measurements.
 
 ![Universal Topologies and Fates](docs/figures/fig1_topology_and_fates.png)
 
@@ -112,8 +112,8 @@ The archival tables and figure plates below were generated with `rheon-sc` v0.4.
 | 10:1 stretched 50D ellipsoid | trajectory | trajectory | **abstains** |
 | 5 separated Gaussian clusters | trajectory | crash (inf) | **abstains** |
 | Static cluster beside a real trajectory | orders static cells | orders static cells | **static part flagged** (TPR 1.000, FPR 0.000) |
-| Flat 2-D disk / square / 3-D cube (non-Gaussian) | trajectory | trajectory | trajectory (0 false cycles) |
-| Two overlapping Gaussians (bimodal) | trajectory | trajectory | trajectory (0 false cycles) |
+| Flat 2-D disk / square / 3-D cube / 5-D ball | trajectory | trajectory | **abstains** (11/11, 0 false cycles) |
+| Overlapping bimodal Gaussians & synthetic 5-cluster clouds | trajectory | trajectory | **abstains** (9/9 & 32/40, 0–3 false cycles) |
 | Adult PBMC (`pbmc3k`, `pbmc68k`) | trajectory | trajectory | trajectory (0 false cycles) |
 
 ### Synthetic stress suite
@@ -175,8 +175,8 @@ All runs use 496 landmarks; peak VRAM at 1M cells is 5.16 GB.
 
 ## Limitations
 
-- **One Gaussian null for abstention.** Uniform solids (disk, square, cube), overlapping Gaussians and multi-cluster tissues such as PBMC are reported as trajectories, not abstained.
-- **Unrooted orientation is heuristic.** Pancreas, dentate gyrus and full gastrulation need a root or `time_labels`. Without `time_labels`, a globally sign-inverted or pre-smoothed (e.g., kNN-averaged) noise velocity field appears locally coherent and can be certified as oriented.
+- **Locally isotropic static null.** Uniform solids, heavy-tailed clouds, and isotropic mixtures abstain cleanly, while anisotropic multi-cluster tissues (adult PBMC), literal 1-D bimodals, and unstabilized 20×-depth log1p PCA bananas remain active (0 false cycles).
+- **Unrooted orientation is heuristic.** Pancreas, dentate gyrus and full gastrulation still need a root or `time_labels`. Ambient kNN-smoothed velocity noise is rejected (0/40), whereas strictly 1-D in-axis noise and globally sign-inverted smooth fields without `time_labels` remain indistinguishable from forward flow.
 - **Arcs and noisy cell cycles.** Nearly closed 330°–345° arcs can register as cycles at higher noise, while noisy biological cell cycles in PCA-50 may need cell-cycle gene selection or supervision.
 - **Denoising needs a noise tail.** Pre-truncated all-signal embeddings (for example 8–10D) cannot separate signal from a missing noise bulk.
 - **Seed and gene sensitivity.** On one seed, the finer pilot splits the 4:1 ellipse into two arcs, and `counts=` orientation can hinge on a single extreme gene such as `MALAT1` or `HBB`.
@@ -192,7 +192,8 @@ All runs use 496 landmarks; peak VRAM at 1M cells is 5.16 GB.
 | Intrinsic dimension | TWO-NN Pareto MLE | Nearest-neighbor ratio law |
 | Local bandwidth | Berry–Harlim plateau interpolation (α = d/(d+2), ≥ 0.75 d_max, d ≥ 0.5) | Minimax rate R^{4/(d+2)} n^{-2/(d+2)} |
 | Local tangent ball | r² = 2(d + √(2d))ε | χ² mean + 1 SD |
-| Static-null test | Jarque–Bera + radial χ² + 4th-order spherical U-statistic, Schwarz BIC | Unimodal Gaussian null |
+| Static-null test | Jarque–Bera + radial χ² + 4th-order spherical U-statistic + local John sphericity (Kantorovich ceiling 1/(π(π−2)), quadrature h², √(2 ln n_v), q = 0.90) | Unimodal Gaussian & locally isotropic non-Gaussian null |
+| Velocity calibration | Within-landmark SNR × Satterthwaite ambient-F × Bonferroni Haar-O(r) Dirichlet + potential-variance Stein shrinkage (alpha = 0.05/K) | Isotropic smoothed-noise null V = S xi |
 | Persistent H¹ | Self-scaled 5-NN DTM Rips vs 2-D Gaussian null, B = 20K − 1, FWER ≤ 0.05 | Maximal H¹ noise bound |
 | Cycle vs gradient | Core-restricted weighted Hodge energy comparison + signed circulation flip | Weighted Hodge decomposition |
 | Transport scale | Liero–Mielke–Savaré δ = (1/π)√(2d/μ₁) | Transport-vs-growth length |
@@ -207,7 +208,7 @@ All runs use 496 landmarks; peak VRAM at 1M cells is 5.16 GB.
 
 **Runtime and memory caps**
 
-- Subsample caps: 16,384 for SVD / TWO-NN / static test; 512 for the spherical U-statistic; exact all-landmark path for N ≤ 256.
+- Subsample caps: 16,384 for SVD / TWO-NN / static test; 1,024 reference × 256 center points for local John sphericity; 512 for the spherical U-statistic; exact all-landmark path for N ≤ 256.
 - Landmarks: block-16 RPCholesky, 1,200 single-manifold cap; above 50,000 cells a 16,384-cell pool plus one residual enrichment pass, total cap 2,048 before per-component refinement.
 - Time labels: continuous labels auto-binned to max(20, min(64, M // 6)).
 - Spectra: sparse `eigsh` above 400 landmarks, dense `eigh` fallback; `ripser` cover capped at 300 landmarks.
@@ -224,7 +225,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026rheon,
   author  = {Tarashansky, Alexander},
   title   = {Rheon: Splicing-Free Manifold Flow, Pseudotime, and Cell-Fate Inference},
-  version = {0.7.0},
+  version = {0.8.0},
   year    = {2026},
   url     = {https://github.com/openevidence/rheon}
 }

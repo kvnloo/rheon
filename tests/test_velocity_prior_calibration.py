@@ -104,3 +104,50 @@ def test_coherent_small_scale_and_extreme_exponent_velocity_calibration():
     omega_nan[0, 1] = np.nan
     _, w_nan = calibrate_velocity_prior(Zc, vel_pos, vel_pos, idx, idx, Kc, eps_c, omega_time=omega_nan)
     assert w_nan == 0.0
+
+
+def test_knn_smoothed_random_noise_velocity_is_rejected():
+    """kNN-averaged isotropic random noise (ambient and signal-subspace) must yield w=0 and preserve abstention."""
+    from sklearn.neighbors import NearestNeighbors
+
+    def _knn_smooth(X: np.ndarray, V: np.ndarray, k: int) -> np.ndarray:
+        idx = NearestNeighbors(n_neighbors=min(k, len(X))).fit(X).kneighbors(X, return_distance=False)
+        return np.mean(V[idx], axis=1)
+
+    rng = np.random.default_rng(2027)
+    s = rng.uniform(0.0, 1.0, 600)
+    Q, _ = np.linalg.qr(rng.standard_normal((15, 2)))
+    X_arc = np.column_stack([3.0 * s, 0.8 * np.sin(np.pi * s)]) @ Q.T + rng.normal(0.0, 0.04, (600, 15))
+    s0, s1, s2 = rng.uniform(0, 1, 250), rng.uniform(0, 1, 250), rng.uniform(0, 1, 250)
+    Qy, _ = np.linalg.qr(rng.standard_normal((20, 2)))
+    X_y = np.vstack([
+        np.column_stack([s0, rng.normal(0, 0.04, 250)]),
+        np.column_stack([1.0 + s1 * np.cos(0.7), s1 * np.sin(0.7) + rng.normal(0, 0.04, 250)]),
+        np.column_stack([1.0 + s2 * np.cos(-0.7), s2 * np.sin(-0.7) + rng.normal(0, 0.04, 250)]),
+    ]) @ Qy.T + rng.normal(0.0, 0.04, (750, 20))
+
+    for k_sm in (15, 30, 50):
+        ma = Rheon(device="cpu", random_state=0).fit(X_arc, velocity_prior=_knn_smooth(X_arc, rng.standard_normal(X_arc.shape), k_sm))
+        assert ma.vel_prior_weight_ == 0.0 and not ma.components_[0].get("orientation_identifiable", False)
+
+        my = Rheon(device="cpu", random_state=0).fit(X_y, velocity_prior=_knn_smooth(X_y, rng.standard_normal(X_y.shape), k_sm))
+        assert my.vel_prior_weight_ == 0.0 and not my.components_[0].get("orientation_identifiable", False)
+
+        for Dg in (10, 2):
+            Xg = rng.standard_normal((800, Dg))
+            mg = Rheon(device="cpu", random_state=0).fit(Xg, velocity_prior=_knn_smooth(Xg, rng.standard_normal(Xg.shape), k_sm))
+            assert mg.vel_prior_weight_ == 0.0 and mg.abstained_ is True
+
+    # Subspace-projected kNN-30 noise (no ambient orthogonal complement) is also rejected
+    V_inq = _knn_smooth(X_arc, rng.standard_normal((600, 2)), 30) @ Q.T
+    mi = Rheon(device="cpu", random_state=0).fit(X_arc, velocity_prior=V_inq)
+    assert mi.vel_prior_weight_ == 0.0
+
+    # Symmetric positive control: extreme velocity scales and rotation invariance
+    V_true = np.column_stack([np.full(600, 3.0), 0.8 * np.pi * np.cos(np.pi * s)]) @ Q.T
+    m0 = Rheon(device="cpu", random_state=0).fit(X_arc, velocity_prior=V_true)
+    m_lo = Rheon(device="cpu", random_state=0).fit(X_arc, velocity_prior=V_true * 1e-160)
+    m_hi = Rheon(device="cpu", random_state=0).fit(X_arc, velocity_prior=V_true * 1e160)
+    assert m0.vel_prior_weight_ > 0.95
+    assert abs(m0.vel_prior_weight_ - m_lo.vel_prior_weight_) < 1e-12
+    assert abs(m0.vel_prior_weight_ - m_hi.vel_prior_weight_) < 1e-12
