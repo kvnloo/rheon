@@ -447,7 +447,7 @@ class Rheon:
             st = test_component_static_null(
                 _X_st, comp,
                 has_significant_h1=(h1["n_cycles"] > 0),
-                has_significant_flux=(comp_has_flux or has_explicit_root_c),
+                has_significant_flux=comp_has_flux,
                 seed=self.random_state + comp["cid"],
             )
             if st["is_static"]:

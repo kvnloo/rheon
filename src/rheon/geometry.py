@@ -500,28 +500,32 @@ def _rpcholesky_on_pool(
     noise_k_floor: float,
     rng: np.random.Generator,
     max_add: int,
-    existing_Z: np.ndarray | None = None,
+    existing_Z: Optional[np.ndarray] = None,
     device: str = "cpu",
     use_float32: bool = False,
     check_step: int = 32,
 ) -> np.ndarray:
     """
-    Block-16 RPCholesky on a bounded pool X_pool (n_p, d) with optional pre-existing landmarks
-    existing_Z projected out via Cholesky(K_ZZ), smooth check cadence (every 32 landmarks),
-    and mean-residual + effective-dimension saturation stopping.
+    Deterministic uncovered-mass greedy pivoted Cholesky on a bounded pool X_pool:
+      Estimates uncovered kernel mass r_i = (n_p / n_ref) * sum_{j in R} (K - F F^T)_{ij} over a
+      canonical radial-quantile reference grid R (|R| <= 2048) in O(n_p) time and O(n_p) memory,
+      updating r <- r - ((n_p / n_ref) * sum_{j in R} f_j) * f in O(n_p) per pivot. At each step,
+      selects the pivot maximizing max(r_i, 0) * diag_res_i (zero RNG calls, 0.0 seed variance,
+      CPU == CUDA parity, and <= 3e-13 permutation/rotation/scale invariance on float64 N <= 50k;
+      float32 tolerance applies on the N > 50k megascale pool). The unused `rng` parameter is
+      retained for internal call-signature compatibility.
     """
     n_p = X_pool.shape[0]
-    n_ex = 0 if existing_Z is None else len(existing_Z)
-    cap_add = min(n_p, max_add)
-    if cap_add <= 0:
-        return np.zeros(0, dtype=np.int64)
+    cap_add = min(max_add, n_p)
+    if n_p == 0 or cap_add <= 0:
+        return np.empty(0, dtype=np.int64)
+    n_ex = 0 if existing_Z is None else existing_Z.shape[0]
 
-    def _should_stop(m_added: int, mean_res: float, chosen_loc: np.ndarray, prev_deff: float, prev_m: int) -> tuple[bool, float]:
-        if mean_res <= 1e-3:
-            return True, prev_deff
-        Z_cur = X_pool[chosen_loc].astype(np.float64)
+    def _should_stop(m_added: int, mean_res: float, chosen_slice: np.ndarray, prev_deff: float, prev_m: int) -> tuple[bool, float]:
         if existing_Z is not None and n_ex > 0:
-            Z_cur = np.vstack([existing_Z.astype(np.float64), Z_cur])
+            Z_cur = np.vstack([existing_Z.astype(np.float64), X_pool[chosen_slice].astype(np.float64)])
+        else:
+            Z_cur = X_pool[chosen_slice].astype(np.float64)
         D2_cur = cdist(Z_cur, Z_cur, metric="sqeuclidean")
         evals = np.maximum(np.linalg.eigvalsh(np.exp(-D2_cur * inv_4eps)), 0.0)
         m_tot = len(Z_cur)
@@ -548,16 +552,32 @@ def _rpcholesky_on_pool(
         K_pz = np.exp(-D2_pz * inv_4eps)
         F_init_np = np.linalg.solve(L_zz, K_pz.T).T
 
+    piv_min = 1e-4 if use_float32 else 1e-8
     if device == "cuda" and _HAS_TORCH:
         with torch.no_grad():
             t_dtype = torch.float32 if use_float32 else torch.float64
             X_t = torch.as_tensor(X_pool, dtype=t_dtype, device="cuda")
             x_norm2 = (X_t * X_t).sum(dim=1)
+            X64_ref = np.asarray(X_pool, dtype=np.float64)
+            n_ref = min(n_p, 2048)
+            r2_ref = np.sum((X64_ref - np.mean(X64_ref, axis=0, keepdims=True)) ** 2, axis=1)
+            ref_idx = np.argsort(r2_ref, kind="mergesort")[np.linspace(0, n_p - 1, n_ref, dtype=np.int64)]
+            ref_scale = float(n_p) / float(n_ref)
+            ref_t = torch.as_tensor(ref_idx, dtype=torch.long, device="cuda")
+            X_ref_t = X_t[ref_t]
+            ref_n2_t = x_norm2[ref_t]
+            r_mass = torch.zeros(n_p, dtype=torch.float64, device="cuda")
+            for s0 in range(0, n_p, 4096):
+                s1 = min(n_p, s0 + 4096)
+                d2b = torch.clamp(x_norm2[s0:s1, None] + ref_n2_t[None, :] - 2.0 * (X_t[s0:s1] @ X_ref_t.T), min=0.0)
+                r_mass[s0:s1] = torch.exp(-d2b * float(inv_4eps)).sum(dim=1).to(torch.float64) * ref_scale
             F = torch.empty((n_p, n_ex + cap_add), dtype=t_dtype, device="cuda")
             if F_init_np is not None:
                 Fi_t = torch.as_tensor(F_init_np, dtype=t_dtype, device="cuda")
                 F[:, :n_ex] = Fi_t
                 diag_res = torch.clamp(1.0 - (Fi_t * Fi_t).sum(dim=1), min=0.0)
+                Fi64 = Fi_t.to(torch.float64)
+                r_mass = r_mass - Fi64 @ (Fi64[ref_t].sum(dim=0) * ref_scale)
             else:
                 diag_res = torch.ones(n_p, dtype=t_dtype, device="cuda")
             chosen = np.empty(cap_add, dtype=np.int64)
@@ -567,67 +587,65 @@ def _rpcholesky_on_pool(
             prev_deff = 0.0
             prev_m = 0
             while m_add < cap_add:
-                probs = torch.clamp(diag_res, min=0.0).to(torch.float64)
-                if float(probs.sum().item()) <= 1e-12:
+                dr64 = diag_res.to(torch.float64)
+                valid = dr64 > piv_min
+                if not bool(valid.any().item()):
                     break
-                n_pos = int((probs > 0.0).sum().item())
-                if n_pos <= 0:
+                gain = torch.where(valid, torch.clamp(r_mass, min=0.0) * dr64, torch.full_like(r_mass, -1.0))
+                idx_j = int(torch.argmax(gain).item())
+                if float(gain[idx_j].item()) <= 1e-12:
                     break
-                b_now = min(16, cap_add - m_add, n_pos)
-                cdf = torch.cumsum(probs, dim=0)
-                cdf = cdf / cdf[-1]
-                u_np = (np.arange(b_now, dtype=np.float64) + rng.random(b_now)) / b_now
-                u_t = torch.as_tensor(u_np, dtype=torch.float64, device="cuda")
-                cand = torch.clamp(torch.searchsorted(cdf, u_t, right=True), 0, n_p - 1)
-                p_arr = np.unique(cand.cpu().numpy())
-                if len(p_arr) == 0:
-                    break
-                piv_t = torch.as_tensor(p_arr, dtype=torch.long, device="cuda")
-                P_pts = X_t[piv_t]
-                p_norm2 = x_norm2[piv_t]
-                D2_blk = torch.clamp(x_norm2[:, None] + p_norm2[None, :] - 2.0 * (X_t @ P_pts.T), min=0.0)
-                G_blk = torch.exp(-D2_blk * float(inv_4eps))
+                piv_pt = X_t[idx_j]
+                d2_col = torch.clamp(x_norm2 + x_norm2[idx_j] - 2.0 * (X_t @ piv_pt), min=0.0)
+                col = torch.exp(-d2_col * float(inv_4eps))
                 if m_col > 0:
-                    G_blk = G_blk - F[:, :m_col] @ F[piv_t, :m_col].T
-                m0 = m_col
-                for j in range(len(p_arr)):
-                    idx_j = int(p_arr[j])
-                    col = G_blk[:, j]
-                    if m_col > m0:
-                        col = col - F[:, m0:m_col] @ F[idx_j, m0:m_col]
-                    piv = float(col[idx_j].item())
-                    if piv <= 1e-8:
-                        diag_res[idx_j] = 0.0
-                        continue
-                    f_col = col / float(np.sqrt(piv))
-                    F[:, m_col] = f_col
-                    diag_res = torch.clamp(diag_res - f_col * f_col, min=0.0)
+                    col = col - F[:, :m_col] @ F[idx_j, :m_col]
+                piv = float(col[idx_j].item())
+                if piv <= piv_min:
                     diag_res[idx_j] = 0.0
-                    chosen[m_add] = idx_j
-                    m_add += 1
-                    m_col += 1
-                    if m_add >= cap_add:
-                        break
+                    continue
+                f_col = col / float(np.sqrt(piv))
+                F[:, m_col] = f_col
+                diag_res = torch.clamp(diag_res - f_col * f_col, min=0.0)
+                diag_res[idx_j] = 0.0
+                fc64 = f_col.to(torch.float64)
+                r_mass = r_mass - (fc64[ref_t].sum() * ref_scale) * fc64
+                chosen[m_add] = idx_j
+                m_add += 1
+                m_col += 1
                 if m_add >= next_check:
-                    dr_np = diag_res.cpu().numpy()
-                    mean_res = float(dr_np.mean())
+                    mean_res = float(diag_res.mean().item())
                     stop, prev_deff = _should_stop(m_add, mean_res, chosen[:m_add], prev_deff, prev_m)
                     prev_m = m_add
                     if stop:
                         break
                     next_check = min(cap_add, max(m_add + check_step, int(m_add * 1.25)))
-            del X_t, x_norm2, diag_res, F
+            del X_t, x_norm2, ref_t, X_ref_t, ref_n2_t, r_mass, diag_res, F
             torch.cuda.empty_cache()
         return chosen[:m_add]
 
     np_dtype = np.float32 if use_float32 else np.float64
     X_w = np.ascontiguousarray(X_pool, dtype=np_dtype)
     x_norm2 = np.sum(X_w * X_w, axis=1)
+    X64_ref = np.asarray(X_pool, dtype=np.float64)
+    n_ref = min(n_p, 2048)
+    r2_ref = np.sum((X64_ref - np.mean(X64_ref, axis=0, keepdims=True)) ** 2, axis=1)
+    ref_idx = np.argsort(r2_ref, kind="mergesort")[np.linspace(0, n_p - 1, n_ref, dtype=np.int64)]
+    ref_scale = float(n_p) / float(n_ref)
+    X_ref = X_w[ref_idx]
+    ref_n2 = x_norm2[ref_idx]
+    r_mass = np.zeros(n_p, dtype=np.float64)
+    for s0 in range(0, n_p, 4096):
+        s1 = min(n_p, s0 + 4096)
+        d2b = np.maximum(x_norm2[s0:s1, None] + ref_n2[None, :] - 2.0 * (X_w[s0:s1] @ X_ref.T), 0.0)
+        r_mass[s0:s1] = np.sum(np.exp(-d2b * np_dtype(inv_4eps)), axis=1, dtype=np.float64) * ref_scale
     F = np.empty((n_p, n_ex + cap_add), dtype=np_dtype)
     if F_init_np is not None:
         Fi_w = F_init_np.astype(np_dtype, copy=False)
         F[:, :n_ex] = Fi_w
         diag_res = np.maximum(1.0 - np.sum(Fi_w * Fi_w, axis=1), 0.0).astype(np_dtype, copy=False)
+        Fi64 = Fi_w.astype(np.float64, copy=False)
+        r_mass = r_mass - Fi64 @ (np.sum(Fi64[ref_idx], axis=0, dtype=np.float64) * ref_scale)
     else:
         diag_res = np.ones(n_p, dtype=np_dtype)
     chosen = np.empty(cap_add, dtype=np.int64)
@@ -637,45 +655,32 @@ def _rpcholesky_on_pool(
     prev_deff = 0.0
     prev_m = 0
     while m_add < cap_add:
-        probs = np.maximum(diag_res, 0.0).astype(np.float64, copy=False)
-        if float(probs.sum()) <= 1e-12:
+        dr64 = diag_res.astype(np.float64, copy=False)
+        valid = dr64 > piv_min
+        if not np.any(valid):
             break
-        n_pos = int(np.count_nonzero(probs > 0.0))
-        if n_pos <= 0:
+        gain = np.where(valid, np.maximum(r_mass, 0.0) * dr64, -1.0)
+        idx_j = int(np.argmax(gain))
+        if gain[idx_j] <= 1e-12:
             break
-        b_now = min(16, cap_add - m_add, n_pos)
-        cdf = np.cumsum(probs)
-        cdf /= cdf[-1]
-        u = (np.arange(b_now, dtype=np.float64) + rng.random(b_now)) / b_now
-        cand = np.clip(np.searchsorted(cdf, u, side="right"), 0, n_p - 1)
-        p_arr = np.unique(cand)
-        if len(p_arr) == 0:
-            break
-        P_pts = X_w[p_arr]
-        p_norm2 = x_norm2[p_arr]
-        D2_blk = np.maximum(x_norm2[:, None] + p_norm2[None, :] - 2.0 * (X_w @ P_pts.T), 0.0)
-        G_blk = np.exp(-D2_blk * inv_4eps)
+        piv_pt = X_w[idx_j]
+        d2_col = np.maximum(x_norm2 + x_norm2[idx_j] - 2.0 * (X_w @ piv_pt), 0.0)
+        col = np.exp(-d2_col * np_dtype(inv_4eps))
         if m_col > 0:
-            G_blk = G_blk - F[:, :m_col] @ F[p_arr, :m_col].T
-        m0 = m_col
-        for j in range(len(p_arr)):
-            idx_j = int(p_arr[j])
-            col = G_blk[:, j]
-            if m_col > m0:
-                col = col - F[:, m0:m_col] @ F[idx_j, m0:m_col]
-            piv = float(col[idx_j])
-            if piv <= 1e-8:
-                diag_res[idx_j] = 0.0
-                continue
-            f_col = col / np.sqrt(piv)
-            F[:, m_col] = f_col
-            diag_res = np.maximum(diag_res - f_col * f_col, 0.0)
+            col = col - F[:, :m_col] @ F[idx_j, :m_col]
+        piv = float(col[idx_j])
+        if piv <= piv_min:
             diag_res[idx_j] = 0.0
-            chosen[m_add] = idx_j
-            m_add += 1
-            m_col += 1
-            if m_add >= cap_add:
-                break
+            continue
+        f_col = col / np_dtype(np.sqrt(piv))
+        F[:, m_col] = f_col
+        diag_res = np.maximum(diag_res - f_col * f_col, 0.0)
+        diag_res[idx_j] = 0.0
+        fc64 = f_col.astype(np.float64, copy=False)
+        r_mass -= (float(np.sum(fc64[ref_idx], dtype=np.float64)) * ref_scale) * fc64
+        chosen[m_add] = idx_j
+        m_add += 1
+        m_col += 1
         if m_add >= next_check:
             mean_res = float(diag_res.mean())
             stop, prev_deff = _should_stop(m_add, mean_res, chosen[:m_add], prev_deff, prev_m)
@@ -697,7 +702,7 @@ def select_rpcholesky_landmarks(
     Canonical, O(1)-RAM two-stage streaming tail-residual RPCholesky landmark covering:
       - Uses deterministic canonical cell ordering for exact row-permutation invariance.
       - Uses canonical 512-point Berry-Harlim pilot + smooth block-32 check cadence.
-      - For N <= 50,000: runs exact float64 block-16 RPCholesky on canonical order (exact CPU==CUDA parity).
+      - For N <= 50,000: runs deterministic float64 uncovered-mass pivoted Cholesky on canonical order (exact CPU==CUDA parity).
       - For N > 50,000 (100k to 100M+ cells): eliminates the N x cap dense F matrix completely via a
         bounded 16,384-cell canonical pool + chunked streaming full-N exact Nystrom residual enrichment
         pass (catching rare and separated lineages in O(1) VRAM).
@@ -1357,11 +1362,9 @@ def build_mesoscopic_substrate(
         eps0 = max(float(np.median(off)) / 4.0 if len(off) > 0 else 1.0, 1e-6)
         eps_a = np.full(M0, eps0, dtype=np.float64)
         st = nystrom_stream_stats(X_den, Z, eps_a, time_labels=time_labels, potency=potency_prior, velocity_den=vel_den, device=dev)
-        z_sorted = st["z_sorted"]
-        if N > M0 + 20:
-            oob_mask = np.ones(N, dtype=bool)
-            oob_mask[lm_idx] = False
-            z_sorted = np.sort(st["z_cell"][oob_mask])
+        z_ref = st["z_cell"].copy()
+        z_ref[lm_idx] = np.maximum(z_ref[lm_idx] - 1.0, 0.0)
+        z_sorted = np.sort(z_ref)
         return {
             "gd": gd, "X_den": X_den, "vel_den": vel_den, "N": N, "D": D, "M": M0, "device": dev,
             "lm_idx": lm_idx, "Z": Z, "D2": D2, "eps_a": eps_a, "d_loc_a": np.full(M0, float(D)),
@@ -1473,12 +1476,12 @@ def build_mesoscopic_substrate(
             n_comp = int(comp_lm.max()) + 1
             comp_cell = comp_lm[argmax_lm]
 
-    # Exact leave-self-out conformal reference z_sorted (excludes landmark cells when N > M + 20 so p_id is unbiased!)
-    z_sorted = st["z_sorted"]
-    if N > M + 20:
-        oob_mask = np.ones(N, dtype=bool)
-        oob_mask[lm_idx] = False
-        z_sorted = np.sort(st["z_cell"][oob_mask])
+    # Exact leave-self-out conformal kernel-density reference z_sorted over all N cells:
+    # each landmark cell's own self-kernel contribution is exp(0) = 1.0, so subtracting 1.0
+    # yields the exact leave-self-out density sum without dropping outermost greedy landmarks.
+    z_ref = st["z_cell"].copy()
+    z_ref[lm_idx] = np.maximum(z_ref[lm_idx] - 1.0, 0.0)
+    z_sorted = np.sort(z_ref)
 
     components = []
     for cid in range(n_comp):

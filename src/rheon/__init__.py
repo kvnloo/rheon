@@ -5,7 +5,7 @@ from .model import Rheon
 from .anndata_io import embed_anndata, fit_anndata, project_velocity_to_embedding
 from .drivers import score_switch_genes, rank_driver_genes
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 __all__ = [
     "Rheon",
     "embed_anndata",

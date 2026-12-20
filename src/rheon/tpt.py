@@ -666,15 +666,18 @@ def solve_tpt_and_pseudotime(
             W_d = P_grad * (phi_vel[None, :] - phi_vel[:, None])
             X_a = (W_d @ Zc) - (W_d.sum(axis=1, keepdims=True) * Zc)
         else:
-            # p=2 Fermat (Riemannian action) direction potential avoids chord-cutting across
-            # low-density gaps; isotropic heat-kernel weighted directional derivative restores
-            # local 1/ell^2 tangent normalization before Crane-Hodge arc-length integration.
+            # Multi-scale biharmonic diffusion potential (Lipman, Rustamov & Funkhouser 2010) on the Coifman-Lafon operator:
+            # integrates across all paths at all diffusion scales instead of a single landmark
+            # Fermat-2 shortest path, eliminating shortcut instability before Crane-Hodge integration.
             el_sc = max(float(np.median(ell)), 1e-12)
             el2_n = (edge_len / el_sc) ** 2
-            d_f2 = np.atleast_2d(
-                shortest_path(sp.csr_matrix(np.where(edge_mask, np.maximum(el2_n, 1e-24), 0.0)), directed=False, indices=roots)
-            )
-            u_pot = np.sqrt(np.maximum(np.min(d_f2, axis=0), 0.0)) * el_sc
+            if op_local is not None and "psi" in op_local and "mu" in op_local and len(op_local["mu"]) >= 2:
+                psi_l = op_local["psi"][:, 1:]
+                mu_l = np.asarray(op_local["mu"][1:], dtype=np.float64)
+                crd = psi_l / np.maximum(mu_l, 1e-9)[None, :]
+                u_pot = np.min(np.linalg.norm(crd[:, None, :] - crd[roots][None, :, :], axis=2), axis=1)
+            else:
+                u_pot = d_from_root.copy()
             has_op_scale = (
                 op_local is not None
                 and len(op_local.get("mu", ())) >= 2

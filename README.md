@@ -1,4 +1,4 @@
-# Rheon (v0.8.0)
+# Rheon (v0.8.1)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](paper/RHEON.pdf)
 
@@ -11,30 +11,57 @@ https://github.com/user-attachments/assets/872b87db-5e7b-4820-9efb-927b95f4ef9e
 Rheon (Greek *rheo*, "to flow") infers pseudotime, cell-cycle phase, fate probabilities and velocity directly from any embedding, such as PCA, with no splicing data. One operator framework covers snapshots, multi-timepoint experiments with proliferation and apoptosis, and optional directional priors.
 
 
-## Known issues (0.8.0)
+## Known issues (0.8.1)
 
-- **Seed dependence:** Fixed-seed row and column shuffle invariance is tight (7.8e-15 / 8.9e-15), but changing only `random_state` across 0, 1, 2, 7, and 42 on rooted `marques2016_oligodendrocyte` (5,069 cells) swings signed Spearman from +0.0232 to +0.7791 (SD 0.2906, max swing 0.7559; identical in 0.7.0 and 0.8.0; `dyn_gold_mesoderm_loh` SD is 0.0225). A fix for the seed dependence is in progress.
-- **Count nulls under Pearson-residual PCA:** On the independent null suite, 0.8.0 gives 0 of 35 false trajectories on synthetic static nulls and 0 of 16 on log1p nulls (0 of 10 Poisson redraws, 0 of 6 binomial thinning), but still triggers false trajectories with Pearson-residual PCA on 3 of 5 depth-preserving Poisson redraws and 5 of 6 real-cell binomial thinning nulls (4 of 4 linear/block, 1 of 2 30%-minority 5x blocks), plus 1 of 4 pure FACS controls (`pure_jurkat`; CD19 B, CD56 NK, and CD14 mono abstain).
-- **Cycles:** Misses the real `dyn_gold_cellcycle_buettner` cell cycle (0 cycles rooted and unrooted; finds synthetic `dyntoy_cyclic_1` at 0.701 and `dyntoy_cyclic_2` at 0.894). Conversely, rooted Rheon reports false cycles on 3 non-cyclic datasets (`dyn_syn_splatter_bifurc_1`: 2, `dyn_syn_splatter_multifurc_1`: 2, `dyn_syn_dyntoy_disconn_1`: 1) in both 0.7.0 and 0.8.0.
-- **Fate coverage and unrooted orientation:** Across 38 independent open trajectories, multi-fate coverage is 14 of 38 (below Slingshot 2.18.0 at 27 of 38 and CellRank2 at 25 of 38; paired fate-branch AUROC 0.8172 vs. 0.8479 for CellRank2 over n = 10, 2 wins / 1 tie / 7 losses). Unrooted mean signed Spearman is +0.0849 (cor_dist 0.3468) vs. +0.6707 rooted (8 inverted sets with signed Spearman <= -0.28, 5 abstentions, 4 all-NaN cycle/disconnected sets).
-- **Conformal OOD rejection:** On a symmetric 50/50 split of `pure_jurkat`, leave-self-out conformal scoring rejects 188 of 1,629 (11.54%) and 192 of 1,629 (11.79%) against nominal 5%.
+- **Small-N rooted abstention (new in 0.8.1):** Removing the `root=` bypass eliminates 24/24 rooted false trajectories across 2k–300k structureless nulls, but 5 small-N (60–493 cells) open sets that already abstained unrooted now abstain rooted too (38-set rooted mean +0.6448 vs. +0.6697 in 0.8.0; 33 active sets rise +0.719 → +0.742).
+- **Count nulls under Pearson-residual PCA:** On the independent null suite, 0.8.1 gives 0/35 static nulls, 0/15 kNN-velocity nulls, 0 to 1 of 15 Poisson redraws depending on the grid (v0.8.0: 2/15–3/15), and 1/4 FACS controls (`pure_jurkat`; others abstain). A 12-trial rebuild of the thinning design gives 6/12 in both versions (suite record: 5/12 in 0.8.0); shuffled time gives 0/10.
+- **Cycles:** Misses the real `dyn_gold_cellcycle_buettner` cell cycle (abstains in 0.8.1; finds synthetic `dyntoy_cyclic_1/2` at circular phase correlation 0.833 and 0.894). Rooted 0.8.1 reports 6 false cycles on 3 non-cyclic datasets (`dyn_syn_splatter_bifurc_1`: 2, `dyn_syn_splatter_multifurc_1`: 3, `dyn_syn_dyntoy_disconn_1`: 1; inside v0.8.0's 10-seed range of 2–6, mean 4.5).
+- **Fate coverage and unrooted orientation:** Multi-fate coverage is 13 of 38 (unpaired fate AUROC 0.7980 vs. 0.8213 over 14 sets in 0.8.0; Slingshot 27/38, CellRank2 25/38). Unrooted mean signed Spearman is +0.1213 (within 0.8.0's 5-seed range 0.084–0.137) vs. +0.6448 rooted (7 inverted at <= -0.28, 9 zeros).
+- **Conformal OOD calibration (fixed in 0.8.1):** Subtracting each landmark's unit self-kernel (`z_cell - 1`) in the conformal reference calibrates 50/50 split `pure_jurkat` rejection at nominal 5% to 4.73% (A→B) and 4.11% (B→A), down from 9.21% / 11.05% in 0.8.0.
 
 ## Highlights
 
-- **Abstains on tested static and log1p count nulls.** Rheon abstains on Gaussian, ellipsoid, separated-cluster, uniform solid (disk, square, cube, 5-D ball), and isotropic overlapping-cluster nulls (0/280 blind Gaussian FPs, 0/35 independent synthetic static nulls, 0/16 log1p count nulls, 11/11 solids, 9/9 bimodals, 32/40 5-cluster clouds). See Known issues (0.8.0) for Pearson-residual count nulls and `pure_jurkat`.
-- **Finds clean synthetic cycles.** Pure-cycle phase alignment 0.983 (vs 0.468 for DPT and 0.439 for Palantir), and 0.701 / 0.894 on `dyntoy_cyclic_1/2`. See Known issues (0.8.0) for the missed real cell cycle and 3 false-cycle datasets.
-- **Unrooted orientation on select atlases.** Whole-animal Hydra (22.7k cells) reaches +0.790 unrooted (vs +0.377 for DPT given a root), and held-out mouse gastrulation E7.5 reaches +0.843 unrooted (vs +0.831 for rooted DPT). Across 38 independent trajectories, unrooted mean signed Spearman is +0.0849 vs +0.6707 rooted; pass `root=` or `time_labels=` when available.
-- **Million-cell scale.** 2M cells fit in 5.17 s on an H100 at 0.160 GB peak allocated VRAM (1M in 3.69 s), and new cells are placed with zero drift.
+- **Abstains on tested static and log1p count nulls.** Abstains on Gaussians, ellipsoids, uniform solids, and isotropic clusters (0/280 blind Gaussian, 0/35 open static, 0/16 log1p, 11/11 solids, 9/9 bimodals, 32/40 5-cluster). See Known issues (0.8.1) for Pearson nulls and `pure_jurkat`.
+- **Finds clean synthetic cycles.** Pure-cycle phase alignment 0.983 (vs 0.468 for DPT and 0.439 for Palantir), and 0.833 / 0.894 circular phase correlation on `dyntoy_cyclic_1/2`. See Known issues (0.8.1) for the missed real cell cycle and 3 false-cycle datasets.
+- **Unrooted orientation on select atlases.** Whole-animal Hydra (22.7k cells) reaches +0.790 unrooted (vs +0.377 for DPT given a root), and held-out mouse gastrulation E7.5 reaches +0.843 unrooted (vs +0.831 for rooted DPT). Across 38 independent trajectories, unrooted mean signed Spearman is +0.1213 vs +0.6448 rooted; pass `root=` or `time_labels=` when available.
+- **Million-cell scale.** 2M cells fit in 5.47 s on an H100 at 0.16–0.23 GB peak allocated VRAM (1M in 3.79 s; 200k in 2.63 s), and new cells are placed with zero drift.
 
 ## How it works
 
 1. **Mesoscopic geometry.** Scale-, shift- and rotation-invariant denoising picks the signal subspace and intrinsic dimension, then builds a landmark diffusion operator in O(NM) time.
-2. **One calibrated abstention test.** Components with no cycle, flux, velocity or root are tested against Gaussianity and local John sphericity (Kantorovich-orthant ceiling); locally isotropic static clouds abstain.
+2. **One calibrated abstention test.** Components with no cycle, time-course flux, or calibrated velocity are tested against Gaussianity and local John sphericity (Kantorovich-orthant ceiling) in both unrooted and rooted mode; locally isotropic static clouds abstain.
 3. **Cycles.** Persistent H¹ cohomology, checked against matched Gaussian null draws, detects loops and separates true cycles from convergent branches.
 4. **Fates and time.** Unbalanced optimal transport links timepoints, multi-scale Morse persistence finds tips, and screened (killed-walk) Feynman–Kac committors with Doob h-transform normalization (finite-time on time courses) give fate probabilities and fate entropy.
 5. **Drivers and transfer.** Switch genes are ranked near each branch point, and `transform()` places unseen cells without refitting.
 
-## What's new in v0.8.0
+## What's new in v0.8.1
+
+- **Seed-invariant landmarks and biharmonic potential:** Deterministic uncovered-mass pivoted Cholesky (O(NM) over a 2,048-point radial-quantile reference grid) plus the multi-scale biharmonic potential cut 5-seed call flips across 20 real open sets from 14/20 to 0/20 (Marques 10-seed Spearman +0.2791 → +0.8386, max delta 0.7975 → 0.0000).
+- **Rooted static-null abstention & conformal OOD fix:** Removing the `root=` bypass drops 2k–300k rooted false trajectories from 24/24 to 0/24 (0/24 unrooted). Leave-self-out kernel density (`z_cell - 1` on landmarks) calibrates split `pure_jurkat` rejection from 9.21%/11.05% to 4.73%/4.11% (nominal 5%); 4 open fixed thresholds are targeted for v0.9.0 ([CHANGELOG.md](CHANGELOG.md)).
+
+| Benchmark | Metric | v0.8.0 | Rheon v0.8.1 |
+|---|---|---:|---:|
+| 20 real open trajectories (5 seeds) | Call-flip share | 0.7000 | 0.0000 |
+| Marques oligodendrocyte (10 seeds) | Signed Spearman mean / max delta | 0.2791 / 0.7975 | 0.8386 / 0.0000 |
+| Structureless nulls 2k / 50k / 80k / 300k (rooted) | False traj (of 6 each) | 6 / 6 / 6 / 6 | 0 / 0 / 0 / 0 |
+| Structureless nulls 2k / 50k / 80k / 300k (unrooted) | False traj (of 6 each) | 0 / 0 / 0 / 0 | 0 / 0 / 0 / 0 |
+| Open nulls: static / kNN-vel / Poisson (grid-dep. 0–1) / FACS | False trajectories | 0 / 0 / 2 / 1 | 0 / 0 / 0 / 1 |
+| Real-cell thinning (12 trials) / shuffled time (10 trials) | False trajectories / orient | 6 / 0 | 6 / 0 |
+| Rising-depth 20x nulls: log1p (traj/ori) / Pearson (traj) | False calls (of 10) | 10 / 0 / 0 | 10 / 0 / 0 |
+| Role-swap split pure_jurkat (A→B / B→A, nominal 5%) | Rejection rate | 0.0921 / 0.1105 | 0.0473 / 0.0411 |
+| Bone Marrow 1.5x shifted OOD (4 splits: detect / FPR / AUROC) | Power / FPR / AUROC | 0.8738 / 0.0754 / 0.9608 | 0.8409 / 0.0458 / 0.9656 |
+| 24 held-out cell classes (detect / matched-5% / FPR / AUROC) | Power / @5% / FPR / AUROC | 0.2551 / 0.1843 / 0.0858 / 0.6855 | 0.1745 / 0.1877 / 0.0458 / 0.6753 |
+| Synthetic cycles dyntoy_cyclic_1 / 2 | Circular phase correlation | 0.7007 / 0.8940 | 0.8332 / 0.8940 |
+| 5 dev bio atlases (6 seeds, rooted / unrooted) | Mean signed Spearman | 0.8140 / -0.1088 | 0.8160 / -0.0191 |
+| Bone Marrow dev atlas (rooted; v0.8.0 6-seed range 0.891–0.950) | Signed Spearman | 0.9216 | 0.8810 |
+| Independent 38-dataset open suite (rooted / unrooted) | Mean signed Spearman | 0.6697 / 0.1077 | 0.6448 / 0.1213 |
+| Open suite cor_dist / fate AUROC / multi-fate count | Score / score / count | 0.4999 / 0.8213 / 14 | 0.4786 / 0.7980 / 13 |
+| Open suite runtime / peak RSS / non-cyclic cycles | Seconds / MB / count | 262.8 / 3291.9 / 4.5 | 261.9 / 3190.0 / 6 |
+| CPU 50-D arc scale (20k / 50k cells, 3-run mean) | Runtime (s) | 2.76 / 2.59 | 3.34 / 4.24 |
+| H100 scale 200k / 1M / 2M (3-run mean) | Runtime (s) | 2.34 / 3.33 / 5.23 | 2.63 / 3.79 / 5.47 |
+| H100 peak VRAM 200k / 1M / 2M (3-run mean) | Peak VRAM (GB) | 0.1605 / 0.1605 / 0.1605 | 0.2024 / 0.1605 / 0.1605 |
+
+### Earlier in v0.8.0
 
 - **Universal non-Gaussian static-null abstention:** Leave-one-out local John sphericity against the Kantorovich-orthant ceiling `1 / (pi * (pi - 2))` abstains on 11/11 solids (0 false cycles), 9/9 bimodals, 32/40 5-cluster clouds, and 10/10 internal Pearson-Poisson nulls (down from 9/10 in v0.7.0; see Known issues for 3/5 false trajectories on the independent Pearson-residual suite).
 - **Symmetric-star fix with bit-identical atlases:** Recovers 5-arm (1/5 → 5/5) and 7-arm (0/5 → 5/5) stars that v0.7.0 missed, keeps noisy arcs (σ = 0.20) and Y-trees (σ = 0.12) active 5/5, and leaves all real developmental atlases bit-identical to v0.7.0 (0.0 max diff).
@@ -66,7 +93,7 @@ Rheon (Greek *rheo*, "to flow") infers pseudotime, cell-cycle phase, fate probab
 <details><summary>Additional v0.8.0 notes and honest tradeoffs</summary>
 
 - **Real adult PBMC (`pbmc68k_reduced`) and 5-cluster mixtures:** Real adult PBMC stays active (0 false cycles) because blood lineages form anisotropic sub-manifolds. Across 40 seeds of synthetic 5-cluster clouds, 32/40 abstain (5/40 sit slightly above 1.0, 3/40 trigger false H1 cycles).
-- **Noisy-filament and rare-bridge limits:** The 15-D arc abstains 5/5 at σ = 0.25 (5/5 active at 0.20) and the 20-D Y-tree abstains 4/5 at σ = 0.15 (5/5 active at 0.12), while rooted fits recover ρ = 0.95–0.96; bridges holding <= 12% of cells between static blobs also abstain.
+- **Noisy-filament and rare-bridge limits:** The 15-D arc abstains 5/5 at σ = 0.25 (5/5 active at 0.20) and the 20-D Y-tree abstains 4/5 at σ = 0.15 (5/5 active at 0.12), and in v0.8.1 rooted fits abstain on noisy 15-D arcs from σ = 0.25 (4/5) and on 3–10% rare branches beside a dense static bulk; bridges holding <= 12% of cells between static blobs also abstain.
 - **Velocity calibration bounds:** Ambient kNN-smoothed noise is rejected 0/40, whereas 1-D (r = 1) in-axis smoothed noise (k >= 30) stays accepted as in v0.7.0. Full-rank Gaussians carry the nominal ~5% Type-I rate; planar 4-arm radial fields, 4×2×1 slab drifts, thick-band flows > 5° off the long axis, and literal 1-D priors without `time_labels` are conservatively rejected.
 - **Unrooted orientation:** Unchanged from v0.7.0 (`diffusion_tensor_origin`, bit-identical across all dev atlases and holdouts).
 
@@ -178,7 +205,7 @@ A single root cell cannot specify several disconnected or convergent origins, so
 | Mouse gastrulation full (89.3k) | Holdout | 0.528 | not run | — | -0.131 | **+0.578** | — |
 | Moignard15 (3.9k, 42 genes) | Holdout | 0.010 | 0.065 | N/A | **+0.122** | +0.110 | — |
 
-Unrooted Paul15, bone marrow and Hydra are stable across 6/6 seeds (archival v0.4.0); see Known issues (0.8.0) for seed dependence on `marques2016_oligodendrocyte`. Negative unrooted values mean the wrong end was chosen as origin.
+Unrooted Paul15, bone marrow and Hydra are stable across 6/6 seeds (archival v0.4.0); v0.8.1 eliminates landmark seed dependence (0/20 real-dataset flips across 5 seeds). Negative unrooted values mean the wrong end was chosen as origin.
 
 ### Scale (D = 50, single root)
 
@@ -199,7 +226,7 @@ All runs use 496 landmarks; peak VRAM at 1M cells is 5.16 GB.
 - **Unrooted orientation is heuristic.** Pancreas, dentate gyrus and full gastrulation still need a root or `time_labels`. Ambient kNN-smoothed velocity noise is rejected (0/40), whereas strictly 1-D in-axis noise and globally sign-inverted smooth fields without `time_labels` remain indistinguishable from forward flow.
 - **Arcs and noisy cell cycles.** Nearly closed 330°–345° arcs can register as cycles at higher noise, while noisy biological cell cycles in PCA-50 may need cell-cycle gene selection or supervision.
 - **Denoising needs a noise tail.** Pre-truncated all-signal embeddings (for example 8–10D) cannot separate signal from a missing noise bulk.
-- **Seed and gene sensitivity.** On rooted `marques2016_oligodendrocyte` (5,069 cells), varying only `random_state` across 0, 1, 2, 7, and 42 swings signed Spearman from +0.0232 to +0.7791 (SD 0.2906; fix in progress). On one seed, the finer pilot splits the 4:1 ellipse into two arcs, and `counts=` orientation can hinge on a single extreme gene such as `MALAT1` or `HBB`.
+- **Gene sensitivity and cycle fragmentation.** `counts=` orientation can still hinge on a single extreme gene such as `MALAT1` or `HBB`, and extreme eccentric ellipses (4:1) can split into two arcs on some inputs (targeted for v0.9.0 alongside 4 remaining fixed thresholds).
 
 <details><summary>Fixed internal constants</summary>
 
@@ -229,7 +256,7 @@ All runs use 496 landmarks; peak VRAM at 1M cells is 5.16 GB.
 **Runtime and memory caps**
 
 - Subsample caps: 16,384 for SVD / TWO-NN / static test; 1,024 reference × 256 center points for local John sphericity; 512 for the spherical U-statistic; exact all-landmark path for N ≤ 256.
-- Landmarks: block-16 RPCholesky, 1,200 single-manifold cap; above 50,000 cells a 16,384-cell pool plus one residual enrichment pass, total cap 2,048 before per-component refinement.
+- Landmarks: deterministic uncovered-mass pivoted Cholesky (2,048-point canonical reference grid), 1,200 single-manifold cap; above 50,000 cells a 16,384-cell pool plus one residual enrichment pass, total cap 2,048 before per-component refinement.
 - Time labels: continuous labels auto-binned to max(20, min(64, M // 6)).
 - Spectra: sparse `eigsh` above 400 landmarks, dense `eigh` fallback; `ripser` cover capped at 300 landmarks.
 - Bandwidth: asymmetric 512 × 4,096 pilot on a 96-point log grid (relative prominence 0.25), then a per-landmark 48-point log grid.
@@ -245,7 +272,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026rheon,
   author  = {Tarashansky, Alexander},
   title   = {Rheon: Splicing-Free Manifold Flow, Pseudotime, and Cell-Fate Inference},
-  version = {0.8.0},
+  version = {0.8.1},
   year    = {2026},
   url     = {https://github.com/openevidence/rheon}
 }

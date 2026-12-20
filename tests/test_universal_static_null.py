@@ -36,11 +36,11 @@ def test_uniform_convex_solids_abstain():
         st = geom.test_component_static_null(X, {"M_c": 100, "force_mp_static": False}, seed=0)
         assert st["is_static"] is True, f"{name} failed to abstain: {st}"
 
-    # Full Rheon.fit abstains with zero cycles on unrooted disk; explicit root still proceeds.
+    # Full Rheon.fit abstains with zero cycles on both unrooted and rooted uniform disk.
     m_ur = Rheon(device="cpu", random_state=0).fit(disk)
     assert m_ur.abstained_ is True and m_ur.n_cycles_ == 0
     m_rt = Rheon(device="cpu", random_state=0).fit(disk, root=0)
-    assert m_rt.abstained_ is False
+    assert m_rt.abstained_ is True and m_rt.n_cycles_ == 0
 
 
 def test_overlapping_isotropic_mixtures_and_heavy_tails_abstain():
