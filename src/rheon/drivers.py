@@ -612,7 +612,11 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
       - Exact non-negative integers with max > 1 -> mode ``"raw_int"``.
       - Exact log1p(c), log1p(S * c / L_i), or S * c / L_i (constant S across all non-empty cells,
         verified within 16 * eps_mach of dtype precision, supporting float32/float64 and float32
-        upcast to float64) -> lazy ``_RecoveredCountsView`` recovering exact integer counts.
+        upcast to float64) -> lazy ``_RecoveredCountsView``. Without declared ``total_counts``,
+        row-wise inversion of normalized matrices recovers counts up to each cell's integer GCD
+        (cells whose raw counts share a common factor > 1 are mathematically indistinguishable from
+        their primitive vector in C / L_i alone; extreme float32 dynamic ranges are subject to the
+        16 * eps_dtype round-trip tolerance).
       - Binary {0, 1} (or exact rescaling/log1p thereof, max recovered count == 1) -> ``"binary_01"``
         with an explicit UserWarning (not usable).
       - All other matrices (negative, non-finite, z-scored, arbitrary fractional, subsetted/perturbed)
@@ -624,9 +628,30 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
         return counts
     if isinstance(counts, _DeclaredTotalCounts):
         n_rows, n_cols = int(counts.shape[0]), int(counts.shape[1])
+        if n_rows == 0 or n_cols == 0:
+            return _ResolvedCounts("empty", None, False, "", n_rows, n_cols)
         base = resolve_counts_matrix(counts.matrix, chunk_size=chunk_size, warn=False)
-        if base.mode in ("raw_int", "empty", "inverted_log1p"):
+        if base.mode == "empty":
             return base
+        if base.mode == "raw_int":
+            # Only short-circuit to raw_int when row sums match declared total_counts
+            # (otherwise e.g. integer-valued S * C / L_i must be reconstructed via total_counts).
+            L_decl = np.asarray(counts.total_counts, dtype=np.float64)
+            sums_match = True
+            for is_sp, s0, s1, a, _, c in _iter_count_chunks(counts.matrix, chunk_size):
+                if is_sp:
+                    rsums = np.zeros(s1 - s0, dtype=np.float64)
+                    counts_per_row = np.diff(a)
+                    nonempty = counts_per_row > 0
+                    if np.any(nonempty):
+                        rsums[nonempty] = np.add.reduceat(np.asarray(c, dtype=np.float64), a[:-1][nonempty])
+                else:
+                    rsums = np.asarray(a, dtype=np.float64).sum(axis=1)
+                if not np.all(np.abs(rsums - L_decl[s0:s1]) <= 1e-6 * np.maximum(L_decl[s0:s1], 1.0)):
+                    sums_match = False
+                    break
+            if sums_match:
+                return base
         for is_log in (True, False):
             rec = _resolve_with_obs_totals(counts.matrix, counts.total_counts, is_log=is_log, chunk_size=chunk_size)
             if rec is not None:
@@ -945,7 +970,7 @@ def _equal_collision_gene_weights(mean_p: np.ndarray) -> np.ndarray:
 
 def shannon_transcriptional_entropy(counts, chunk_size: int = 16384) -> np.ndarray:
     """
-    Streaming O(nnz), O(chunk + G)-RAM, depth-unbiased, outlier-gene-immune transcriptional diversity.
+    Streaming O(nnz), O(chunk + G)-RAM, outlier-gene-immune weighted Gini-Simpson transcriptional diversity.
 
     Resolves exact integer UMI counts via ``resolve_counts_matrix`` (accepting raw integers or exact
     algebraically invertible ``normalize_total``, ``log1p(normalize_total)``, or ``log1p(counts)``).
@@ -957,10 +982,11 @@ def shannon_transcriptional_entropy(counts, chunk_size: int = 16384) -> np.ndarr
       1. Accumulates exact row/column-permutation-invariant corpus mean per-cell gene shares
          mean_p_g = (1 / N_pos) sum_i c_ig / L_i, then solves the self-consistent
          equal-Simpson-contribution weights w_g = exp(-N_{1/2}(q) mean_p_g^2).
-      2. Computes the exact unbiased weighted Gini-Simpson diversity
-         1 - sum_g w_g^2 c_ig (c_ig - 1) / ((sum_g w_g c_ig)^2 - sum_g w_g^2 c_ig) in [0, 1],
-         avoiding both the O(1 / L_i) sequencing-depth bias of plug-in Shannon entropy and the
-         Jensen bias of -ln(D_2).
+      2. Computes the ratio of unbiased distinct-molecule pair sums
+         1 - sum_g w_g^2 c_ig (c_ig - 1) / ((sum_g w_g c_ig)^2 - sum_g w_g^2 c_ig) in [0, 1]
+         (exact at equal weights; finite-depth ratio bias is possible on very small or strongly
+         skewed libraries where a single gene dominates, avoiding the O(1 / L_i) plug-in Shannon
+         bias and Jensen bias of -ln(D_2)).
     """
     res = resolve_counts_matrix(counts, chunk_size=chunk_size, warn=True)
     if not res.is_usable:

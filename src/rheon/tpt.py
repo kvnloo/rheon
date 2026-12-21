@@ -414,11 +414,17 @@ def discover_tips_and_origin(
         np.fill_diagonal(adj, False)
     else:
         adj = (K_c >= (1.0 / max(Mc, 2))) & (~np.eye(Mc, dtype=bool))
-    for a in range(Mc):
-        if adj[a].sum() < 2:
-            nn = np.argsort(D_geo[a])[1 : min(4, Mc)]
-            adj[a, nn] = True
-            adj[nn, a] = True
+    sparse_nodes = np.where(adj.sum(axis=1) < 2)[0]
+    if len(sparse_nodes) > 0 and Mc > 1:
+        k_rep = min(3, Mc - 1)
+        add_adj = np.zeros_like(adj)
+        for a in sparse_nodes:
+            d_row = D_geo[a].copy()
+            d_row[a] = np.inf
+            nn = np.argsort(d_row)[:k_rep]
+            add_adj[a, nn] = True
+            add_adj[nn, a] = True
+        adj |= add_adj
 
     # Test Morse peaks on the Euclidean diffusion-map return norm ||Phi(a)||_2 = sqrt(h_refl)
     # rather than its squared norm, preventing quadratic variance inflation at tall tips.
@@ -929,7 +935,19 @@ def _hodge_integrate_tangent(
 ) -> np.ndarray:
     Mc = Zc.shape[0]
     ell = edge_len[u_idx, v_idx]
-    w_e = 1.0 / np.maximum(ell ** 2, 1e-12)
+    ell_sc = float(np.median(ell)) if ell.size > 0 else 0.0
+    if ell_sc <= 0.0 or not np.isfinite(ell_sc):
+        out = np.asarray(fallback, dtype=np.float64).copy()
+        out -= float(np.min(out))
+        return out
+    ell_n2 = np.maximum((ell / ell_sc) ** 2, 1e-12)
+    w_e = 1.0 / ell_n2
+    w_sc = float(np.mean(w_e))
+    if w_sc <= 0.0 or not np.isfinite(w_sc):
+        out = np.asarray(fallback, dtype=np.float64).copy()
+        out -= float(np.min(out))
+        return out
+    w_norm = w_e / w_sc
     X_hat = _unit_rows(X_a)
     x_mid = 0.5 * (X_hat[u_idx] + X_hat[v_idx])
     dz_e = Zc[v_idx] - Zc[u_idx]
@@ -942,9 +960,9 @@ def _hodge_integrate_tangent(
     cols = np.concatenate([u_idx, v_idx])
     vals = np.concatenate([-np.ones(n_e), np.ones(n_e)])
     B_sp = sp.csr_matrix((vals, (rows, cols)), shape=(n_e, Mc))
-    W_sp = sp.diags(w_e)
+    W_sp = sp.diags(w_norm)
     L_hodge = (B_sp.T @ W_sp @ B_sp).tolil()
-    rhs_h = B_sp.T @ (w_e * target)
+    rhs_h = B_sp.T @ (w_norm * target)
     L_hodge[pin, :] = 0.0
     L_hodge[pin, pin] = 1.0
     rhs_h[pin] = 0.0
@@ -1022,10 +1040,15 @@ def compute_cyclic_velocity(
     edge_mask: np.ndarray,
     edge_len: np.ndarray,
     eps_bar: float,
+    harmonic_dth: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute intrinsic forward tangential velocity along circular coordinate theta."""
+    """Compute intrinsic forward tangential velocity along circular coordinate theta (or unwrapped harmonic 1-form)."""
     Mc = Zc.shape[0]
-    dth = (theta[None, :] - theta[:, None] + np.pi) % (2.0 * np.pi) - np.pi
+    dth = (
+        np.asarray(harmonic_dth, dtype=np.float64)
+        if harmonic_dth is not None
+        else ((theta[None, :] - theta[:, None] + np.pi) % (2.0 * np.pi) - np.pi)
+    )
     w = np.where(edge_mask & (dth > 0), np.exp(-(edge_len ** 2) / (4.0 * max(eps_bar, 1e-12))) * dth, 0.0)
     rs = w.sum(axis=1, keepdims=True)
     P_cyc = np.divide(w, rs, out=np.eye(Mc), where=rs > 1e-15)

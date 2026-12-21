@@ -8,7 +8,7 @@ space Z_c using self-scaled 5-NN DTM births, calibrated via a Bobrowski-Kahle un
 5-NN DTM births; Bonferroni B = 100K - 1 across K tested components, FWER <= 0.01 with
 exact early exit). Each significant 1-cocycle is verified for continuous cell-density
 closure along its Fermat-2 minimum-energy representative cycle via a scale-invariant,
-deconvolved quasi-Poisson inhomogeneous gap GLRT with Schwarz BIC harmonic selection
+deconvolved pure-Poisson inhomogeneous gap GLRT with Schwarz BIC harmonic selection
 and the Zhang-Siegmund (2007) 3 ln n modified BIC penalty, rejecting nearly-closed open
 arcs bridged across empty ambient voids while retaining eccentric, noisy, sparse, uneven,
 and branch-attached true cycles.
@@ -21,6 +21,8 @@ from scipy.sparse.csgraph import shortest_path
 from scipy.sparse.linalg import spsolve
 from scipy.spatial.distance import cdist
 from scipy.special import log_ndtr, ndtr
+import math
+from scipy.optimize import minimize_scalar
 from scipy.stats import chi
 from ripser import ripser
 
@@ -253,25 +255,27 @@ def _gap_mbic_is_open(
     s: np.ndarray,
     L: float,
     sigma_t: float,
-    k_max: int = 2,
     g_quad: int = 128,
 ) -> bool:
     """
     Scale-invariant deconvolved inhomogeneous Poisson GLRT on S^1_L testing whether
     a candidate cycle is an open arc with a true zero-density gap [c - g/2, c + g/2]
     convolved with isotropic noise N(0, sigma_t^2):
-      H_0(K):      lambda(s) = exp(B_K(s) @ beta),                   K in {0..k_max}
-      H_1(K, c, g): lambda(s) = exp(B_K(s) @ beta) * q(s; c, g, sig)
-    Uses Schwarz BIC (2K ln n) over the smooth periodic harmonic order K, McCullagh-Nelder
-    quasi-Poisson deviance dispersion scaling (for robustness to localized branch-junction
-    or crossing spikes), and the Zhang-Siegmund (2007) modified BIC penalty (3 ln n) for
-    the two non-regular epidemic gap endpoints (a, b). Returns True iff H_1 beats H_0.
+      H_0(K):          lambda(s) = exp(B_K(s) @ beta),                          K in {0..k_lim}
+      H_1(K, c, g, 0): lambda(s) = exp(B_K(s) @ beta) * q_0(s; c, g, sig)
+      H_1(K, c, g, a): lambda(s) = exp(B_K(s) @ beta) * (a + (1 - a) * q_0(s; c, g, sig))
+    Uses pure Poisson likelihood (phi = 1, preventing branch-junction spikes from masking
+    empty gaps), Schwarz BIC (2K ln n) over smooth periodic harmonics up to the derived
+    deconvolved Nyquist-Shannon non-aliasing limit k_lim = max(1, ceil(1 / (2 g_eff)) - 1)
+    where g_eff = max_i d_adj[i] + 2 * sig (capped only by quadrature/sample DOF), the
+    Zhang-Siegmund (2007) 3 ln n modified BIC penalty for the two gap endpoints, and a
+    nested positive-floor trough comparison (alpha_hat > 0 vs alpha = 0 under Schwarz BIC,
+    1 extra parameter => ln n penalty).
     """
     n = len(s)
     if n < 16 or L <= 0.0:
         return False
 
-    # Normalize to unit circumference for exact scale invariance
     u = (s % L) / L
     sig = max(float(sigma_t), 0.0) / L
     lnN = float(np.log(n))
@@ -279,7 +283,8 @@ def _gap_mbic_is_open(
     u_sorted = np.sort(u)
     d_adj = np.diff(np.concatenate([u_sorted, [u_sorted[0] + 1.0]]))
     ig = int(np.argmax(d_adj))
-    anchor = float((u_sorted[ig] + 0.5 * d_adj[ig]) % 1.0)
+    g_obs = float(d_adj[ig])
+    anchor = float((u_sorted[ig] + 0.5 * g_obs) % 1.0)
     u_a = np.sort((u_sorted - anchor) % 1.0)
     d_adj_a = np.diff(np.concatenate([u_a, [u_a[0] + 1.0]]))
 
@@ -290,24 +295,31 @@ def _gap_mbic_is_open(
     bid = np.clip((u_a * g_quad).astype(int), 0, g_quad - 1)
     counts = np.bincount(bid, minlength=g_quad).astype(np.float64)
 
-    def _fourier_design(phi: np.ndarray) -> np.ndarray:
-        cols = [np.ones_like(phi)]
-        for k in range(1, k_max + 1):
-            cols.append(np.cos(k * phi))
-            cols.append(np.sin(k * phi))
-        return np.column_stack(cols)
+    # Derived deconvolved Nyquist-Shannon non-aliasing ceiling (capped by quadrature/sample DOF)
+    g_eff = max(g_obs + 2.0 * sig, 1e-6)
+    k_quad_max = max(1, min(g_quad // 8, (n - 2) // 4))
+    k_lim = min(k_quad_max, max(1, int(math.ceil(1.0 / (2.0 * g_eff))) - 1))
 
-    Bq_full = _fourier_design(phi_q)
-    Bs_full = _fourier_design(phi_s)
+    cols_q = [np.ones_like(phi_q)]
+    cols_s = [np.ones_like(phi_s)]
+    for k in range(1, k_lim + 1):
+        cols_q.append(np.cos(k * phi_q))
+        cols_q.append(np.sin(k * phi_q))
+        cols_s.append(np.cos(k * phi_s))
+        cols_s.append(np.sin(k * phi_s))
+    Bq_full = np.column_stack(cols_q)
+    Bs_full = np.column_stack(cols_s)
 
     ll0_by_k: list[float] = []
+    bic0_by_k: list[float] = []
     lam0_q_by_k: list[np.ndarray] = []
-    for k in range(k_max + 1):
+    for k in range(k_lim + 1):
         p = 2 * k + 1
         b0 = _fit_fourier_poisson(counts, Bq_full[:, :p], ds_q)
         lq0 = np.exp(np.clip(Bq_full[:, :p] @ b0, -20.0, 20.0))
         ll0 = float(np.sum(Bs_full[:, :p] @ b0)) - ds_q * float(np.sum(lq0))
         ll0_by_k.append(ll0)
+        bic0_by_k.append(2.0 * ll0 - 2.0 * k * lnN)
         lam0_q_by_k.append(lq0)
 
     top_k = np.argsort(d_adj_a, kind="stable")[-min(16, n):]
@@ -319,7 +331,7 @@ def _gap_mbic_is_open(
     g_step_log = float(np.log(g_grid[1] / g_grid[0]))
     u_ext = np.concatenate([u_a - 1.0, u_a, u_a + 1.0])
 
-    lam0_ref = lam0_q_by_k[k_max]
+    lam0_ref = lam0_q_by_k[int(np.argmax(bic0_by_k))]
     lam0_flat = lam0_q_by_k[0]
 
     def _eval_lq(c: float, hg: float) -> float:
@@ -373,15 +385,14 @@ def _gap_mbic_is_open(
         if len(picked) >= 12:
             break
 
-    def _fit_h1_at(c: float, g: float, lq: float | None = None) -> tuple[float, list[float], np.ndarray]:
+    def _fit_h1_at(c: float, g: float, lq: float | None = None) -> tuple[float, list[float], float, float]:
         hg = 0.5 * g
         lq_val = _eval_lq(c, hg) if lq is None else lq
         dx_q = ((u_q - c + 0.5) % 1.0) - 0.5
         qq = _bin_avg_gap_kernel(dx_q, ds_q, hg, sig)
         ll1_list: list[float] = []
         best_b = -np.inf
-        mu_max = counts
-        for k in range(k_max + 1):
+        for k in range(k_lim + 1):
             p = 2 * k + 1
             b1 = _fit_fourier_poisson(counts, Bq_full[:, :p], ds_q, q_grid=qq)
             mu1 = ds_q * qq * np.exp(np.clip(Bq_full[:, :p] @ b1, -20.0, 20.0))
@@ -390,17 +401,16 @@ def _gap_mbic_is_open(
             bic1 = 2.0 * ll1 - 2.0 * k * lnN
             if bic1 > best_b:
                 best_b = bic1
-            mu_max = mu1
-        return best_b, ll1_list, mu_max
+        return best_b, ll1_list, c, g
 
-    scored = [(_fit_h1_at(c, g, lq), c, g) for _, c, g, lq in picked]
-    scored.sort(key=lambda t: t[0][0], reverse=True)
-    best_res = scored[0][0]
+    scored = [_fit_h1_at(c, g, lq) for _, c, g, lq in picked]
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best_res = scored[0]
 
-    # Single-pass local refinement around top 4 (c, g) candidates for exact sub-grid gap localization
     dc_step = 0.5 * ds_q
     fg_lo, fg_hi = float(np.exp(-0.5 * g_step_log)), float(np.exp(0.5 * g_step_log))
-    for _, c0, g0 in scored[:4]:
+    for item in scored[:4]:
+        c0, g0 = item[2], item[3]
         for dc in (-dc_step, 0.0, dc_step):
             for fg in (fg_lo, 1.0, fg_hi):
                 g_try = float(g0 * fg)
@@ -410,17 +420,85 @@ def _gap_mbic_is_open(
                 if res_try[0] > best_res[0]:
                     best_res = res_try
 
-    # McCullagh-Nelder quasi-Poisson deviance dispersion on the full H_1(k_max) fit:
-    # equals 1.0 on exact Poisson cycles/arcs and scales down overdispersion from
-    # localized branch-junction or figure-eight crossing spikes with zero extra constants.
-    _, best_ll1_by_k, mu_full = best_res
-    mg = np.maximum(mu_full, 1e-12)
-    pos = counts > 0.0
-    dev = 2.0 * float(np.sum(counts[pos] * np.log(counts[pos] / mg[pos])) - np.sum(counts - mg))
-    phi = max(1.0, dev / float(max(g_quad - (2 * k_max + 3), 1)))
-    qb0 = max(2.0 * ll0 / phi - 2.0 * k * lnN for k, ll0 in enumerate(ll0_by_k))
-    qb1 = max(2.0 * ll1 / phi - 2.0 * k * lnN for k, ll1 in enumerate(best_ll1_by_k))
-    return bool((qb1 - qb0) > 3.0 * lnN)
+    _, best_ll1_by_k, c_star, g_star = best_res
+    b0 = max(bic0_by_k)
+    b1 = max(2.0 * ll1 - 2.0 * k * lnN for k, ll1 in enumerate(best_ll1_by_k))
+    if (b1 - b0) <= 3.0 * lnN:
+        return False
+
+    # Nested positive-floor trough test: q_alpha(s) = alpha + (1 - alpha) * q_0(s; c*, g*, sig)
+    # Reject as open only if Schwarz BIC keeps hard-zero alpha = 0 over positive floor alpha_hat > 0.
+    hg_s = 0.5 * g_star
+    dx_q = ((u_q - c_star + 0.5) % 1.0) - 0.5
+    qq0 = _bin_avg_gap_kernel(dx_q, ds_q, hg_s, sig)
+    dx_u = ((u_a - c_star + 0.5) % 1.0) - 0.5
+    lq0_u = _log_gap_kernel(dx_u, hg_s, sig)
+
+    def _bic_alpha(alpha: float) -> float:
+        if alpha <= 0.0:
+            return b1
+        la = math.log(alpha)
+        l1ma = math.log(max(1.0 - alpha, 1e-15))
+        lq_a = float(np.sum(np.logaddexp(la, l1ma + lq0_u)))
+        qq_a = alpha + (1.0 - alpha) * qq0
+        best_ba = -np.inf
+        for k in range(k_lim + 1):
+            p = 2 * k + 1
+            ba = _fit_fourier_poisson(counts, Bq_full[:, :p], ds_q, q_grid=qq_a)
+            mua = ds_q * qq_a * np.exp(np.clip(Bq_full[:, :p] @ ba, -20.0, 20.0))
+            lla = float(np.sum(Bs_full[:, :p] @ ba)) + lq_a - float(np.sum(mua))
+            bic = 2.0 * lla - 2.0 * k * lnN
+            if bic > best_ba:
+                best_ba = bic
+        return best_ba
+
+    a_grid = (0.0, 1e-3, 3e-3, 1e-2, 3e-2, 0.07, 0.15, 0.30, 0.50, 0.75)
+    a_vals = [(a, _bic_alpha(a)) for a in a_grid]
+    best_a, best_bic_a = max(a_vals, key=lambda t: t[1])
+    if best_a > 0.0 or a_vals[1][1] > a_vals[0][1] - 1.0:
+        idx_b = [t[0] for t in a_vals].index(best_a)
+        lo_a = a_grid[max(0, idx_b - 1)]
+        hi_a = a_grid[min(len(a_grid) - 1, idx_b + 1)]
+        opt = minimize_scalar(
+            lambda a: -_bic_alpha(float(a)), bounds=(lo_a, hi_a),
+            method="bounded", options={"xatol": 1e-3, "maxiter": 20},
+        )
+        if -float(opt.fun) > best_bic_a:
+            best_bic_a = -float(opt.fun)
+    return bool((best_bic_a - b1) <= lnN)
+
+
+class _WeightedDSU:
+    """Weighted union-find for exact theta-free integer 1-cocycle exactness testing."""
+    def __init__(self, n: int):
+        self.p = list(range(n))
+        self.w = [0.0] * n
+
+    def find(self, x: int) -> int:
+        path = []
+        while self.p[x] != x:
+            path.append(x)
+            x = self.p[x]
+        root = x
+        acc = 0.0
+        for y in reversed(path):
+            acc += self.w[y]
+            self.w[y] = acc
+            self.p[y] = root
+        return root
+
+    def pot(self, x: int) -> float:
+        self.find(x)
+        return self.w[x] if self.p[x] != x else 0.0
+
+    def add(self, i: int, j: int, k: float) -> float | None:
+        ri, rj = self.find(i), self.find(j)
+        pi, pj = self.pot(i), self.pot(j)
+        if ri == rj:
+            return (pj - pi) - k
+        self.p[rj] = ri
+        self.w[rj] = pi + k - pj
+        return None
 
 
 def _is_closed_cycle_supported(
@@ -435,6 +513,7 @@ def _is_closed_cycle_supported(
     c_e: np.ndarray,
     d_j: float,
     sigma_noise: float,
+    core_mask: np.ndarray | None = None,
 ) -> bool:
     """
     Verify that a candidate persistent H^1 generator is supported by a continuously
@@ -458,23 +537,39 @@ def _is_closed_cycle_supported(
         raw_pts = _quantile_ridge_points(X_obs, th_x, 2.0 * np.pi)
         curve0 = _densify_smooth_curve(raw_pts, n_grid=128)
 
+    # Restrict closure-test cells to the harmonic cycle core's Voronoi support
+    # so exiting branch arms (harmonic flow == 0) cannot pile up at the junction.
+    sup_mask = np.ones(len(X_obs), dtype=bool)
+    if (
+        core_mask is not None
+        and len(core_mask) == len(Z_c)
+        and np.any(core_mask)
+        and not np.all(core_mask)
+    ):
+        nn_lm = np.empty(len(X_obs), dtype=int)
+        for s0_c in range(0, len(X_obs), 4096):
+            s1_c = min(len(X_obs), s0_c + 4096)
+            nn_lm[s0_c:s1_c] = np.argmin(cdist(X_obs[s0_c:s1_c], Z_c, metric="sqeuclidean"), axis=1)
+        cm_obs = core_mask[nn_lm]
+        if int(np.sum(cm_obs)) >= 16:
+            sup_mask = cm_obs
+
     raw_max_seg = float(np.max(np.linalg.norm(np.roll(raw_pts, -1, axis=0) - raw_pts, axis=1))) if len(raw_pts) >= 2 else 0.0
     s0, L0, d2_0 = _project_onto_closed_curve(X_obs, curve0)
     if L0 <= 0.0:
         return True
     d_perp0 = np.sqrt(np.maximum(d2_0, 0.0))
-    near = d_perp0 <= 0.5 * d_j
+    near = (d_perp0 <= 0.5 * d_j) & sup_mask
+    if int(np.sum(near)) < 16:
+        near = d_perp0 <= 0.5 * d_j
     if int(np.sum(near)) < 16:
         near = np.ones(len(X_obs), dtype=bool)
     sig_perp0 = float(np.median(d_perp0[near])) / chi_med
-    # Guard initial tube by the Gabriel half-chord (0.5 * raw_max_seg) so cells on curved arcs
-    # above a coarse landmark chord are never clipped prior to medial-ridge recentering.
     tube_r0 = min(0.5 * d_j, max(chi_995 * max(float(sigma_noise), sig_perp0, 1e-6 * L0), 0.5 * raw_max_seg))
-    keep0 = d_perp0 <= tube_r0
+    keep0 = (d_perp0 <= tube_r0) & sup_mask
     if int(np.sum(keep0)) < 16:
         keep0 = near
 
-    # Single-pass gap-anchored medial-ridge recentering; re-project all X_obs and apply 99.5% chi tube
     pts1 = _quantile_ridge_points(X_obs[keep0], s0[keep0], L0)
     if len(pts1) < 4:
         return True
@@ -483,17 +578,56 @@ def _is_closed_cycle_supported(
     if L1 <= 0.0:
         return True
     d_perp1 = np.sqrt(np.maximum(d2_1, 0.0))
-    near1 = d_perp1 <= 0.5 * d_j
+    near1 = (d_perp1 <= 0.5 * d_j) & sup_mask
+    if int(np.sum(near1)) < 16:
+        near1 = d_perp1 <= 0.5 * d_j
     if int(np.sum(near1)) < 16:
         near1 = np.ones(len(X_obs), dtype=bool)
     sig_perp1 = float(np.median(d_perp1[near1])) / chi_med
     sig_use = float(sigma_noise) if float(sigma_noise) > 1e-8 * L1 else sig_perp1
-    keep1 = d_perp1 <= chi_995 * max(float(sigma_noise), sig_perp1, 1e-6 * L1)
+    keep1 = (d_perp1 <= chi_995 * max(float(sigma_noise), sig_perp1, 1e-6 * L1)) & sup_mask
     if int(np.sum(keep1)) < 16:
         keep1 = near1
     s1 = s1[keep1]
 
     return not _gap_mbic_is_open(s1, L1, sig_use)
+
+
+def _solve_harmonic_on_graph(
+    n_nodes: int,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    ce: np.ndarray,
+    de: np.ndarray,
+    harm_power: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Solve harmonic 1-form on a graph with 1-D Riemannian conductance weights w_e = 1 / d_e**harm_power."""
+    d_safe = np.maximum(de, 1e-12 * max(float(np.max(de)), 1e-30))
+    if harm_power == 0.0:
+        we = np.ones(len(eu), dtype=np.float64)
+    else:
+        d_norm = d_safe / max(float(np.median(d_safe)), 1e-30)
+        we = d_norm ** (-float(harm_power))
+    L_rows = np.concatenate([eu, ev, eu, ev])
+    L_cols = np.concatenate([eu, ev, ev, eu])
+    L_vals = np.concatenate([we, we, -we, -we])
+    L_w = sp.coo_matrix((L_vals, (L_rows, L_cols)), shape=(n_nodes, n_nodes)).tocsr()
+    rhs = np.zeros(n_nodes, dtype=np.float64)
+    np.add.at(rhs, ev, we * ce)
+    np.add.at(rhs, eu, -we * ce)
+    diag_scale = max(float(np.mean(L_w.diagonal())), 1e-12)
+    f = spsolve(L_w + sp.eye(n_nodes, format="csr") * (1e-9 * diag_scale), rhs)
+    eta = ce - (f[ev] - f[eu])
+    theta = (-2.0 * np.pi * f) % (2.0 * np.pi)
+    speed_e = np.abs(eta) / d_safe
+    e_num = np.zeros(n_nodes, dtype=np.float64)
+    e_den = np.zeros(n_nodes, dtype=np.float64)
+    np.add.at(e_num, eu, speed_e)
+    np.add.at(e_num, ev, speed_e)
+    np.add.at(e_den, eu, 1.0)
+    np.add.at(e_den, ev, 1.0)
+    harm_speed = e_num / (e_den + 1e-12)
+    return theta, eta, we, harm_speed
 
 
 def weighted_rips_h1(
@@ -505,13 +639,16 @@ def weighted_rips_h1(
     n_null_draws: int = 19,
     X_c: np.ndarray | None = None,
     sigma_noise: float = 0.0,
+    motion_edge_mask: np.ndarray | None = None,
+    r_local: np.ndarray | None = None,
 ) -> dict:
     """
     Compute Weighted-Rips / DTM persistent H^1 cohomology on Z_c with self-scaled 5-NN
-    DTM births calibrated against B = n_null_draws Bobrowski-Kahle 2-D covariance-matched
-    contractible Gaussian draws (each draw using its own identical self-scaled 5-NN DTM
-    births; exact early exit), and lift accepted 1-cocycles via exact Riemannian 1-form
-    spsolve over Z/47Z.
+    DTM births, pull back each accepted integer cocycle onto the component's motion graph
+    via exact theta-free union-find (repairing a locally fractured thin spot only when its
+    closing edge satisfies Berry-Harlim tangent-ball overlap d(u,v) <= r_u + r_v and
+    continuous cell-density closure), and solve the combinatorial harmonic 1-form directly
+    on the unified motion graph.
     """
     M_c, dim_z = Z_c.shape
     if M_c < 12 or dim_z < 2:
@@ -519,9 +656,9 @@ def weighted_rips_h1(
             "n_cycles": 0, "cocycles": [], "theta": None,
             "cycle_core_mask": np.zeros(M_c, dtype=bool),
             "harm_speed": np.zeros(M_c, dtype=np.float64), "max_ratio": 1.0,
+            "repair_edges": [],
         }
 
-    # Legitimate O(Ms^3) ripser runtime cover cap (300 landmarks via farthest-point cover)
     if M_c <= 300:
         sub_idx = np.arange(M_c, dtype=int)
     else:
@@ -550,6 +687,7 @@ def weighted_rips_h1(
             "n_cycles": 0, "cocycles": [], "theta": None,
             "cycle_core_mask": np.zeros(M_c, dtype=bool),
             "harm_speed": np.zeros(M_c, dtype=np.float64), "max_ratio": 1.0,
+            "repair_edges": [],
         }
 
     ratios = np.array([
@@ -558,9 +696,6 @@ def weighted_rips_h1(
     ])
     max_ratio = float(np.max(ratios)) if len(ratios) > 0 else 1.0
 
-    # Bobrowski-Kahle universal 2-D covariance-matched contractible Gaussian null:
-    # random H^1 persistence is maximized at d = 2; each null draw computes its own
-    # identical self-scaled 5-NN DTM births via _dtm_weighted_rips(Dn, float(d_null)).
     Z_sub = Z_c[sub_idx]
     Zc_s = Z_sub - Z_sub.mean(axis=0, keepdims=True)
     cov_z = (Zc_s.T @ Zc_s) / max(Ms - 1, 1)
@@ -586,7 +721,13 @@ def weighted_rips_h1(
     null_arr = np.asarray(null_max_ratios, dtype=np.float64)
     null_ref = float(np.max(null_arr))
 
+    has_motion = motion_edge_mask is not None and motion_edge_mask.shape == (M_c, M_c)
+    if has_motion:
+        m_iu, m_ju = np.where(np.triu(motion_edge_mask | motion_edge_mask.T, 1))
+        pi_sub = np.argmin(D_c[:, sub_idx], axis=1)
+
     accepted = []
+    all_repair_edges: list[tuple[int, int]] = []
     for j in np.argsort(ratios)[::-1]:
         b_j, d_j = float(dgm1[j, 0]), float(dgm1[j, 1])
         r_val = float(ratios[j])
@@ -610,61 +751,110 @@ def weighted_rips_h1(
             else:
                 coc_map[(v, u)] = float(-val)
 
-        d_e = np.maximum(Ds[edges_u, edges_v], 1e-6)
-        w_e = np.exp(-(d_e ** 2) / (2.0 * (r_mid ** 2) + 1e-12)) / (d_e ** 2)
+        d_e = np.maximum(Ds[edges_u, edges_v], 1e-12 * max(float(np.max(Ds)), 1e-30))
         c_e = np.array([coc_map.get((int(u), int(v)), 0.0) for u, v in zip(edges_u, edges_v)], dtype=np.float64)
         if np.all(c_e == 0):
             continue
 
-        L_rows = np.concatenate([edges_u, edges_v, edges_u, edges_v])
-        L_cols = np.concatenate([edges_u, edges_v, edges_v, edges_u])
-        L_vals = np.concatenate([w_e, w_e, -w_e, -w_e])
-        L_w = sp.coo_matrix((L_vals, (L_rows, L_cols)), shape=(Ms, Ms)).tocsr()
-        rhs = np.zeros(Ms, dtype=np.float64)
-        np.add.at(rhs, edges_v, w_e * c_e)
-        np.add.at(rhs, edges_u, -w_e * c_e)
+        # Exact theta-free integer cocycle pullback onto motion graph (when provided)
+        carried = True
+        repair_edge: tuple[int, int] | None = None
+        lu_list: list[int] = []
+        lv_list: list[int] = []
+        lc_list: list[float] = []
+        ld_list: list[float] = []
+        if has_motion:
+            dsu = _WeightedDSU(M_c)
+            n_conf = 0
+            dj_lim = d_j * (1.0 - 1e-12)
+            for i_e, j_e in zip(m_iu.tolist(), m_ju.tolist()):
+                a_s, b_s = int(pi_sub[i_e]), int(pi_sub[j_e])
+                if a_s == b_s:
+                    val_e = 0.0
+                    ok_e = True
+                elif D_wr[a_s, b_s] < dj_lim:
+                    key = (a_s, b_s) if a_s < b_s else (b_s, a_s)
+                    val_e = coc_map.get(key, 0.0) * (1.0 if a_s < b_s else -1.0)
+                    ok_e = True
+                else:
+                    ok_e = False
+                if ok_e:
+                    cf = dsu.add(i_e, j_e, val_e)
+                    if cf is not None and abs(cf) > 0.5:
+                        n_conf += 1
+                    lu_list.append(i_e)
+                    lv_list.append(j_e)
+                    lc_list.append(val_e)
+                    ld_list.append(float(D_c[i_e, j_e]))
+            carried = n_conf > 0
+            if not carried:
+                tu, tv = np.where((D_wr < dj_lim) & np.triu(np.ones((Ms, Ms), dtype=bool), k=1))
+                dl_t = D_c[sub_idx[tu], sub_idx[tv]]
+                for idx_e in np.argsort(dl_t, kind="stable").tolist():
+                    a_s, b_s = int(tu[idx_e]), int(tv[idx_e])
+                    u_m, v_m = int(sub_idx[a_s]), int(sub_idx[b_s])
+                    if motion_edge_mask[u_m, v_m]:
+                        continue
+                    cf = dsu.add(u_m, v_m, coc_map.get((a_s, b_s), 0.0))
+                    if cf is not None and abs(cf) > 0.5:
+                        if r_local is not None and float(dl_t[idx_e]) <= float(r_local[u_m] + r_local[v_m]):
+                            repair_edge = (u_m, v_m)
+                            key_r = (a_s, b_s) if a_s < b_s else (b_s, a_s)
+                            val_r = coc_map.get(key_r, 0.0) * (1.0 if a_s < b_s else -1.0)
+                            lu_list.append(u_m)
+                            lv_list.append(v_m)
+                            lc_list.append(val_r)
+                            ld_list.append(float(dl_t[idx_e]))
+                        break
+                if repair_edge is None:
+                    continue
 
-        diag_scale = max(float(np.mean(L_w.diagonal())), 1e-12)
-        f_sub = spsolve(L_w + sp.eye(Ms, format="csr") * (1e-9 * diag_scale), rhs)
-        eta_e = c_e - (f_sub[edges_v] - f_sub[edges_u])
-
-        speed_e = np.abs(eta_e) / d_e
-        e_num = np.zeros(Ms, dtype=np.float64)
-        e_den = np.zeros(Ms, dtype=np.float64)
-        w_loc = np.exp(-(d_e ** 2) / (2.0 * (r_mid ** 2) + 1e-12))
-        np.add.at(e_num, edges_u, w_loc * speed_e)
-        np.add.at(e_num, edges_v, w_loc * speed_e)
-        np.add.at(e_den, edges_u, w_loc)
-        np.add.at(e_den, edges_v, w_loc)
-        harm_speed_sub = e_num / (e_den + 1e-12)
-        theta_sub = (-2.0 * np.pi * f_sub) % (2.0 * np.pi)
-
-        if Ms < M_c:
-            D_lift = D_c[:, sub_idx]
-            W_lift = np.exp(-(D_lift ** 2) / (4.0 * max(eps_obs, float(np.median(eps_c)))))
-            W_lift /= (W_lift.sum(axis=1, keepdims=True) + 1e-30)
-            theta_full = np.arctan2(W_lift @ np.sin(theta_sub), W_lift @ np.cos(theta_sub)) % (2.0 * np.pi)
-            harm_speed = W_lift @ harm_speed_sub
+        # Preliminary phase for closure fallback (when _shortest_f2_cycle returns None)
+        if has_motion and len(lu_list) >= 3:
+            lu_arr = np.asarray(lu_list, dtype=int)
+            lv_arr = np.asarray(lv_list, dtype=int)
+            lc_arr = np.asarray(lc_list, dtype=np.float64)
+            ld_arr = np.asarray(ld_list, dtype=np.float64)
+            theta_full, eta_out, w_out, harm_speed = _solve_harmonic_on_graph(M_c, lu_arr, lv_arr, lc_arr, ld_arr)
+            out_sub = np.arange(M_c, dtype=int)
+            out_eu, out_ev = lu_arr, lv_arr
         else:
-            theta_full = theta_sub
-            harm_speed = harm_speed_sub
+            theta_sub, eta_out, w_out, harm_speed_sub = _solve_harmonic_on_graph(Ms, edges_u, edges_v, c_e, d_e)
+            if Ms < M_c:
+                D_lift = D_c[:, sub_idx]
+                W_lift = np.exp(-(D_lift ** 2) / (4.0 * max(eps_obs, float(np.median(eps_c)))))
+                W_lift /= (W_lift.sum(axis=1, keepdims=True) + 1e-30)
+                theta_full = np.arctan2(W_lift @ np.sin(theta_sub), W_lift @ np.cos(theta_sub)) % (2.0 * np.pi)
+                harm_speed = W_lift @ harm_speed_sub
+            else:
+                theta_full = theta_sub
+                harm_speed = harm_speed_sub
+            out_sub = sub_idx
+            out_eu, out_ev = edges_u, edges_v
 
-        pos_hs = harm_speed[harm_speed > 1e-6 * (float(np.max(harm_speed)) + 1e-12)]
+        hs_max = float(np.max(harm_speed)) if len(harm_speed) > 0 else 0.0
+        pos_hs = harm_speed[harm_speed > 1e-6 * hs_max] if hs_max > 0.0 else harm_speed[:0]
         hs_med = float(np.median(pos_hs)) if len(pos_hs) > 0 else 1.0
-        core_mask = harm_speed > 0.10 * hs_med
+        core_mask = (harm_speed > 0.10 * hs_med) if hs_max > 0.0 else np.zeros(M_c, dtype=bool)
 
         X_obs = np.asarray(X_c, dtype=np.float64) if X_c is not None else Z_c
         if not _is_closed_cycle_supported(
             X_obs, Z_sub, Z_c, eps_c, theta_full,
             edges_u, edges_v, d_e, c_e, d_j, float(sigma_noise),
+            core_mask=core_mask,
         ):
             continue
+
+        if repair_edge is not None:
+            all_repair_edges.append(repair_edge)
 
         accepted.append({
             "birth": b_j, "death": d_j, "ratio": r_val, "null_ref": null_ref,
             "r_mid": r_mid, "theta": theta_full, "harm_speed": harm_speed,
-            "core_mask": core_mask, "sub_idx": sub_idx,
-            "edges_u": edges_u, "edges_v": edges_v, "eta_e": eta_e, "w_e": w_e,
+            "core_mask": core_mask, "sub_idx": out_sub,
+            "edges_u": out_eu, "edges_v": out_ev, "eta_e": eta_out, "w_e": w_out,
+            "carried_by_motion_graph": bool(carried),
+            "repaired_edge": repair_edge,
         })
         if len(accepted) >= 3:
             break
@@ -675,6 +865,7 @@ def weighted_rips_h1(
             "cycle_core_mask": np.zeros(M_c, dtype=bool),
             "harm_speed": np.zeros(M_c, dtype=np.float64),
             "max_ratio": max_ratio, "null_ref": null_ref,
+            "repair_edges": [],
         }
 
     primary = accepted[0]
@@ -686,4 +877,5 @@ def weighted_rips_h1(
         "harm_speed": primary["harm_speed"],
         "max_ratio": max_ratio,
         "null_ref": null_ref,
+        "repair_edges": all_repair_edges,
     }

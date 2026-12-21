@@ -993,7 +993,7 @@ def local_berry_harlim_bandwidths(
     if np.any(still_bad):
         D2_s = np.sort(D2, axis=1)
         k_fb = min(4, M - 1)
-        best_eps[still_bad] = np.maximum(D2_s[still_bad, k_fb] / 4.0, 1e-8)
+        best_eps[still_bad] = np.clip(D2_s[still_bad, k_fb] / 4.0, 1e-8, float(hi_global))
         best_d[still_bad] = 1.0
 
     K_sm = np.exp(-D2 / (4.0 * np.sqrt(np.outer(best_eps, best_eps))))
@@ -1838,6 +1838,212 @@ def _fit_student_t_precision_weights(
     return mu, w_final
 
 
+def _kde_valley_cuts_1d(
+    t: np.ndarray,
+    w: np.ndarray,
+    h: float,
+    alpha: float = 0.01,
+    n_grid: int = 64,
+) -> list[float]:
+    """
+    Shift-, scale-, sign-flip-, and permutation-invariant 1-D weighted KDE valley detector.
+
+    Evaluates a Gaussian KDE with bandwidth ``h`` via symmetric linear binning onto ``n_grid``
+    uniform knots across ``[min(t), max(t)]`` to locate strict local maxima, then prunes
+    statistically unsupported valleys in O(P) step-down merges using the exact unbinned
+    finite-sample sandwich z-test for ``f_h(peak) - f_h(valley) > 0`` (Bonferroni-corrected
+    at level ``alpha`` across initial adjacent peak pairs).
+    """
+    if len(t) < 8 or not np.isfinite(h) or h <= 1e-30:
+        return []
+    w_max = float(np.max(w))
+    if w_max <= 0.0:
+        return []
+    keep = w > 1e-9 * w_max
+    tk = t[keep]
+    wk = w[keep]
+    sw = float(np.sum(wk))
+    if len(tk) < 8 or sw <= 1e-30:
+        return []
+    wn = wk / sw
+    lo = float(np.min(tk))
+    hi = float(np.max(tk))
+    span = hi - lo
+    if span <= 1e-12:
+        return []
+
+    dx = span / float(n_grid - 1)
+    u = np.clip((tk - lo) / dx, 0.0, float(n_grid - 1))
+    idx0 = np.minimum(u.astype(np.int64), n_grid - 2)
+    frac = u - idx0
+    bw = np.bincount(idx0, weights=wn * (1.0 - frac), minlength=n_grid)
+    bw += np.bincount(idx0 + 1, weights=wn * frac, minlength=n_grid)
+
+    lags = np.arange(n_grid, dtype=np.float64) * (dx / h)
+    kern_1d = np.exp(-0.5 * lags * lags)
+    idx_g = np.arange(n_grid)
+    dens = kern_1d[np.abs(idx_g[:, None] - idx_g[None, :])] @ bw
+
+    peaks = np.flatnonzero((dens[1:-1] > dens[:-2]) & (dens[1:-1] > dens[2:])) + 1
+    if len(peaks) < 2:
+        return []
+
+    grid = np.linspace(lo, hi, n_grid)
+    n_val0 = max(len(peaks) - 1, 1)
+    z_crit = float(norm.isf(alpha / float(n_val0)))
+    wn2 = wn * wn
+    inv_h = 1.0 / h
+
+    # Precompute exact unbinned kernel rows for all initial peaks & valleys in one vectorized pass
+    init_v = []
+    for k in range(len(peaks) - 1):
+        pL, pR = int(peaks[k]), int(peaks[k + 1])
+        seg = dens[pL:pR + 1]
+        vc = np.flatnonzero(seg == float(np.min(seg)))
+        init_v.append(pL + int(vc[len(vc) // 2]))
+    uniq_g = np.unique(np.concatenate([peaks, np.asarray(init_v, dtype=np.int64)]))
+    d_all = (grid[uniq_g, None] - tk[None, :]) * inv_h
+    K_init = np.exp(-0.5 * d_all * d_all)
+    k_cache = {int(g_i): K_init[j] for j, g_i in enumerate(uniq_g)}
+
+    def _krow(g_idx: int) -> np.ndarray:
+        row = k_cache.get(g_idx)
+        if row is None:
+            dg = (grid[g_idx] - tk) * inv_h
+            row = np.exp(-0.5 * dg * dg)
+            k_cache[g_idx] = row
+        return row
+
+    def _pair_z(pL: int, pR: int) -> float:
+        seg = dens[pL:pR + 1]
+        vc = np.flatnonzero(seg == float(np.min(seg)))
+        v_idx = pL + int(vc[len(vc) // 2])
+        kV = _krow(v_idx)
+        gL = _krow(pL) - kV
+        dL = float(np.dot(wn, gL))
+        zL = dL / float(np.sqrt(max(float(np.dot(wn2, (gL - dL) ** 2)), 1e-30)))
+        gR = _krow(pR) - kV
+        dR = float(np.dot(wn, gR))
+        zR = dR / float(np.sqrt(max(float(np.dot(wn2, (gR - dR) ** 2)), 1e-30)))
+        return min(zL, zR)
+
+    cur_p = [int(p) for p in peaks]
+    pair_zs = [_pair_z(cur_p[k], cur_p[k + 1]) for k in range(len(cur_p) - 1)]
+    while len(cur_p) >= 2:
+        mid = 0.5 * (n_grid - 1)
+        best_idx = 0
+        best_z = pair_zs[0]
+        best_md = abs(0.5 * (cur_p[0] + cur_p[1]) - mid)
+        for k in range(1, len(pair_zs)):
+            zk = pair_zs[k]
+            mdk = abs(0.5 * (cur_p[k] + cur_p[k + 1]) - mid)
+            if zk < best_z - 1e-12 or (abs(zk - best_z) <= 1e-12 and mdk > best_md + 1e-12):
+                best_z = zk
+                best_idx = k
+                best_md = mdk
+        if best_z >= z_crit:
+            break
+        pL, pR = cur_p[best_idx], cur_p[best_idx + 1]
+        if abs(dens[pL] - dens[pR]) <= 1e-12 * max(dens[pL], dens[pR]):
+            mid = 0.5 * (n_grid - 1)
+            drop_idx = best_idx if abs(pL - mid) >= abs(pR - mid) else (best_idx + 1)
+        else:
+            drop_idx = best_idx if dens[pL] < dens[pR] else (best_idx + 1)
+        cur_p.pop(drop_idx)
+        if drop_idx == 0:
+            pair_zs.pop(0)
+        elif drop_idx == len(cur_p):
+            pair_zs.pop()
+        else:
+            pair_zs.pop(drop_idx)
+            pair_zs[drop_idx - 1] = _pair_z(cur_p[drop_idx - 1], cur_p[drop_idx])
+
+    if len(cur_p) < 2:
+        return []
+    cuts: list[float] = []
+    for pL, pR in zip(cur_p[:-1], cur_p[1:]):
+        seg = dens[pL:pR + 1]
+        vc = np.flatnonzero(seg == float(np.min(seg)))
+        cuts.append(float(0.5 * (grid[pL + int(vc[0])] + grid[pL + int(vc[-1])])))
+    return cuts
+
+
+def _filter_gaussian_tail_cuts_1d(
+    t: np.ndarray,
+    w: np.ndarray,
+    cuts: list[float],
+    h: float,
+    sig2: float,
+    alpha: float = 0.01,
+) -> list[float]:
+    """
+    Exact Gaussian-tail bridge gate for certified 1-D KDE valleys.
+
+    Under a null mixture of isotropic Gaussians with deconvolved axial variance ``sig2``
+    and no continuous bridge between modes, the exact expected Gaussian-KDE density at a
+    valley ``c`` (convolved variance ``v_tot = sig2 + h^2``) is
+    ``f_gauss(c) = sum_m W_m * N(c; mu_m, v_tot)``. Retain only valleys whose unbinned
+    KDE density ``f_h(c)`` is statistically consistent with this empty Gaussian overlap
+    tail (one-sided Bonferroni sandwich z-test at level ``alpha``), rejecting valleys
+    populated by excess continuous bridge cells.
+    """
+    n_cuts = len(cuts)
+    if n_cuts < 2 or not np.isfinite(sig2) or sig2 <= 0.0 or not np.isfinite(h) or h <= 1e-30:
+        return []
+    v_tot = sig2 + h * h
+    inv_norm_g = 1.0 / float(np.sqrt(2.0 * np.pi * v_tot))
+    inv_norm_k = 1.0 / (float(np.sqrt(2.0 * np.pi)) * h)
+    bins = np.searchsorted(cuts, t)
+    n_modes = n_cuts + 1
+    wm = np.zeros(n_modes, dtype=np.float64)
+    mum = np.zeros(n_modes, dtype=np.float64)
+    for b in range(n_modes):
+        mk = bins == b
+        wb = float(np.sum(w[mk]))
+        wm[b] = wb
+        if wb > 1e-12:
+            mum[b] = float(np.dot(w[mk] / wb, t[mk]))
+
+    cuts_arr = np.asarray(cuts, dtype=np.float64)
+    K_c = np.exp(-0.5 * ((cuts_arr[:, None] - t[None, :]) / h) ** 2) * inv_norm_k
+    f_obs = K_c @ w
+    w2 = w * w
+    se_obs = np.sqrt(np.maximum(((K_c - f_obs[:, None]) ** 2) @ w2, 1e-30))
+    f_exp = (np.exp(-0.5 * ((cuts_arr[:, None] - mum[None, :]) ** 2) / v_tot) @ wm) * inv_norm_g
+    z_crit = float(norm.isf(alpha / float(n_cuts)))
+    return [float(cuts[k]) for k in range(n_cuts) if float(f_obs[k] - f_exp[k]) <= z_crit * float(se_obs[k])]
+
+
+def _per_mode_otsu_variance(
+    t: np.ndarray,
+    w: np.ndarray,
+    cuts: list[float],
+    g_den: float,
+) -> float:
+    """
+    Weighted within-mode axial variance after partitioning ``t`` at certified density valleys
+    ``cuts``, applying the exact Gaussian-calibrated Otsu-2 bound inside each mode so any
+    remaining merged pair is capped while unimodal modes preserve their within-mode spread.
+    """
+    bins = np.searchsorted(cuts, t)
+    tot = 0.0
+    for b in range(len(cuts) + 1):
+        mk = bins == b
+        wb = float(np.sum(w[mk]))
+        if wb > 1e-12:
+            tb = t[mk]
+            wnb = w[mk] / wb
+            mb = float(np.dot(wnb, tb))
+            vb = max(float(np.dot(wnb, (tb - mb) ** 2)), 0.0)
+            if vb > 1e-30 and len(tb) >= 2:
+                vwb = _otsu_within_variance(tb - mb, wnb, vb)
+                vb_eff = min(vb, vwb / g_den)
+            else:
+                vb_eff = vb
+            tot += wb * vb_eff
+    return tot
+
+
 def _local_sphericity_ratio(
     A: np.ndarray,
     sigma_mp_raw2: float = 0.0,
@@ -1933,6 +2139,7 @@ def _local_sphericity_ratio(
         return W_k, sw_k, sw2_k, (sw_k * sw_k) / np.maximum(sw2_k, 1e-30)
 
     W, sw, sw2, neff = _kernel_neff(h2)
+    h2_use = h2
     if int(np.count_nonzero(neff >= float(min_neff))) < 4:
         lo = h2
         # At bw2 = max(D2), Gaussian kernel factors lie in [exp(-0.5), 1].
@@ -1943,6 +2150,7 @@ def _local_sphericity_ratio(
                 lo = mid
             else:
                 hi = mid
+        h2_use = hi
         W, sw, sw2, neff = _kernel_neff(hi)
 
     valid = neff >= float(min_neff)
@@ -1958,6 +2166,8 @@ def _local_sphericity_ratio(
     Wv = W[valid] / sw[valid, None]
     w2_sum = sw2[valid] / (sw[valid] * sw[valid])
     mu = Wv @ Zr
+    ci_v = ci[valid]
+    D2_v = D2[valid]
 
     z_vals = []
     u_exc = []
@@ -1984,9 +2194,50 @@ def _local_sphericity_ratio(
 
         ev_eff = ev.copy()
         lam1 = float(ev[-1])
-        if lam1 - float(ev[-2]) > 1e-12 * max(lam1, 1e-30):
-            vw = _otsu_within_variance(diff @ evec[:, -1], wi, lam1)
-            ev_eff[-1] = min(lam1, vw / max(gauss_within - float(w2_sum[i]), 0.5 * gauss_within))
+        lam2 = float(ev[-2])
+        if lam1 - lam2 > 1e-12 * max(lam1, 1e-30):
+            u1 = evec[:, -1]
+            t_ax = diff @ u1
+            w2s = float(w2_sum[i])
+            g_den = max(gauss_within - w2s, 0.5 * gauss_within)
+            vw = _otsu_within_variance(t_ax, wi, lam1)
+            b0 = min(lam1, vw / g_den)
+            # Exact global minimizer of John's sphericity U w.r.t. lam1 prevents reverse-pancake inflation
+            s1_rem = float(np.sum(ev[:-1]))
+            l1_floor = float(np.sum(ev[:-1] * ev[:-1])) / s1_rem if s1_rem > 1e-30 else lam2
+            ev_eff[-1] = max(l1_floor, b0)
+            tr1_b = float(np.sum(ev_eff))
+            tr2_b = float(np.sum(ev_eff * ev_eff))
+            if (float(d) * tr2_b / max(tr1_b * tr1_b, 1e-30) - 1.0) - e_u > u_orthant:
+                # Transverse-tube KDE valley detection along u1 (removes axial Gaussian attenuation
+                # while keeping curved/branching orthogonal structure localized to the tangent tube).
+                t_ctr = (Zr - Zr[ci_v[i]]) @ u1
+                d2_perp = np.maximum(D2_v[i] - t_ctr * t_ctr, 0.0)
+                w_tube = np.exp(-0.5 * d2_perp / h2_use)
+                if wr is not None:
+                    w_tube *= wr
+                sw_t = float(np.sum(w_tube))
+                sw2_t = float(np.sum(w_tube * w_tube))
+                if sw_t > 1e-30:
+                    w_tube_n = w_tube / sw_t
+                    ne_t = (sw_t * sw_t) / max(sw2_t, 1e-30)
+                else:
+                    w_tube_n = wi
+                    ne_t = 1.0 / max(w2s, 1e-12)
+                h_1d = ((4.0 / (3.0 * max(ne_t, 2.0))) ** 0.2) * float(np.sqrt(max(lam2, 1e-30)))
+                cuts = _kde_valley_cuts_1d(t_ax, w_tube_n, h_1d, alpha=0.01)
+                if len(cuts) >= 2:
+                    # Exact Gaussian deconvolution of transverse variance under exp(-d_perp^2 / (2*h2_use)):
+                    # lam2 = sig2 * h2_use / (sig2 + h2_use) => sig2 = lam2 * h2_use / (h2_use - lam2).
+                    denom_dc = h2_use - lam2
+                    if denom_dc > 1e-30 * h2_use:
+                        sig2_dc = lam2 * h2_use / denom_dc
+                        cuts = _filter_gaussian_tail_cuts_1d(t_ax, w_tube_n, cuts, h_1d, sig2_dc, alpha=0.01)
+                    else:
+                        cuts = []
+                if len(cuts) >= 2:
+                    vw_m = _per_mode_otsu_variance(t_ax, wi, cuts, g_den)
+                    ev_eff[-1] = min(lam1, max(l1_floor, min(b0, vw_m)))
         tr1_e = float(np.sum(ev_eff))
         tr2_e = float(np.sum(ev_eff * ev_eff))
         u_eff = float(d) * tr2_e / max(tr1_e * tr1_e, 1e-30) - 1.0

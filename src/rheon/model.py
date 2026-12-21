@@ -561,12 +561,23 @@ class Rheon:
             _sig_mp = float(np.sqrt(max(gd.get("sigma_mp2", 0.0), 0.0)))
             _shrink = gd.get("shrink")
             _sig_proj = _sig_mp * (float(np.median(_shrink)) if _shrink is not None and len(_shrink) > 0 else 1.0)
+            if edge_mask_c is None:
+                edge_mask_c, edge_len_c, D_geo_c = sparse_local_graph(
+                    Dc, comp["K_c"], adj_local=comp.get("adj_local_c"),
+                )
+            _d_loc_all = sub.get("d_loc_a")
+            if _d_loc_all is not None and len(lm_c) > 0 and int(np.max(lm_c)) < len(_d_loc_all):
+                _d_loc_c = np.asarray(_d_loc_all[lm_c], dtype=np.float64)
+            else:
+                _d_loc_c = np.full(Mc, float(comp["d_c"]), dtype=np.float64)
+            _r_local_c = np.sqrt(np.maximum(2.0 * (_d_loc_c + np.sqrt(2.0 * _d_loc_c)) * comp["eps_c"], 0.0))
             # Exact Bonferroni FWER <= 0.01 across all K components (with exact early exit in weighted_rips_h1)
             n_b_bonf = 100 * n_comps_h1 - 1
             h1 = weighted_rips_h1(
                 Zc, Dc, comp["eps_c"], comp["d_c"],
                 seed=self.random_state + comp["cid"], n_null_draws=n_b_bonf,
                 X_c=_X_h1, sigma_noise=_sig_proj,
+                motion_edge_mask=edge_mask_c, r_local=_r_local_c,
             )
 
             comp_has_flux = False
@@ -720,7 +731,23 @@ class Rheon:
             if has_h1 and len(vp["tips"]) == 0 and not has_explicit_root_c:
                 self.n_cycles_ += h1["n_cycles"]
                 self.theta_lm_[lm_c] = h1["theta"]
-                v_cyc, P_cyc = compute_cyclic_velocity(Zc, h1["theta"], edge_mask_c, edge_len_c, comp["eps_bar"])
+                _em_cyc = edge_mask_c
+                if h1.get("repair_edges"):
+                    _em_cyc = edge_mask_c.copy()
+                    for _ru, _rv in h1["repair_edges"]:
+                        _em_cyc[_ru, _rv] = _em_cyc[_rv, _ru] = True
+                _dth_h = None
+                if h1.get("cocycles"):
+                    _c0 = h1["cocycles"][0]
+                    if len(_c0.get("sub_idx", ())) == Mc and len(_c0.get("edges_u", ())) > 0:
+                        _th0 = h1["theta"]
+                        _dth_h = (_th0[None, :] - _th0[:, None] + np.pi) % (2.0 * np.pi) - np.pi
+                        _eu0, _ev0, _et0 = _c0["edges_u"], _c0["edges_v"], 2.0 * np.pi * _c0["eta_e"]
+                        _dth_h[_eu0, _ev0] = _et0
+                        _dth_h[_ev0, _eu0] = -_et0
+                v_cyc, P_cyc = compute_cyclic_velocity(
+                    Zc, h1["theta"], _em_cyc, edge_len_c, comp["eps_bar"], harmonic_dth=_dth_h
+                )
                 self.vel_lm_den_[lm_c] = v_cyc
                 self.P_dir_lm_[np.ix_(lm_c, lm_c)] = P_cyc
                 self.components_.append({
@@ -776,9 +803,13 @@ class Rheon:
                 ]
                 if kept:
                     return kept
-                if len(r_list) == 1:
-                    return [int(np.argmax(D_geo_c[r_list[0]]))]
-                d_min = np.min(D_geo_c[r_arr], axis=0)
+                d_min = D_geo_c[r_list[0]].copy() if len(r_list) == 1 else np.min(D_geo_c[r_arr], axis=0).copy()
+                if excluded_owners:
+                    mask_excl = np.zeros(Mc, dtype=bool)
+                    for ex_i in excluded_owners:
+                        mask_excl[int(ex_i)] = True
+                    if not np.all(mask_excl):
+                        d_min = np.where(mask_excl, -np.inf, d_min)
                 tied = np.where(d_min == float(np.max(d_min)))[0]
                 if len(tied) > 1:
                     return [int(tied[int(_canonical_cell_order(Zc[tied])[0])])]
@@ -844,7 +875,23 @@ class Rheon:
             if has_h1:
                 self.n_cycles_ += h1["n_cycles"]
                 self.theta_lm_[lm_c[core_mask]] = h1["theta"][core_mask]
-                v_cyc, P_cyc = compute_cyclic_velocity(Zc, h1["theta"], edge_mask_c, edge_len_c, comp["eps_bar"])
+                _em_cyc = edge_mask_c
+                if h1.get("repair_edges"):
+                    _em_cyc = edge_mask_c.copy()
+                    for _ru, _rv in h1["repair_edges"]:
+                        _em_cyc[_ru, _rv] = _em_cyc[_rv, _ru] = True
+                _dth_h = None
+                if h1.get("cocycles"):
+                    _c0 = h1["cocycles"][0]
+                    if len(_c0.get("sub_idx", ())) == Mc and len(_c0.get("edges_u", ())) > 0:
+                        _th0 = h1["theta"]
+                        _dth_h = (_th0[None, :] - _th0[:, None] + np.pi) % (2.0 * np.pi) - np.pi
+                        _eu0, _ev0, _et0 = _c0["edges_u"], _c0["edges_v"], 2.0 * np.pi * _c0["eta_e"]
+                        _dth_h[_eu0, _ev0] = _et0
+                        _dth_h[_ev0, _eu0] = -_et0
+                v_cyc, P_cyc = compute_cyclic_velocity(
+                    Zc, h1["theta"], _em_cyc, edge_len_c, comp["eps_bar"], harmonic_dth=_dth_h
+                )
                 self.vel_lm_den_[lm_c[core_mask]] = v_cyc[core_mask]
                 for loc_i in np.where(core_mask)[0]:
                     self.P_dir_lm_[lm_c[loc_i], lm_c] = P_cyc[loc_i]
