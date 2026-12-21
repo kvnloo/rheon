@@ -6,10 +6,89 @@ from __future__ import annotations
 from typing import Optional
 import numpy as np
 import scipy.sparse as sp
+from scipy.cluster.hierarchy import cophenet, linkage
 from scipy.linalg import eigh
-from scipy.sparse.csgraph import minimum_spanning_tree, shortest_path
+from scipy.sparse.csgraph import shortest_path
 from scipy.sparse.linalg import eigsh, spsolve
+from scipy.spatial.distance import squareform
 from scipy.stats import f as _sp_f, gamma as _sp_gamma
+
+
+def _spanning_face_basis(
+    D: np.ndarray,
+) -> tuple[np.ndarray, float, Optional[np.ndarray]]:
+    """
+    Compute the exact union of all minimum spanning trees (the cophenetic face
+    where D[u, v] == U[u, v] for the subdominant ultrametric U) and the exact
+    MST bottleneck height.
+
+    Precondition: D is finite, symmetric, non-negative, with an exact 0.0 diagonal.
+    Returns (face_mask, bottleneck, linkage_or_none), where linkage_or_none is None
+    when M < 2 or the cophenetic face is complete (D is already an ultrametric).
+    """
+    M = D.shape[0]
+    if M < 2:
+        return np.zeros((M, M), dtype=bool), 0.0, None
+    condensed = squareform(D, checks=False)
+    link = linkage(condensed, method="single")
+    bottleneck = float(link[-1, 2])
+    face_condensed = condensed == cophenet(link)
+    face = squareform(face_condensed, checks=False).astype(bool, copy=False)
+    if bool(np.all(face_condensed)):
+        return face, bottleneck, None
+    return face, bottleneck, link
+
+
+def _exact_geodesic_costs(
+    D: np.ndarray,
+    mask: np.ndarray,
+    link: Optional[np.ndarray],
+) -> np.ndarray:
+    """
+    Exact undirected all-pairs shortest-path distances on (D, mask) with zero-length
+    edges preserved via zero-class contraction and exact ultrametric shortcut.
+
+    Precondition: D is finite, symmetric, non-negative with exact 0.0 diagonal,
+    and mask contains the complete cophenetic face from _spanning_face_basis(D).
+    """
+    M = D.shape[0]
+    if link is None:
+        return np.array(D, dtype=np.float64, copy=True)
+    q = int(np.searchsorted(link[:, 2], 0.0, side="right"))
+    if q == 0:
+        u, v = np.nonzero(mask)
+        keep = u != v
+        u = u[keep]
+        v = v[keep]
+        return shortest_path(
+            sp.csr_matrix((D[u, v], (u, v)), shape=(M, M)),
+            directed=False,
+        )
+    n_q = M - q
+    if n_q <= 1:
+        return np.zeros((M, M), dtype=np.float64)
+    parent = np.arange(M + q, dtype=np.intp)
+    for j in range(q - 1, -1, -1):
+        root = parent[M + j]
+        parent[int(link[j, 0])] = root
+        parent[int(link[j, 1])] = root
+    _, labels = np.unique(parent[:M], return_inverse=True)
+    u, v = np.nonzero(mask)
+    lu = labels[u]
+    lv = labels[v]
+    keep = lu != lv
+    lu = lu[keep]
+    lv = lv[keep]
+    w = D[u[keep], v[keep]]
+    Q = np.full((n_q, n_q), np.inf, dtype=np.float64)
+    np.minimum.at(Q, (lu, lv), w)
+    np.minimum(Q, Q.T, out=Q)
+    qu, qv = np.nonzero(np.isfinite(Q))
+    G_q = shortest_path(
+        sp.csr_matrix((Q[qu, qv], (qu, qv)), shape=(n_q, n_q)),
+        directed=False,
+    )
+    return G_q[np.ix_(labels, labels)]
 
 
 def sparse_local_graph(
@@ -23,15 +102,14 @@ def sparse_local_graph(
     disjoint-support temporal leaps without any hard metric switch).
     """
     M = D_mat.shape[0]
-    mst = minimum_spanning_tree(D_mat).toarray()
-    mst_mask = (mst + mst.T) > 0
+    mst_mask, _, mst_link = _spanning_face_basis(D_mat)
     if adj_local is not None:
         mask = adj_local | mst_mask
     else:
         mask = (K_mat >= (1.0 / max(M, 2))) & (~np.eye(M, dtype=bool))
         mask = mask | mst_mask
     edge_len = D_mat.copy()
-    D_geo = shortest_path(sp.csr_matrix(np.where(mask, edge_len, 0.0)), directed=False)
+    D_geo = _exact_geodesic_costs(edge_len, mask, mst_link)
     return mask, edge_len, D_geo
 
 
@@ -161,7 +239,7 @@ def solve_unbalanced_wfr_timecourse(
     """
     T, M = rhos.shape
     eps_bar = float(np.average(eps_a, weights=mass))
-    mst_max = float(minimum_spanning_tree(D_ZZ).max())
+    mst_face, mst_max, mst_link = _spanning_face_basis(D_ZZ)
     eps_bridge = max(eps_bar, (mst_max ** 2) / (2.0 * (d_global + np.sqrt(2.0 * max(d_global, 1e-6)))))
     K_br = np.exp(-(D_ZZ ** 2) / (4.0 * eps_bridge))
     q_br = np.maximum(K_br @ mass, 1e-30)
@@ -195,15 +273,16 @@ def solve_unbalanced_wfr_timecourse(
         dst_m = np.where(rhos[k + 1] > 1e-9)[0]
         if len(src_m) > 0 and len(dst_m) > 0:
             D_sd = D_ZZ[np.ix_(src_m, dst_m)]
-            for idx_i, a in enumerate(src_m):
-                b = int(dst_m[int(np.argmin(D_sd[idx_i]))])
-                adj_wfr[a, b] = adj_wfr[b, a] = True
-            for idx_j, b in enumerate(dst_m):
-                a = int(src_m[int(np.argmin(D_sd[:, idx_j]))])
-                adj_wfr[a, b] = adj_wfr[b, a] = True
-    mst_wfr = minimum_spanning_tree(D_ZZ).toarray() > 0
-    adj_wfr = adj_wfr | mst_wfr | mst_wfr.T
-    D_wfr = shortest_path(sp.csr_matrix(np.where(adj_wfr, D_ZZ, 0.0)), directed=False)
+            for ti, tj in (
+                np.nonzero(D_sd == D_sd.min(axis=1, keepdims=True)),
+                np.nonzero(D_sd == D_sd.min(axis=0, keepdims=True)),
+            ):
+                u_t = src_m[ti]
+                v_t = dst_m[tj]
+                adj_wfr[u_t, v_t] = True
+                adj_wfr[v_t, u_t] = True
+    adj_wfr = adj_wfr | mst_face
+    D_wfr = _exact_geodesic_costs(D_ZZ, adj_wfr, mst_link)
     C_cost = D_wfr ** 2
     eps_ent = 2.0 * eps_bar
     tau_fr = delta_lms ** 2
@@ -314,7 +393,14 @@ def find_timecourse_roots_and_sinks(
         n_smooth = 4
 
     sep_spec = 0.5 * float(delta_lms) if (delta_lms is not None and delta_lms > 0.0) else 0.0
-    D_loc_graph = D_geo if D_geo is not None else shortest_path(sp.csr_matrix(np.where(adj_t, D_ZZ, 0.0)), directed=False)
+    if D_geo is not None:
+        D_loc_graph = D_geo
+    else:
+        u_t, v_t = np.nonzero(adj_t)
+        D_loc_graph = shortest_path(
+            sp.csr_matrix((D_ZZ[u_t, v_t], (u_t, v_t)), shape=D_ZZ.shape),
+            directed=False,
+        )
 
     def _find_modes(rho_vec: np.ndarray) -> list[int]:
         rho_sm = rho_vec.copy()

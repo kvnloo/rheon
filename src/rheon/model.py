@@ -21,6 +21,7 @@ from .geometry import (
 )
 from .topology import weighted_rips_h1
 from .transport import (
+    _spanning_face_basis,
     sparse_local_graph,
     solve_unbalanced_wfr_timecourse,
     find_timecourse_roots_and_sinks,
@@ -457,8 +458,7 @@ class Rheon:
                     Ku = K_all_m[np.ix_(lm_u, lm_u)]
                     D_u = D_ZZ_all[np.ix_(lm_u, lm_u)]
                     eps_bar_u = float(np.average(sub["eps_a"][lm_u], weights=mu_c))
-                    from scipy.sparse.csgraph import minimum_spanning_tree as _mst
-                    mst_u = float(_mst(D_u).max()) if len(lm_u) > 1 else 0.0
+                    _, mst_u, _ = _spanning_face_basis(D_u)
                     eps_br_u = max(eps_bar_u, (mst_u ** 2) / (4.0 * np.log(max(len(lm_u), 2))))
                     K_bu = np.exp(-(D_u ** 2) / (4.0 * max(eps_br_u, 1e-12)))
                     q_bu = np.maximum(K_bu @ mu_c, 1e-30)
@@ -1050,11 +1050,15 @@ class Rheon:
 
         gd = self.sub_["gd"]
         rms = float(gd["rms_scale"])
+        fit_x_dtype = self.sub_["X_den"].dtype
+        fit_out2_dtype = self.fate_probs_.dtype
         if gd["r_gd"] > 0 and rms > 0.0:
             proj = gd["V_r"] * (gd["shrink"] / rms)[None, :]
-            X_den_new = _project_linear_streaming(X_new, gd["mean"], proj, device=self.sub_["device"])
+            X_den_new = _project_linear_streaming(
+                X_new, gd["mean"], proj, device=self.sub_["device"], out_dtype=fit_x_dtype,
+            )
         else:
-            X_den_new = np.zeros((N_new, self.sub_["Z"].shape[1]), dtype=np.float64)
+            X_den_new = np.zeros((N_new, self.sub_["Z"].shape[1]), dtype=fit_x_dtype)
 
         tr_fields_1d = {
             "pseudotime": self.phi_lm_,
@@ -1074,6 +1078,7 @@ class Rheon:
             },
             theta_lm=self.theta_lm_ if self.n_cycles_ > 0 else None,
             device=self.sub_["device"],
+            out2_dtype=fit_out2_dtype,
         )
         z_ref = self.sub_["z_sorted"]
         z_new = lifted["z_cell"]

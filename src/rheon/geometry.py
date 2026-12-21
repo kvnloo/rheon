@@ -463,14 +463,23 @@ def gavish_donoho_denoise(
     }
 
 
-def _project_linear_streaming(X, mean: np.ndarray, proj: np.ndarray, device: str = "cpu") -> np.ndarray:
+def _project_linear_streaming(
+    X,
+    mean: np.ndarray,
+    proj: np.ndarray,
+    device: str = "cpu",
+    out_dtype=None,
+) -> np.ndarray:
     """Streaming (X - mean) @ proj on CPU or CUDA with float64 centering before float32 cast (sparse/backed safe)."""
     N = X.shape[0]
     r = proj.shape[1]
-    out_dtype = np.float32 if N > 50000 else np.float64
+    if out_dtype is None:
+        out_dtype = np.float32 if N > 50000 else np.float64
+    else:
+        out_dtype = np.dtype(out_dtype).type
     out = np.empty((N, r), dtype=out_dtype)
     if device == "cuda" and _HAS_TORCH and N >= 16384:
-        t_dtype = torch.float32 if N > 50000 else torch.float64
+        t_dtype = torch.float32 if out_dtype == np.float32 else torch.float64
         proj_t = torch.as_tensor(proj, dtype=t_dtype, device="cuda")
         chunk = 131072 if N > 50000 else 65536
         with torch.no_grad():
@@ -1473,11 +1482,15 @@ def nystrom_lift_streaming(
     theta_lm: np.ndarray | None = None,
     device: str = "cpu",
     batch_size: int = 16384,
+    out2_dtype=None,
 ) -> dict:
     """Streaming O(N * M) Nystrom partition-of-unity lifting (CPU or CUDA); uses float32 for 2D outputs at N > 50k."""
     N = X_den.shape[0]
     inv_4eps = (1.0 / (4.0 * np.maximum(eps_a, 1e-12))).astype(np.float64)
-    out2_dtype = np.float32 if N > 50000 else np.float64
+    if out2_dtype is None:
+        out2_dtype = np.float32 if N > 50000 else np.float64
+    else:
+        out2_dtype = np.dtype(out2_dtype).type
     out = {}
     for k in fields_1d:
         out[k] = np.full(N, np.nan, dtype=np.float64)
@@ -1497,7 +1510,7 @@ def nystrom_lift_streaming(
 
     if device == "cuda" and _HAS_TORCH:
         with torch.no_grad():
-            t_dtype = torch.float32 if N > 50000 else torch.float64
+            t_dtype = torch.float32 if out2_dtype == np.float32 else torch.float64
             Z_t = torch.as_tensor(Z, dtype=t_dtype, device="cuda")
             z_norm2 = (Z_t * Z_t).sum(dim=1)
             inv_t = torch.as_tensor(inv_4eps, dtype=t_dtype, device="cuda")
@@ -1542,27 +1555,47 @@ def nystrom_lift_streaming(
     else:
         Z_w = np.ascontiguousarray(Z, dtype=np.float64)
         z_norm2 = np.sum(Z_w * Z_w, axis=1)
+        M_z = Z_w.shape[0]
+        bs = min(batch_size, N)
+        W_buf = np.empty((bs, M_z), dtype=np.float64)
+        G_buf = np.empty((bs, M_z), dtype=np.float64)
+        fin_f = {k: fin_1d[k].astype(np.float64) for k in fields_1d}
+        fin_groups: dict[bytes, list[str]] = {}
+        for k in fields_1d:
+            fin_groups.setdefault(fin_1d[k].tobytes(), []).append(k)
+        fin_th_f = fin_th.astype(np.float64) if theta_lm is not None else None
         for s0 in range(0, N, batch_size):
             s1 = min(N, s0 + batch_size)
+            b = s1 - s0
             Xb = np.ascontiguousarray(X_den[s0:s1], dtype=np.float64)
             xb_n2 = np.sum(Xb * Xb, axis=1)
-            D2 = np.maximum(xb_n2[:, None] + z_norm2[None, :] - 2.0 * (Xb @ Z_w.T), 0.0)
-            A = -D2 * inv_4eps[None, :]
-            argmax_lm[s0:s1] = np.argmax(A, axis=1).astype(np.int32)
-            K = np.exp(A)
-            z_cell[s0:s1] = K.sum(axis=1)
-            A_shift = A - np.max(A, axis=1, keepdims=True)
-            W = np.exp(A_shift)
+            W = W_buf[:b]
+            G = G_buf[:b]
+            np.matmul(Xb, Z_w.T, out=G)
+            G *= 2.0
+            np.add(xb_n2[:, None], z_norm2[None, :], out=W)
+            W -= G
+            np.maximum(W, 0.0, out=W)
+            np.negative(W, out=W)
+            W *= inv_4eps[None, :]
+            argmax_lm[s0:s1] = np.argmax(W, axis=1).astype(np.int32)
+            np.exp(W, out=G)
+            z_cell[s0:s1] = G.sum(axis=1)
+            W -= np.max(W, axis=1, keepdims=True)
+            np.exp(W, out=W)
             W /= (W.sum(axis=1, keepdims=True) + 1e-30)
-            for k in fields_1d:
-                wf = W @ fin_1d[k].astype(np.float64)
-                v = (W @ val_1d[k]) / np.maximum(wf, 1e-30)
-                v[wf < 0.5] = np.nan
-                out[k][s0:s1] = v
+            for ks in fin_groups.values():
+                wf = W @ fin_f[ks[0]]
+                den = np.maximum(wf, 1e-30)
+                bad = wf < 0.5
+                for k in ks:
+                    v = (W @ val_1d[k]) / den
+                    v[bad] = np.nan
+                    out[k][s0:s1] = v
             for k, arr in fields_2d.items():
                 out[k][s0:s1] = (W @ arr).astype(out2_dtype, copy=False)
             if theta_lm is not None:
-                wf = W @ fin_th.astype(np.float64)
+                wf = W @ fin_th_f
                 ang = np.arctan2(W @ sin_th, W @ cos_th) % (2.0 * np.pi)
                 ang[wf < 0.5] = np.nan
                 out["cyclic_phase"][s0:s1] = ang

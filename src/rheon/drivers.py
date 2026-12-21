@@ -280,13 +280,20 @@ def _iter_count_chunks(counts, chunk_size: int):
                 p1 = int(indptr[s1])
                 yield True, s0, s1, indptr[s0 : s1 + 1] - p0, indices[p0:p1], data[p0:p1]
             else:
-                blk = counts[s0:s1].copy()
+                p0 = int(indptr[s0])
+                p1 = int(indptr[s1])
+                blk = sp.csr_matrix(
+                    (data[p0:p1].copy(), indices[p0:p1].copy(), indptr[s0 : s1 + 1] - p0),
+                    shape=(s1 - s0, counts.shape[1]),
+                    copy=False,
+                )
                 blk.sum_duplicates()
                 yield True, s0, s1, blk.indptr, blk.indices, blk.data
     else:
+        is_inmem_sp = sp.issparse(counts)
         for s0 in range(0, n_rows, chunk_size):
             s1 = min(n_rows, s0 + chunk_size)
-            blk = counts[s0:s1]
+            blk = counts if (is_inmem_sp and s0 == 0 and s1 == n_rows) else counts[s0:s1]
             if sp.issparse(blk):
                 X_csr = blk.tocsr()
                 if not getattr(X_csr, "has_canonical_format", True):

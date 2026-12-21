@@ -835,6 +835,71 @@ def _sub_carries_cocycle(
     return False
 
 
+def _exact_2gmm_valley(
+    mu_lo: float,
+    v_lo: float,
+    pi_lo: float,
+    mu_hi: float,
+    v_hi: float,
+    pi_hi: float,
+) -> float | None:
+    """
+    Exact analytical bimodality certificate and unique interior density valley y* in
+    (mu_lo, mu_hi) for f(y) = pi_lo N(y; mu_lo, v_lo) + pi_hi N(y; mu_hi, v_hi).
+
+    In the dimensionless coordinate u = (y - mu_lo) / (mu_hi - mu_lo) in (0, 1) with
+    k1 = delta^2 / v_lo and k2 = delta^2 / v_hi, f'(y) = 0 iff h(u) = 0, where
+    h'(u) = P(u) / (u * (1 - u)) and P(u) = (k1 - k2) u^3 + (2 k2 - k1) u^2 - k2 u + 1.
+    Since P(0) = P(1) = 1 > 0, P has at most two roots 0 < u1 < u2 < 1, and f is
+    strictly bimodal iff h(u1) > 0 > h(u2), with unique valley root on (u1, u2).
+    """
+    delta = mu_hi - mu_lo
+    if delta <= 0.0 or v_lo <= 0.0 or v_hi <= 0.0 or pi_lo <= 0.0 or pi_hi <= 0.0:
+        return None
+    k1 = (delta * delta) / v_lo
+    k2 = (delta * delta) / v_hi
+    if not (math.isfinite(k1) and math.isfinite(k2)):
+        return None
+    if abs(k1 - k2) <= 1e-12 * max(k1, k2):
+        # Equal-variance limit (Behboodian 1970): k2 u^2 - k2 u + 1 = 0 => k2 > 4
+        disc = k2 * (k2 - 4.0)
+        if disc <= 0.0:
+            return None
+        sq = math.sqrt(disc)
+        u1 = 0.5 * (1.0 - sq / k2)
+        u2 = 0.5 * (1.0 + sq / k2)
+    else:
+        roots = np.roots(np.array([k1 - k2, 2.0 * k2 - k1, -k2, 1.0], dtype=np.float64))
+        real_in = sorted(
+            float(r.real) for r in roots
+            if abs(r.imag) <= 1e-9 and 0.0 < float(r.real) < 1.0
+        )
+        if len(real_in) < 2:
+            return None
+        u1, u2 = real_in[0], real_in[-1]
+    if not (0.0 < u1 < u2 < 1.0):
+        return None
+
+    c0 = math.log(pi_lo / pi_hi) + 1.5 * math.log(k1 / k2)
+
+    def _h(u: float) -> float:
+        return math.log(u / (1.0 - u)) + 0.5 * k2 * ((1.0 - u) ** 2) - 0.5 * k1 * (u * u) + c0
+
+    if not (_h(u1) > 0.0 and _h(u2) < 0.0):
+        return None
+
+    lo, hi = u1, u2
+    while True:
+        mid = 0.5 * (lo + hi)
+        if mid <= lo or mid >= hi:
+            break
+        if _h(mid) > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    return mu_lo + delta * 0.5 * (lo + hi)
+
+
 def _bic_bimodal_harmonic_core(
     vals: np.ndarray,
     biconn: np.ndarray,
@@ -843,16 +908,18 @@ def _bic_bimodal_harmonic_core(
     ce: np.ndarray | None = None,
 ) -> np.ndarray:
     """
-    Zero-threshold cycle-core extraction separating a cycle from thick 2-connected exiting
+    Zero-floor cycle-core extraction separating a cycle from thick 2-connected exiting
     branches via Saint-Venant exponential decay of log(harm_speed).
 
     Step 1: Restrict to strictly positive values inside the cocycle's Tarjan biconnected
     component (exact Kirchhoff zero on bridges, pendant leaves, and cut-vertex trees).
-    Step 2: Test a deterministic 1-D heteroscedastic 2-component Gaussian mixture against
-    a single Gaussian on y = log(vals / max(vals)) via Schwarz BIC (3 extra parameters:
-    mu_2, var_2, pi_2 -> 3 ln m). Split at the exact interior mixture-density valley iff
-    BIC > 0 and the fitted density f(y) is mathematically bimodal on [mu_lo, mu_hi];
-    otherwise retain the entire biconnected support (pure cycles stay 100% intact).
+    Step 2: Fit a self-stopping, deterministic Chen-Tan (2009) penalized 1-D heteroscedastic
+    2-component Gaussian mixture on y = log(vals) - log(max(vals)) with canonical penalty
+    a_m = 1 / m (Theorem 1 of Chen & Tan 2009: eliminates the Kiefer-Wolfowitz singularity
+    with zero hard variance floor while converging to the exact MLE). Compare against a
+    single Gaussian via Schwarz BIC (3 extra parameters -> 3 ln m). Split at the exact
+    analytical interior density valley iff BIC > 0 and f(y) is strictly bimodal; otherwise
+    retain the entire biconnected support (pure cycles stay 100% intact).
     """
     pos_mask = biconn & (vals > 0.0)
     idx = np.flatnonzero(pos_mask)
@@ -883,65 +950,71 @@ def _bic_bimodal_harmonic_core(
     )
     k_init = int(np.argmin(sse)) + 1
 
-    v_floor = max(var0 / float(m), 1e-12)
-    best_ll2 = -np.inf
+    am = 1.0 / float(m)
+    two_am = 2.0 * am
+    two_am_v0 = two_am * var0
+    best_obj = -np.inf
     best_params = None
     for k0 in sorted({k_init, max(2, m // 4), max(2, m // 2), max(2, (3 * m) // 4)}):
         if k0 <= 1 or k0 >= m - 1:
             continue
         mu1 = float(np.mean(ys[:k0]))
         mu2 = float(np.mean(ys[k0:]))
-        v1 = max(float(np.mean((ys[:k0] - mu1) ** 2)), v_floor)
-        v2 = max(float(np.mean((ys[k0:] - mu2) ** 2)), v_floor)
+        v1 = (float(np.sum((ys[:k0] - mu1) ** 2)) + two_am_v0) / (float(k0) + two_am)
+        v2 = (float(np.sum((ys[k0:] - mu2) ** 2)) + two_am_v0) / (float(m - k0) + two_am)
+        if v1 <= 1e-12 or v2 <= 1e-12:
+            continue
         pi1 = k0 / float(m)
         pi2 = 1.0 - pi1
-        for _ in range(40):
+        ok = True
+        for _ in range(2000):
             lp1 = math.log(max(pi1, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v1) - 0.5 * ((ys - mu1) ** 2) / v1
             lp2 = math.log(max(pi2, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v2) - 0.5 * ((ys - mu2) ** 2) / v2
-            mx = np.maximum(lp1, lp2)
-            lse = mx + np.log(np.exp(lp1 - mx) + np.exp(lp2 - mx))
+            lse = np.logaddexp(lp1, lp2)
             r2 = np.exp(lp2 - lse)
             r1 = 1.0 - r2
             w1 = float(np.sum(r1))
             w2 = float(np.sum(r2))
             if w1 < 1.5 or w2 < 1.5:
+                ok = False
                 break
             mu1_n = float(np.sum(r1 * ys)) / w1
             mu2_n = float(np.sum(r2 * ys)) / w2
-            v1_n = max(float(np.sum(r1 * (ys - mu1_n) ** 2)) / w1, v_floor)
-            v2_n = max(float(np.sum(r2 * (ys - mu2_n) ** 2)) / w2, v_floor)
-            if abs(mu1_n - mu1) + abs(mu2_n - mu2) < 1e-8:
-                mu1, mu2, v1, v2 = mu1_n, mu2_n, v1_n, v2_n
-                pi1, pi2 = w1 / float(m), w2 / float(m)
+            v1_n = (float(np.sum(r1 * (ys - mu1_n) ** 2)) + two_am_v0) / (w1 + two_am)
+            v2_n = (float(np.sum(r2 * (ys - mu2_n) ** 2)) + two_am_v0) / (w2 + two_am)
+            if v1_n <= 1e-12 or v2_n <= 1e-12:
+                ok = False
                 break
-            mu1, mu2, v1, v2 = mu1_n, mu2_n, v1_n, v2_n
-            pi1, pi2 = w1 / float(m), w2 / float(m)
+            pi1_n = w1 / float(m)
+            pi2_n = w2 / float(m)
+            if abs(mu1_n - mu1) + abs(mu2_n - mu2) + abs(v1_n - v1) + abs(v2_n - v2) < 1e-10:
+                mu1, mu2, v1, v2, pi1, pi2 = mu1_n, mu2_n, v1_n, v2_n, pi1_n, pi2_n
+                break
+            mu1, mu2, v1, v2, pi1, pi2 = mu1_n, mu2_n, v1_n, v2_n, pi1_n, pi2_n
+        if not ok:
+            continue
         lp1 = math.log(max(pi1, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v1) - 0.5 * ((ys - mu1) ** 2) / v1
         lp2 = math.log(max(pi2, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v2) - 0.5 * ((ys - mu2) ** 2) / v2
-        mx = np.maximum(lp1, lp2)
-        ll2 = float(np.sum(mx + np.log(np.exp(lp1 - mx) + np.exp(lp2 - mx))))
-        if ll2 > best_ll2:
-            best_ll2 = ll2
+        ll2 = float(np.sum(np.logaddexp(lp1, lp2)))
+        pen = am * (var0 / v1 + math.log(v1 / var0) + var0 / v2 + math.log(v2 / var0) - 2.0)
+        obj = ll2 - pen
+        if obj > best_obj:
+            best_obj = obj
             if mu1 > mu2:
                 best_params = (mu2, v2, pi2, mu1, v1, pi1)
             else:
                 best_params = (mu1, v1, pi1, mu2, v2, pi2)
 
-    dbic = 2.0 * (best_ll2 - ll1) - 3.0 * math.log(float(m))
+    dbic = 2.0 * (best_obj - ll1) - 3.0 * math.log(float(m))
     if best_params is not None and dbic > 0.0:
         mu_lo, v_lo, pi_lo, mu_hi, v_hi, pi_hi = best_params
-        grid = np.linspace(mu_lo, mu_hi, 129)
-        lp_lo = math.log(max(pi_lo, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v_lo) - 0.5 * ((grid - mu_lo) ** 2) / v_lo
-        lp_hi = math.log(max(pi_hi, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v_hi) - 0.5 * ((grid - mu_hi) ** 2) / v_hi
-        log_f_g = np.logaddexp(lp_lo, lp_hi)
-        if float(np.min(log_f_g)) < min(float(log_f_g[0]), float(log_f_g[-1])):
-            y_val = float(grid[int(np.argmin(log_f_g))])
+        y_val = _exact_2gmm_valley(mu_lo, v_lo, pi_lo, mu_hi, v_hi, pi_hi)
+        if y_val is not None:
             out = np.zeros_like(biconn)
             out[idx[y >= y_val]] = True
             if eu is None or ev is None or ce is None or _sub_carries_cocycle(len(biconn), eu, ev, ce, out):
                 return out
     return pos_mask.copy()
-
 
 def weighted_rips_h1(
     Z_c: np.ndarray,
