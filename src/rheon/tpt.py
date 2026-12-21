@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Optional
 import numpy as np
 import scipy.sparse as sp
-from scipy.linalg import eigvalsh as _eigvalsh
+from scipy.linalg import eigh as _eigh, eigvalsh as _eigvalsh
 from scipy.sparse.csgraph import shortest_path
 from scipy.sparse.linalg import spsolve, splu, eigsh as _eigsh
 from scipy.stats import norm as _sp_norm, spearmanr as _spearmanr
@@ -17,21 +17,78 @@ from scipy.stats import norm as _sp_norm, spearmanr as _spearmanr
 def morse_superlevel_peaks(
     f: np.ndarray,
     adj: np.ndarray,
-    rel_prom_min: float = 0.25,
+    P: Optional[np.ndarray] = None,
+    pi: Optional[np.ndarray] = None,
+    alpha: float = 0.05,
 ) -> tuple[list[int], np.ndarray, np.ndarray]:
     """
-    Exact 0-D Morse superlevel persistence (Elder-Rule Union-Find) on a graph.
+    Exact 0-D Morse superlevel persistence (Elder-Rule Union-Find) with
+    Nyquist-calibrated excess-mass (volume) significance testing on a graph.
+
+    For the zero-diagonal symmetrized conductance matrix W (from reversible (P, pi)
+    when supplied, else the undirected adjacency graph adj) with degree-normalized
+    stationary measure w_u = d_u / sum_v d_v and symmetric Markov operator
+    S = D^{-1/2} W D^{-1/2} (tr(S) = 0), the oscillatory subspace V_- = {nu_j <= 0}
+    isolates anti-correlated high-frequency fluctuations and yields an exact,
+    unbiased noise-scale estimate under f = f_smooth + eta (eta_u iid (0, sigma^2)):
+      sigma_hat^2 = sum_{nu_j <= 0} <u_j, diag(sqrt(w)) f_0>^2
+                    / sum_{nu_j <= 0} sum_i u_{ij}^2 w_i.
+    Each non-global peak cap C_p merging into an elder at saddle s_p is scored by its
+    stationary excess-mass persistence E_p = sum_{u in C_p} w_u (f_u - f_{s_p}) against
+    the Bonferroni-calibrated empirical-process and saddle-variance standard error
+      SE_p = sigma_hat * sqrt(1 / M_eff + w(C_p)^2),  M_eff = 1 / sum_u w_u^2,
+    at one-sided FWER alpha / |V_act|. Strictly invariant to positive affine scaling
+    f -> a f + b (a > 0) and vertex permutation, while eliminating both valley-floor
+    denominator amplification and single-vertex outlier spikes.
     Returns (significant_peaks, prominence_per_node, steepest_ascent_peak_basin).
     """
-    Mc = len(f)
+    f_arr = np.asarray(f, dtype=np.float64)
+    Mc = len(f_arr)
     if Mc == 0:
         return [], np.zeros(0, dtype=np.float64), np.zeros(0, dtype=int)
-    min_f = float(np.min(f))
 
-    order_desc = np.argsort(-f)
+    adj_b = np.asarray(adj, dtype=bool)
+    if adj_b.shape != (Mc, Mc):
+        raise ValueError(f"adj must have shape ({Mc}, {Mc}), got {adj_b.shape}")
+    if np.any(np.diag(adj_b)):
+        adj_b = adj_b.copy()
+        np.fill_diagonal(adj_b, False)
+
+    min_f = float(np.min(f_arr))
+    f_rel = f_arr - min_f
+
+    if P is not None and pi is not None:
+        pi_w = np.maximum(np.asarray(pi, dtype=np.float64), 0.0)
+        pi_s = float(pi_w.sum())
+        pi_n = (pi_w / pi_s) if pi_s > 1e-30 else np.full(Mc, 1.0 / float(Mc), dtype=np.float64)
+        P_arr = np.asarray(P, dtype=np.float64)
+        W = 0.5 * (pi_n[:, None] * P_arr + P_arr.T * pi_n[None, :])
+        np.fill_diagonal(W, 0.0)
+    elif P is not None:
+        P_arr = np.asarray(P, dtype=np.float64)
+        W = 0.5 * (P_arr + P_arr.T)
+        np.fill_diagonal(W, 0.0)
+    else:
+        W = adj_b.astype(np.float64)
+
+    deg_w = W.sum(axis=1)
+    act = deg_w > 1e-30
+    n_act = int(act.sum())
+    w_stat = np.zeros(Mc, dtype=np.float64)
+    if n_act > 0:
+        w_stat[act] = deg_w[act] / float(deg_w[act].sum())
+
+    order_desc = np.argsort(-f_arr, kind="mergesort")
+    global_peak = int(order_desc[0])
     parent = np.full(Mc, -1, dtype=int)
     peak_of = np.arange(Mc, dtype=int)
+    cap_w = np.zeros(Mc, dtype=np.float64)
+    cap_wf = np.zeros(Mc, dtype=np.float64)
+    cap_has_act = np.zeros(Mc, dtype=bool)
     prominence = np.zeros(Mc, dtype=np.float64)
+    excess_mass = np.zeros(Mc, dtype=np.float64)
+    mass_of = np.zeros(Mc, dtype=np.float64)
+    is_isolated_cap = np.zeros(Mc, dtype=bool)
 
     def _find(x: int) -> int:
         while parent[x] != x:
@@ -41,7 +98,7 @@ def morse_superlevel_peaks(
 
     for u in order_desc:
         u = int(u)
-        nbrs = np.where(adj[u])[0]
+        nbrs = np.where(adj_b[u])[0]
         active_roots = []
         for nb in nbrs:
             nb = int(nb)
@@ -49,26 +106,47 @@ def morse_superlevel_peaks(
                 r = _find(nb)
                 if r not in active_roots:
                     active_roots.append(r)
+        wu = float(w_stat[u])
+        fu_rel = float(f_rel[u])
         if not active_roots:
             parent[u] = u
             peak_of[u] = u
-            prominence[u] = float(f[u] - min_f)
+            cap_w[u] = wu
+            cap_wf[u] = wu * fu_rel
+            cap_has_act[u] = bool(act[u])
+            prominence[u] = fu_rel
         else:
-            active_roots.sort(key=lambda r: -float(f[peak_of[r]]))
+            active_roots.sort(key=lambda r: -float(f_arr[peak_of[r]]))
             elder = active_roots[0]
             parent[u] = elder
+            cap_w[elder] += wu
+            cap_wf[elder] += wu * fu_rel
+            cap_has_act[elder] = cap_has_act[elder] or bool(act[u])
             for r in active_roots[1:]:
                 p_die = int(peak_of[r])
-                prominence[p_die] = float(f[p_die] - f[u])
+                prominence[p_die] = float(f_arr[p_die] - f_arr[u])
+                mass_of[p_die] = float(cap_w[r])
+                excess_mass[p_die] = max(float(cap_wf[r] - cap_w[r] * fu_rel), 0.0)
+                is_isolated_cap[p_die] = not bool(cap_has_act[r])
+                cap_w[elder] += cap_w[r]
+                cap_wf[elder] += cap_wf[r]
+                cap_has_act[elder] = cap_has_act[elder] or bool(cap_has_act[r])
                 parent[r] = elder
+
+    for u in range(Mc):
+        if parent[u] == u:
+            p_root = int(peak_of[u])
+            mass_of[p_root] = float(cap_w[u])
+            excess_mass[p_root] = max(float(cap_wf[u]), 0.0)
+            is_isolated_cap[p_root] = not bool(cap_has_act[u])
 
     # Steepest-ascent Morse basin per landmark
     nxt = np.arange(Mc, dtype=int)
     for a in range(Mc):
-        nb = np.where(adj[a])[0]
+        nb = np.where(adj_b[a])[0]
         if len(nb) > 0:
-            bn = int(nb[int(np.argmax(f[nb]))])
-            if f[bn] > f[a]:
+            bn = int(nb[int(np.argmax(f_arr[nb]))])
+            if f_arr[bn] > f_arr[a]:
                 nxt[a] = bn
     basin = np.arange(Mc, dtype=int)
     for _ in range(Mc):
@@ -77,17 +155,47 @@ def morse_superlevel_peaks(
             break
         basin = nb
 
+    # Nyquist-subspace (nu_j <= 0) noise scale on active subgraph
+    sig_hat = 0.0
+    inv_m_eff = 1.0
+    z_crit = 0.0
+    if n_act >= 2:
+        fa = f_arr[act]
+        wa = w_stat[act]
+        f0 = fa - float(np.dot(wa, fa))
+        f_sc = float(np.max(np.abs(f0)))
+        if f_sc > 0.0:
+            inv_sd = 1.0 / np.sqrt(deg_w[act])
+            S = (inv_sd[:, None] * W[np.ix_(act, act)]) * inv_sd[None, :]
+            S = 0.5 * (S + S.T)
+            ev, U = _eigh(S, driver="evd")
+            # Guard exact zero eigenvalues against +/-1e-15 floating-point sign flips under permutation.
+            osc = ev <= 1e-12
+            if not np.any(osc):
+                osc[int(np.argmin(ev))] = True
+            Uo = U[:, osc]
+            y_norm = np.sqrt(wa) * (f0 / f_sc)
+            c_osc = Uo.T @ y_norm
+            den_osc = float(np.sum((Uo * Uo) * wa[:, None]))
+            sig_hat = f_sc * float(np.sqrt(max(float(np.dot(c_osc, c_osc)), 0.0) / max(den_osc, 1e-30)))
+            inv_m_eff = float(np.sum(wa * wa))
+            tail = float(np.clip(alpha / float(n_act), 1e-15, 0.5))
+            z_crit = float(_sp_norm.ppf(1.0 - tail))
+
     peaks = []
     for a in order_desc:
         a = int(a)
         if prominence[a] <= 0.0:
             continue
-        rel_prom = prominence[a] / max(float(f[a] - min_f), 1e-12)
-        if rel_prom < rel_prom_min:
+        if a == global_peak or is_isolated_cap[a] or n_act < 2:
+            peaks.append(a)
             continue
-        peaks.append(a)
+        wc = float(mass_of[a])
+        se_a = sig_hat * float(np.sqrt(inv_m_eff + wc * wc))
+        if excess_mass[a] >= z_crit * se_a:
+            peaks.append(a)
     if not peaks:
-        peaks = [int(order_desc[0])]
+        peaks = [global_peak]
     return peaks, prominence, basin
 
 
@@ -115,6 +223,38 @@ def _cov_effective_rank(Pt: np.ndarray, Z0: np.ndarray, ZZ_flat: Optional[np.nda
     return out
 
 
+def _dyadic_diffusion_ranks(
+    P1: np.ndarray,
+    Z_c: np.ndarray,
+    evals: Optional[np.ndarray] = None,
+    compute_min: bool = False,
+) -> tuple[np.ndarray, Optional[np.ndarray]]:
+    """
+    Evaluate 2-step smoothed von Neumann effective ranks exp(H_vN(Gamma_{2^s}(a)))
+    across dyadic diffusion scales s = 0, ..., s_max up to 1 / (1 - lam_2).
+    Returns (mean_rank_sm, min_rank_sm or None).
+    """
+    Mc, r = P1.shape[0], Z_c.shape[1]
+    Z0 = Z_c - Z_c.mean(axis=0, keepdims=True)
+    ZZ_flat = (Z0[:, :, None] * Z0[:, None, :]).reshape(Mc, r * r) if r * r <= 1024 else None
+    s_max = 0
+    if evals is not None and len(evals) >= 2:
+        lam2 = float(evals[min(2, len(evals) - 1)])
+        s_max = min(10, max(1, int(np.ceil(np.log2(max(1.0 / max(1.0 - lam2, 1e-4), 2.0))))))
+    d_sum = np.zeros(Mc, dtype=np.float64)
+    d_min = np.full(Mc, np.inf, dtype=np.float64)
+    Ps = P1
+    for s in range(s_max + 1):
+        d_s = _cov_effective_rank(Ps, Z0, ZZ_flat)
+        d_sum += d_s
+        if compute_min:
+            d_min = np.minimum(d_min, P1 @ (P1 @ d_s))
+        if s < s_max:
+            Ps = Ps @ Ps
+    d_mean_sm = P1 @ (P1 @ (d_sum / float(s_max + 1)))
+    return d_mean_sm, (d_min if compute_min else None)
+
+
 def diffusion_tensor_origin(
     P1: np.ndarray,
     Z_c: np.ndarray,
@@ -133,20 +273,96 @@ def diffusion_tensor_origin(
     r = Z_c.shape[1]
     if Mc <= 1 or r <= 1:
         return 0, np.ones(Mc, dtype=np.float64)
-    Z0 = Z_c - Z_c.mean(axis=0, keepdims=True)
-    ZZ_flat = (Z0[:, :, None] * Z0[:, None, :]).reshape(Mc, r * r) if r * r <= 1024 else None
-    s_max = 0
-    if evals is not None and len(evals) >= 2:
-        lam2 = float(evals[min(2, len(evals) - 1)])
-        s_max = min(10, max(1, int(np.ceil(np.log2(max(1.0 / max(1.0 - lam2, 1e-4), 2.0))))))
-    d_sum = np.zeros(Mc, dtype=np.float64)
-    Ps = P1
-    for s in range(s_max + 1):
-        d_sum += _cov_effective_rank(Ps, Z0, ZZ_flat)
-        if s < s_max:
-            Ps = Ps @ Ps
-    d_eff_sm = P1 @ (P1 @ (d_sum / float(s_max + 1)))
+    d_eff_sm, _ = _dyadic_diffusion_ranks(P1, Z_c, evals=evals, compute_min=False)
     return int(np.argmax(d_eff_sm)), d_eff_sm
+
+
+def rayleigh_diffusion_origin(
+    P1: np.ndarray,
+    pi: np.ndarray,
+    Z_c: np.ndarray,
+    D_c: np.ndarray,
+    D_geo: np.ndarray,
+    edge_mask: np.ndarray,
+    edge_len: np.ndarray,
+    evals: Optional[np.ndarray] = None,
+) -> tuple[int, np.ndarray]:
+    """
+    Continuous, switch-free unrooted origin selection via Rayleigh-unfolded,
+    tortuosity-normalized bottleneck diffusion-tensor rank:
+      S(a) = d_min(a) / sqrt(max(1 - R(a)^2, 1 / M_c) * E_pi[tau(a, .)^2]),
+    where:
+      - d_min(a) = min_{s=0}^{s_max} (P1^2 exp(H_vN(Gamma_{2^s})))(a) is the
+        scale-bottleneck intrinsic branching rank across dyadic diffusion scales,
+      - R(a) = ||sum_b pi_b X_hat_a(b)|| in [0, 1] is the global Rayleigh resultant
+        length of the unit outward Coifman-Lafon geodesic gradient field X_hat_a
+        under the stationary measure pi, so 1 / sqrt(1 - R(a)^2) is the 1-D Gaussian
+        unfolding gain separating coherent forward-branching trunks from interior forks,
+      - tau(a, b) = max(D_geo(a, b) / D_c(a, b), 1) is the radial geodesic-to-Euclidean
+        tortuosity under the same measure pi, penalizing folded hairpin origins.
+    Strictly invariant to global translation, uniform scaling, orthogonal rotation,
+    and row permutation. Returns (origin_index, log_score).
+    """
+    Mc = P1.shape[0]
+    r = Z_c.shape[1]
+    if Mc <= 1 or r < 1:
+        return 0, np.zeros(Mc, dtype=np.float64)
+
+    pi_w = np.maximum(np.asarray(pi, dtype=np.float64), 0.0)
+    pi_sum = float(pi_w.sum())
+    pi_w = (pi_w / pi_sum) if pi_sum > 1e-30 else np.full(Mc, 1.0 / float(Mc), dtype=np.float64)
+
+    z0 = Z_c - Z_c.mean(axis=0, keepdims=True)
+    u, v = np.where(edge_mask & (~np.eye(Mc, dtype=bool)))
+    if len(u) == 0:
+        z_rms = float(np.sqrt(np.mean(z0 * z0)))
+        if r == 1 or not np.isfinite(z_rms) or z_rms <= 0.0:
+            return 0, np.zeros(Mc, dtype=np.float64)
+        _, d_min = _dyadic_diffusion_ranks(P1, z0 / z_rms, evals=evals, compute_min=True)
+        ld = np.log(np.maximum(d_min, 1.0))
+        return int(np.argmax(ld)), ld
+    el_raw = np.asarray(edge_len[u, v], dtype=np.float64)
+    el_sc = float(np.median(el_raw))
+    if not np.isfinite(el_sc) or el_sc <= 0.0:
+        return 0, np.zeros(Mc, dtype=np.float64)
+
+    if r == 1:
+        d_min = np.ones(Mc, dtype=np.float64)
+    else:
+        _, d_min = _dyadic_diffusion_ranks(P1, z0 / el_sc, evals=evals, compute_min=True)
+    log_d_min = np.log(np.maximum(d_min, 1.0))
+
+    ell_n = np.maximum(el_raw / el_sc, 1e-12)
+    dz_n = (z0[v] - z0[u]) / el_sc
+    w_dir = np.asarray(P1[u, v], dtype=np.float64) / (ell_n ** 2)
+    fin_dg = np.isfinite(D_geo)
+    dg_n = np.where(fin_dg, D_geo / el_sc, 0.0)
+
+    a_mats = [sp.csr_matrix((w_dir * dz_n[:, k], (u, v)), shape=(Mc, Mc)) for k in range(r)]
+    a_rows = [np.asarray(ak.sum(axis=1)).ravel() for ak in a_mats]
+    gbar = np.zeros((Mc, r), dtype=np.float64)
+    # Chunked tile size keeps peak gradient scratch memory bounded (~16 MiB) for large r.
+    blk = max(16, min(128, (2 * 1024 * 1024) // max(r * Mc, 1)))
+    for a0 in range(0, Mc, blk):
+        a1 = min(Mc, a0 + blk)
+        db = dg_n[a0:a1, :]
+        gb = np.empty((r, a1 - a0, Mc), dtype=np.float64)
+        for k in range(r):
+            gb[k] = (a_mats[k] @ db.T).T - db * a_rows[k][None, :]
+        gn = np.sqrt(np.sum(gb * gb, axis=0))
+        inv_gn = np.where(gn > 1e-12, 1.0 / np.maximum(gn, 1e-12), 0.0)
+        gbar[a0:a1] = np.einsum("knm,nm->nk", gb, inv_gn * pi_w[None, :])
+
+    r2 = np.clip(np.sum(gbar * gbar, axis=1), 0.0, 1.0)
+    log_unfold = -0.5 * np.log(np.maximum(1.0 - r2, 1.0 / float(max(Mc, 2))))
+
+    d_n = np.asarray(D_c, dtype=np.float64) / el_sc
+    ok_pair = (d_n > 1e-12) & fin_dg
+    tau = np.where(ok_pair, np.maximum(dg_n / np.maximum(d_n, 1e-12), 1.0), 1.0)
+    log_tau_rms = 0.5 * np.log(np.maximum((tau * tau) @ pi_w, 1.0))
+
+    log_score = log_d_min + log_unfold - log_tau_rms
+    return int(np.argmax(log_score)), log_score
 
 
 def discover_tips_and_origin(
@@ -204,7 +420,11 @@ def discover_tips_and_origin(
             adj[a, nn] = True
             adj[nn, a] = True
 
-    cand_peaks, prominence, tip_basin = morse_superlevel_peaks(h_refl, adj, rel_prom_min=0.25)
+    # Test Morse peaks on the Euclidean diffusion-map return norm ||Phi(a)||_2 = sqrt(h_refl)
+    # rather than its squared norm, preventing quadratic variance inflation at tall tips.
+    h_norm = np.sqrt(np.maximum(h_refl, 0.0))
+    cand_peaks, prom_n, tip_basin = morse_superlevel_peaks(h_norm, adj, P=P1, pi=op_one.get("pi"))
+    prominence = prom_n * np.maximum(2.0 * h_norm - prom_n, 0.0)
 
     # Filter out peaks inside an active cyclic core and merge peaks within 3 local diffusion lengths
     tips = []
@@ -372,7 +592,7 @@ def partition_tips_by_prior(
             span_v = float(np.max(phi_vel) - np.min(phi_vel)) + 1e-12
 
             def _ms_peaks(f_v: np.ndarray) -> list[int]:
-                cp, pr, _ = morse_superlevel_peaks(f_v, adj_v, rel_prom_min=0.25)
+                cp, pr, _ = morse_superlevel_peaks(f_v, adj_v)
                 kept = []
                 for a in cp:
                     min_d = (lambda b: 3.0 * np.sqrt(eps_c[a] + eps_c[b])) if eps_c is not None else (lambda b: 0.0)
@@ -497,6 +717,7 @@ def solve_tpt_and_pseudotime(
     Pi_list: Optional[list[np.ndarray]] = None,
     rhos_c: Optional[np.ndarray] = None,
     phi_vel: Optional[np.ndarray] = None,
+    precomputed_phi: Optional[np.ndarray] = None,
 ) -> dict:
     """
     Exact Transition Path Theory (TPT) forward committors, reactive current J_eff, and
@@ -634,90 +855,39 @@ def solve_tpt_and_pseudotime(
 
     # Crane heat-method continuous Hodge-integrated arc-length pseudotime:
     # d_0^* W d_0 Phi = d_0^* W omega, with omega_uv = <(X_u + X_v)/2, z_v - z_u>
-    d_from_root = np.min(D_geo[roots], axis=0)
-    u_idx, v_idx = np.where(np.triu(edge_mask, k=1))
-    if len(u_idx) == 0:
-        phi = d_from_root.copy()
-    else:
-        ell = edge_len[u_idx, v_idx]
-        w_e = 1.0 / np.maximum(ell ** 2, 1e-12)
-        P_grad = op_local["P"] if (op_local is not None and "P" in op_local) else P
-
-        def _unit_rows(V: np.ndarray) -> np.ndarray:
-            nrm = np.linalg.norm(V, axis=1, keepdims=True)
-            return np.divide(V, nrm, out=np.zeros_like(V), where=nrm > 1e-12)
-
-        if t_mean_lm is not None:
-            # Resolvent-smoothed time gradient (I + L / mu_1)^{-1} t_mean_lm + WFR reactive flux direction
-            if op_local is not None and "psi" in op_local and "mu" in op_local and len(op_local["mu"]) >= 2:
-                psi_l = op_local["psi"]
-                mu_l = np.asarray(op_local["mu"], dtype=np.float64)
-                pi_l = np.asarray(op_local["pi"], dtype=np.float64)
-                mu1_l = max(float(mu_l[1]), 1e-12)
-                coeffs_t = (psi_l.T * pi_l[None, :]) @ t_mean_lm
-                t_smooth = psi_l @ (coeffs_t / (1.0 + mu_l / mu1_l))
-            else:
-                t_smooth = t_mean_lm
-            W_t = P_grad * (t_smooth[None, :] - t_smooth[:, None])
-            X_t = (W_t @ Zc) - (W_t.sum(axis=1, keepdims=True) * Zc)
-            X_j = (J_net @ Zc) - (J_net.sum(axis=1, keepdims=True) * Zc)
-            X_a = _unit_rows(X_t) + _unit_rows(X_j)
-        elif phi_vel is not None:
-            W_d = P_grad * (phi_vel[None, :] - phi_vel[:, None])
-            X_a = (W_d @ Zc) - (W_d.sum(axis=1, keepdims=True) * Zc)
+    if t_mean_lm is None and phi_vel is None:
+        if precomputed_phi is not None:
+            phi = np.asarray(precomputed_phi, dtype=np.float64).copy()
         else:
-            # Multi-scale biharmonic diffusion potential (Lipman, Rustamov & Funkhouser 2010) on the Coifman-Lafon operator:
-            # integrates across all paths at all diffusion scales instead of a single landmark
-            # Fermat-2 shortest path, eliminating shortcut instability before Crane-Hodge integration.
-            el_sc = max(float(np.median(ell)), 1e-12)
-            el2_n = (edge_len / el_sc) ** 2
-            if op_local is not None and "psi" in op_local and "mu" in op_local and len(op_local["mu"]) >= 2:
-                psi_l = op_local["psi"][:, 1:]
-                mu_l = np.asarray(op_local["mu"][1:], dtype=np.float64)
-                crd = psi_l / np.maximum(mu_l, 1e-9)[None, :]
-                u_pot = np.min(np.linalg.norm(crd[:, None, :] - crd[roots][None, :, :], axis=2), axis=1)
+            phi = compute_varadhan_distance(op_local, D_geo, edge_mask, edge_len, roots, Zc, pi=pi)
+    else:
+        d_from_root = np.min(D_geo[roots], axis=0)
+        u_idx, v_idx = np.where(np.triu(edge_mask, k=1))
+        if len(u_idx) == 0:
+            phi = d_from_root.copy()
+        else:
+            P_grad = op_local["P"] if (op_local is not None and "P" in op_local) else P
+            if t_mean_lm is not None:
+                # Resolvent-smoothed time gradient (I + L / mu_1)^{-1} t_mean_lm + WFR reactive flux direction
+                if op_local is not None and "psi" in op_local and "mu" in op_local and len(op_local["mu"]) >= 2:
+                    psi_l = op_local["psi"]
+                    mu_l = np.asarray(op_local["mu"], dtype=np.float64)
+                    pi_l = np.asarray(op_local["pi"], dtype=np.float64)
+                    mu1_l = max(float(mu_l[1]), 1e-12)
+                    coeffs_t = (psi_l.T * pi_l[None, :]) @ t_mean_lm
+                    t_smooth = psi_l @ (coeffs_t / (1.0 + mu_l / mu1_l))
+                else:
+                    t_smooth = t_mean_lm
+                W_t = P_grad * (t_smooth[None, :] - t_smooth[:, None])
+                X_t = (W_t @ Zc) - (W_t.sum(axis=1, keepdims=True) * Zc)
+                X_j = (J_net @ Zc) - (J_net.sum(axis=1, keepdims=True) * Zc)
+                X_a = _unit_rows(X_t) + _unit_rows(X_j)
+                fb = d_from_root
             else:
-                u_pot = d_from_root.copy()
-            has_op_scale = (
-                op_local is not None
-                and len(op_local.get("mu", ())) >= 2
-                and len(op_local.get("evals", ())) >= 2
-                and float(op_local["mu"][1]) > 1e-12
-            )
-            eb = (1.0 - float(op_local["evals"][1])) / float(op_local["mu"][1]) if has_op_scale else (el_sc ** 2)
-            eb_n = max(eb / (el_sc ** 2), 1e-12)
-            has_nb = np.any(edge_mask, axis=1, keepdims=True)
-            el2_min = np.where(has_nb, np.min(np.where(edge_mask, el2_n, np.inf), axis=1, keepdims=True), 0.0)
-            valid_e = edge_mask & np.isfinite(u_pot[None, :]) & np.isfinite(u_pot[:, None])
-            arg = np.where(valid_e, -(el2_n - el2_min) / (4.0 * eb_n), -np.inf)
-            w_grad = np.where(valid_e, np.exp(arg) / np.maximum(el2_n, 1e-12), 0.0)
-            u_fin = np.where(np.isfinite(u_pot), u_pot, 0.0)
-            W_d = np.where(valid_e, w_grad * (u_fin[None, :] - u_fin[:, None]), 0.0)
-            X_a = (W_d @ Zc) - (W_d.sum(axis=1, keepdims=True) * Zc)
-
-        X_hat = _unit_rows(X_a)
-        x_mid = 0.5 * (X_hat[u_idx] + X_hat[v_idx])
-        dz_e = Zc[v_idx] - Zc[u_idx]
-        target = np.sum(x_mid * dz_e, axis=1)
-        zero_mid = np.linalg.norm(x_mid, axis=1) <= 1e-12
-        if np.any(zero_mid):
-            fb = phi_vel if (t_mean_lm is None and phi_vel is not None) else d_from_root
-            target[zero_mid] = np.sign(fb[v_idx[zero_mid]] - fb[u_idx[zero_mid]]) * ell[zero_mid]
-
-        n_e = len(u_idx)
-        rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
-        cols = np.concatenate([u_idx, v_idx])
-        vals = np.concatenate([-np.ones(n_e), np.ones(n_e)])
-        B_sp = sp.csr_matrix((vals, (rows, cols)), shape=(n_e, Mc))
-        W_sp = sp.diags(w_e)
-        L_hodge = (B_sp.T @ W_sp @ B_sp).tolil()
-        rhs_h = B_sp.T @ (w_e * target)
-        pin = int(roots[0])
-        L_hodge[pin, :] = 0.0
-        L_hodge[pin, pin] = 1.0
-        rhs_h[pin] = 0.0
-        phi = spsolve(L_hodge.tocsr() + 1e-10 * sp.eye(Mc, format="csr"), rhs_h)
-        phi -= float(np.min(phi))
+                W_d = P_grad * (phi_vel[None, :] - phi_vel[:, None])
+                X_a = (W_d @ Zc) - (W_d.sum(axis=1, keepdims=True) * Zc)
+                fb = phi_vel
+            phi = _hodge_integrate_tangent(X_a, Zc, u_idx, v_idx, edge_len, fb, int(roots[0]))
 
     # Forward drift velocity field
     dphi = phi[None, :] - phi[:, None]
@@ -741,6 +911,109 @@ def solve_tpt_and_pseudotime(
         "pseudotime": phi, "velocity_lm": v_lm, "P_dir_lm": P_dir,
         "J_eff": J_eff, "J_net": J_net, "branch_lm": branch_lm,
     }
+
+
+def _unit_rows(V: np.ndarray) -> np.ndarray:
+    nrm = np.linalg.norm(V, axis=1, keepdims=True)
+    return np.divide(V, nrm, out=np.zeros_like(V), where=nrm > 1e-12)
+
+
+def _hodge_integrate_tangent(
+    X_a: np.ndarray,
+    Zc: np.ndarray,
+    u_idx: np.ndarray,
+    v_idx: np.ndarray,
+    edge_len: np.ndarray,
+    fallback: np.ndarray,
+    pin: int,
+) -> np.ndarray:
+    Mc = Zc.shape[0]
+    ell = edge_len[u_idx, v_idx]
+    w_e = 1.0 / np.maximum(ell ** 2, 1e-12)
+    X_hat = _unit_rows(X_a)
+    x_mid = 0.5 * (X_hat[u_idx] + X_hat[v_idx])
+    dz_e = Zc[v_idx] - Zc[u_idx]
+    target = np.sum(x_mid * dz_e, axis=1)
+    zero_mid = np.linalg.norm(x_mid, axis=1) <= 1e-12
+    if np.any(zero_mid):
+        target[zero_mid] = np.sign(fallback[v_idx[zero_mid]] - fallback[u_idx[zero_mid]]) * ell[zero_mid]
+    n_e = len(u_idx)
+    rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
+    cols = np.concatenate([u_idx, v_idx])
+    vals = np.concatenate([-np.ones(n_e), np.ones(n_e)])
+    B_sp = sp.csr_matrix((vals, (rows, cols)), shape=(n_e, Mc))
+    W_sp = sp.diags(w_e)
+    L_hodge = (B_sp.T @ W_sp @ B_sp).tolil()
+    rhs_h = B_sp.T @ (w_e * target)
+    L_hodge[pin, :] = 0.0
+    L_hodge[pin, pin] = 1.0
+    rhs_h[pin] = 0.0
+    phi = spsolve(L_hodge.tocsr() + 1e-10 * sp.eye(Mc, format="csr"), rhs_h)
+    phi -= float(np.min(phi))
+    return np.asarray(phi, dtype=np.float64)
+
+
+def compute_varadhan_distance(
+    op_local: Optional[dict],
+    D_geo: np.ndarray,
+    edge_mask: np.ndarray,
+    edge_len: np.ndarray,
+    roots: list[int],
+    Zc: np.ndarray,
+    pi: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Crane-Weischedel-Wardetzky (2013) Varadhan resolvent geodesic distance from ``roots``
+    on the Coifman-Lafon operator at fundamental relaxation time ``t_gap = 1 / (1 - lambda_1)``,
+    integrated to unit-speed arc length via Hodge projection on the local sparse graph.
+    Pure geometric manifold distance defined for any component and root (shifted to ``min == 0``).
+    """
+    Mc = Zc.shape[0]
+    if Mc == 0:
+        return np.zeros(0, dtype=np.float64)
+    d_from_root = np.min(D_geo[roots], axis=0)
+    u_idx, v_idx = np.where(np.triu(edge_mask, k=1))
+    if Mc == 1 or len(u_idx) == 0:
+        out = np.asarray(d_from_root, dtype=np.float64).copy()
+        out -= float(np.min(out))
+        return out
+    ell = edge_len[u_idx, v_idx]
+    el_sc = max(float(np.median(ell)), 1e-12)
+    el2_n = (edge_len / el_sc) ** 2
+    if op_local is not None and "P" in op_local and "evals" in op_local and len(op_local["evals"]) >= 2:
+        P_l = np.asarray(op_local["P"], dtype=np.float64)
+        if "pi" in op_local:
+            pi_l = np.asarray(op_local["pi"], dtype=np.float64)
+        elif pi is not None:
+            pi_l = np.asarray(pi, dtype=np.float64)
+        else:
+            pi_l = np.full(Mc, 1.0 / float(Mc), dtype=np.float64)
+        t_gap = 1.0 / max(1.0 - float(op_local["evals"][1]), 1e-4)
+        A_res = sp.csc_matrix(np.eye(Mc, dtype=np.float64) + t_gap * (np.eye(Mc, dtype=np.float64) - P_l))
+        rhs_r = np.zeros(Mc, dtype=np.float64)
+        rhs_r[roots] = 1.0 / (float(len(roots)) * np.maximum(pi_l[roots], 1e-12))
+        h_res = np.maximum(spsolve(A_res, rhs_r), 1e-300)
+        h_ref = max(float(np.max(h_res[roots])), 1e-300)
+        u_pot = np.sqrt(np.maximum(-np.log(h_res / h_ref), 0.0))
+    else:
+        u_pot = d_from_root.copy()
+    has_op_scale = (
+        op_local is not None
+        and len(op_local.get("mu", ())) >= 2
+        and len(op_local.get("evals", ())) >= 2
+        and float(op_local["mu"][1]) > 1e-12
+    )
+    eb = (1.0 - float(op_local["evals"][1])) / float(op_local["mu"][1]) if has_op_scale else (el_sc ** 2)
+    eb_n = max(eb / (el_sc ** 2), 1e-12)
+    has_nb = np.any(edge_mask, axis=1, keepdims=True)
+    el2_min = np.where(has_nb, np.min(np.where(edge_mask, el2_n, np.inf), axis=1, keepdims=True), 0.0)
+    valid_e = edge_mask & np.isfinite(u_pot[None, :]) & np.isfinite(u_pot[:, None])
+    arg = np.where(valid_e, -(el2_n - el2_min) / (4.0 * eb_n), -np.inf)
+    w_grad = np.where(valid_e, np.exp(arg) / np.maximum(el2_n, 1e-12), 0.0)
+    u_fin = np.where(np.isfinite(u_pot), u_pot, 0.0)
+    W_d = np.where(valid_e, w_grad * (u_fin[None, :] - u_fin[:, None]), 0.0)
+    X_a = (W_d @ Zc) - (W_d.sum(axis=1, keepdims=True) * Zc)
+    return _hodge_integrate_tangent(X_a, Zc, u_idx, v_idx, edge_len, d_from_root, int(roots[0]))
 
 
 def compute_cyclic_velocity(

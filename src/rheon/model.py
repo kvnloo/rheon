@@ -4,6 +4,7 @@ with zero tuning knobs and exact zero-drift streaming transform() for Rheon v0.7
 """
 from __future__ import annotations
 from typing import Optional, Union
+import warnings
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import lsmr
@@ -12,9 +13,11 @@ from .geometry import (
     build_mesoscopic_substrate,
     test_component_static_null,
     nystrom_lift_streaming,
+    resolve_device,
     _project_linear_streaming,
     _read_rows_dense,
     _canonical_norm_subsample,
+    _canonical_cell_order,
 )
 from .topology import weighted_rips_h1
 from .transport import (
@@ -26,11 +29,15 @@ from .transport import (
 )
 from .tpt import (
     discover_tips_and_origin,
+    rayleigh_diffusion_origin,
     partition_tips_by_prior,
     solve_tpt_and_pseudotime,
+    compute_varadhan_distance,
     compute_cyclic_velocity,
 )
 from .drivers import (
+    _ResolvedCounts,
+    resolve_counts_matrix,
     shannon_transcriptional_entropy,
     score_switch_genes,
     rank_driver_genes,
@@ -53,14 +60,20 @@ def _is_lazy_matrix(X) -> bool:
     return sp.issparse(X) or hasattr(X, "chunks") or hasattr(X, "to_memory")
 
 
-def _validate_matrix_streaming(X, name: str = "X", expected_cols: Optional[int] = None, min_rows: int = 1) -> tuple[int, int]:
+def _validate_matrix_streaming(
+    X,
+    name: str = "X",
+    expected_cols: Optional[int] = None,
+    min_rows: int = 1,
+    min_cols: int = 1,
+) -> tuple[int, int]:
     """Chunked shape, real-valued, and finiteness validation supporting dense, scipy.sparse, and backed h5py/AnnData matrices."""
     if not _is_lazy_matrix(X) and (not hasattr(X, "shape") or not hasattr(X, "ndim")):
         X = np.asarray(X)
-    if len(getattr(X, "shape", ())) != 2 or X.shape[0] < min_rows or X.shape[1] < 1:
+    if len(getattr(X, "shape", ())) != 2 or X.shape[0] < min_rows or X.shape[1] < min_cols:
         if expected_cols is not None:
             raise ValueError(f"Expected {name} of shape (N, {expected_cols}), got {getattr(X, 'shape', None)}.")
-        raise ValueError(f"Expected 2D array {name} with at least {min_rows} cells and 1 feature, got shape {getattr(X, 'shape', None)}.")
+        raise ValueError(f"Expected 2D array {name} with at least {min_rows} cells and {min_cols} feature(s), got shape {getattr(X, 'shape', None)}.")
     N, D = int(X.shape[0]), int(X.shape[1])
     if expected_cols is not None and D != expected_cols:
         raise ValueError(f"Expected {name} of shape (N_new, {expected_cols}), got {X.shape}.")
@@ -168,6 +181,40 @@ def _hodge_harmonic_vs_gradient(
     return e_harm, e_grad
 
 
+def _resolve_explicit_root_lms(
+    root: Optional[Union[int, np.ndarray]],
+    cell_c: np.ndarray,
+    lm_c: np.ndarray,
+    argmax_lm: np.ndarray,
+    Zc: np.ndarray,
+) -> tuple[bool, Optional[list[int]]]:
+    """
+    Determine whether ``root`` intersects component ``cell_c`` and return its canonically
+    ordered component-local landmark list (full unique set for boolean masks, single-element
+    list for integer roots), invariant to row permutation and orthogonal rotation.
+    """
+    if root is None:
+        return False, None
+    if isinstance(root, (int, np.integer)):
+        r_idx = int(root)
+        if not bool(np.any(cell_c == r_idx)):
+            return False, None
+        g_lm = int(argmax_lm[r_idx])
+        pos = np.where(lm_c == g_lm)[0]
+        return True, ([int(pos[0])] if len(pos) > 0 else None)
+    rm_c = np.asarray(root, dtype=bool)[cell_c]
+    if not bool(np.any(rm_c)):
+        return False, None
+    r_lms = np.unique(argmax_lm[cell_c[rm_c]])
+    in_c = np.where(np.isin(lm_c, r_lms))[0]
+    if len(in_c) == 0:
+        return True, None
+    if len(in_c) == 1:
+        return True, [int(in_c[0])]
+    ord_r = _canonical_cell_order(Zc[in_c]) if Zc.shape[1] > 0 else np.arange(len(in_c))
+    return True, [int(in_c[i]) for i in ord_r]
+
+
 class Rheon:
     """
     Self-calibrating, splicing-free manifold flow, persistent-cohomology cycle,
@@ -198,7 +245,7 @@ class Rheon:
         """Fit Rheon on an (N, D) biological manifold embedding (dense, scipy.sparse, or backed h5py)."""
         if not _is_lazy_matrix(X):
             X = np.asarray(X)
-        N, D = _validate_matrix_streaming(X, name="X", min_rows=4)
+        N, D = _validate_matrix_streaming(X, name="X", min_rows=4, min_cols=0)
 
         if root is not None:
             if isinstance(root, (bool, np.bool_)):
@@ -223,18 +270,107 @@ class Rheon:
         if velocity_prior is not None:
             if not _is_lazy_matrix(velocity_prior):
                 velocity_prior = np.asarray(velocity_prior, dtype=np.float64)
-            _validate_matrix_streaming(velocity_prior, name="velocity_prior", expected_cols=D, min_rows=N)
+            _validate_matrix_streaming(velocity_prior, name="velocity_prior", expected_cols=D, min_rows=N, min_cols=0)
             if velocity_prior.shape[0] != N:
                 raise ValueError(f"velocity_prior must have shape ({N}, {D}) with finite values.")
-        if counts is not None:
+        if counts is not None and not isinstance(counts, _ResolvedCounts):
             if not _is_lazy_matrix(counts):
                 counts = np.asarray(counts)
             if len(getattr(counts, "shape", ())) != 2 or counts.shape[0] != N:
                 raise ValueError(f"counts must be a 2D matrix with N={N} rows.")
 
+        if D == 0:
+            rd_note = " root_distance_ is set to NaN." if root is not None else ""
+            warnings.warn(
+                f"Rheon.fit received an empty zero-column latent matrix X with shape ({N}, 0); "
+                f"returning a cleanly abstained fit with no inferred trajectory.{rd_note}",
+                UserWarning,
+                stacklevel=2,
+            )
+            dev = resolve_device(self.device)
+            self.device_ = dev
+            self.sub_ = {
+                "gd": {
+                    "X_den": np.zeros((N, 0), dtype=np.float64),
+                    "mean": np.zeros((1, 0), dtype=np.float64),
+                    "rms_scale": 0.0,
+                    "V_r": np.zeros((0, 0), dtype=np.float64),
+                    "shrink": np.zeros(0, dtype=np.float64),
+                    "s": np.zeros(0, dtype=np.float64),
+                    "r_gd": 0, "r_mp": 0, "r_subspace": 0,
+                    "sigma_mp2": 0.0, "sigma_entry2": 0.0, "tau_gd": 0.0,
+                },
+                "X_den": np.zeros((N, 0), dtype=np.float64),
+                "vel_den": None,
+                "N": N, "D": 0, "M": 0, "device": dev,
+                "lm_idx": np.zeros(0, dtype=int),
+                "Z": np.zeros((0, 0), dtype=np.float64),
+                "D2": np.zeros((0, 0), dtype=np.float64),
+                "eps_a": np.zeros(0, dtype=np.float64),
+                "d_loc_a": np.zeros(0, dtype=np.float64),
+                "mass": np.zeros(0, dtype=np.float64),
+                "z_cell": np.zeros(N, dtype=np.float64),
+                "z_sorted": np.zeros(0, dtype=np.float64),
+                "argmax_lm": np.zeros(N, dtype=np.int32),
+                "comp_lm": np.zeros(0, dtype=int),
+                "comp_cell": np.zeros(N, dtype=int),
+                "n_components": 1,
+                "components": [],
+            }
+            self.phi_lm_ = np.zeros(0, dtype=np.float64)
+            self.root_dist_lm_ = None if root is None else np.zeros(0, dtype=np.float64)
+            self.theta_lm_ = np.zeros(0, dtype=np.float64)
+            self.entropy_lm_ = np.zeros(0, dtype=np.float64)
+            self.vel_lm_den_ = np.zeros((0, 0), dtype=np.float64)
+            self.vel_lm_orig_ = np.zeros((0, 0), dtype=np.float64)
+            self.growth_lm_ = np.zeros(0, dtype=np.float64)
+            self.static_lm_ = np.zeros(0, dtype=bool)
+            self.branch_lm_ = np.zeros(0, dtype=int)
+            self.P_dir_lm_ = np.zeros((0, 0), dtype=np.float64)
+            self.fate_lm_ = np.zeros((0, 0), dtype=np.float64)
+            self.components_ = [{
+                "cid": 0, "regime": "static", "is_static": True,
+                "n_cycles": 0, "n_roots": 0, "n_terminals": 0,
+            }]
+            self.roots_lm_ = []
+            self.terminals_lm_ = []
+            self.vel_prior_weight_ = 0.0
+            self.n_cycles_ = 0
+            self.converged_ = {"sinkhorn": True, "stationary": True}
+            self.pseudotime_ = np.full(N, np.nan, dtype=np.float64)
+            self.root_distance_ = None if root is None else np.full(N, np.nan, dtype=np.float64)
+            self.cyclic_phase_ = np.full(N, np.nan, dtype=np.float64)
+            self.fate_probs_ = np.zeros((N, 0), dtype=np.float64)
+            self.fate_entropy_ = np.zeros(N, dtype=np.float64)
+            self.growth_rate_ = np.zeros(N, dtype=np.float64)
+            self.velocity_ = np.zeros((N, 0), dtype=np.float64)
+            self.is_static_ = np.ones(N, dtype=bool)
+            self.branch_labels_ = np.zeros(N, dtype=int)
+            self.abstained_ = True
+            self.orientation_identifiable_ = False
+            self.roots_ = np.array([], dtype=int)
+            self.terminals_ = np.array([], dtype=int)
+            self.n_roots_ = 0
+            self.n_terminals_ = 0
+            self.n_fates_ = 0
+            self.branchpoints_ = np.array([], dtype=int)
+            self.branch_graph_ = {"n_roots": 0, "n_terminals": 0, "n_cycles": 0}
+            self.count_mode_ = "none" if counts is None else resolve_counts_matrix(counts, warn=False).mode
+            self.is_fitted_ = True
+            return self
+
+        resolved_counts = resolve_counts_matrix(counts, warn=True)
+        if resolved_counts.mode == "empty":
+            warnings.warn(
+                "counts contains no positive entries, so molecule depth is unavailable; "
+                "Poisson compositional depth-null abstention and depth-unbiased UMI potency calibration are skipped.",
+                UserWarning,
+                stacklevel=2,
+            )
+        self.count_mode_ = resolved_counts.mode
         shannon_pot = None
-        if potency_prior is None and counts is not None and time_labels is None and root is None:
-            shannon_pot = shannon_transcriptional_entropy(counts)
+        if potency_prior is None and resolved_counts.is_usable and time_labels is None and root is None:
+            shannon_pot = shannon_transcriptional_entropy(resolved_counts)
 
         sub = build_mesoscopic_substrate(
             X,
@@ -252,6 +388,7 @@ class Rheon:
         d_emb = Z.shape[1]
 
         self.phi_lm_ = np.full(M, np.nan, dtype=np.float64)
+        self.root_dist_lm_ = None if root is None else np.full(M, np.nan, dtype=np.float64)
         self.theta_lm_ = np.full(M, np.nan, dtype=np.float64)
         self.entropy_lm_ = np.zeros(M, dtype=np.float64)
         self.vel_lm_den_ = np.zeros((M, d_emb), dtype=np.float64)
@@ -361,6 +498,10 @@ class Rheon:
                 comp_list = merged
 
         n_comps_tot = max(1, len(comp_list))
+        n_comps_h1 = max(
+            1, sum(1 for c in comp_list if (not c["force_mp_static"]) and c["op_one"] is not None and c["M_c"] >= 12)
+        )
+        rooted_comp_abstained = False
         fate_blocks = []
         fate_offset = 0
         for comp in comp_list:
@@ -370,7 +511,41 @@ class Rheon:
             Zc = comp["Z_c"]
             Dc = np.sqrt(np.maximum(comp["D2_c"], 0.0))
 
+            has_explicit_root_c, explicit_root_lms = _resolve_explicit_root_lms(
+                root, cell_c, lm_c, sub["argmax_lm"], Zc,
+            )
+            edge_mask_c = None
+            edge_len_c = None
+            D_geo_c = None
+            precomp_varadhan_c: Optional[np.ndarray] = None
+            if explicit_root_lms is not None and self.root_dist_lm_ is not None:
+                if comp["force_mp_static"] or comp["op_one"] is None:
+                    if Mc <= 1 or float(gd.get("rms_scale", 0.0)) <= 0.0:
+                        self.root_dist_lm_[lm_c] = 0.0
+                    else:
+                        d_euc_r = np.min(Dc[explicit_root_lms], axis=0)
+                        d_max_r = float(np.max(d_euc_r))
+                        self.root_dist_lm_[lm_c] = d_euc_r / d_max_r if d_max_r > 1e-12 else 0.0
+                elif Mc <= 1:
+                    self.root_dist_lm_[lm_c] = 0.0
+                else:
+                    edge_mask_c, edge_len_c, D_geo_c = sparse_local_graph(
+                        Dc, comp["K_c"], adj_local=comp.get("adj_local_c"),
+                    )
+                    d_lm_r = compute_varadhan_distance(
+                        comp["op_one"], D_geo_c, edge_mask_c, edge_len_c,
+                        explicit_root_lms, Zc, pi=comp["op_one"]["pi"],
+                    )
+                    precomp_varadhan_c = d_lm_r
+                    d_min_r = float(np.min(d_lm_r))
+                    d_span_r = float(np.max(d_lm_r) - d_min_r)
+                    self.root_dist_lm_[lm_c] = (
+                        (d_lm_r - d_min_r) / d_span_r if d_span_r > 1e-12 else np.zeros(Mc, dtype=np.float64)
+                    )
+
             if comp["force_mp_static"] or comp["op_one"] is None:
+                if has_explicit_root_c:
+                    rooted_comp_abstained = True
                 self.static_lm_[lm_c] = True
                 self.components_.append({
                     "cid": comp["cid"], "regime": "static", "is_static": True,
@@ -378,11 +553,20 @@ class Rheon:
                 })
                 continue
 
-            # Exact Bonferroni FWER <= 0.05 across all K components (with exact early exit in weighted_rips_h1)
-            n_b_bonf = 20 * max(1, n_comps_tot) - 1
+            if len(cell_c) > 16384:
+                _sub_h1 = _canonical_norm_subsample(sub["X_den"], cell_c, max_rows=16384)
+                _X_h1 = np.asarray(sub["X_den"][_sub_h1], dtype=np.float64)
+            else:
+                _X_h1 = np.asarray(sub["X_den"][cell_c], dtype=np.float64)
+            _sig_mp = float(np.sqrt(max(gd.get("sigma_mp2", 0.0), 0.0)))
+            _shrink = gd.get("shrink")
+            _sig_proj = _sig_mp * (float(np.median(_shrink)) if _shrink is not None and len(_shrink) > 0 else 1.0)
+            # Exact Bonferroni FWER <= 0.01 across all K components (with exact early exit in weighted_rips_h1)
+            n_b_bonf = 100 * n_comps_h1 - 1
             h1 = weighted_rips_h1(
                 Zc, Dc, comp["eps_c"], comp["d_c"],
                 seed=self.random_state + comp["cid"], n_null_draws=n_b_bonf,
+                X_c=_X_h1, sigma_noise=_sig_proj,
             )
 
             comp_has_flux = False
@@ -434,23 +618,20 @@ class Rheon:
                     _sub_st = _canonical_norm_subsample(sub["X_den"], cell_c, max_rows=16384)
                 _X_st = _read_rows_dense(X, _sub_st, dtype=np.float64)
             else:
+                _sub_st = cell_c
                 _X_st = _read_rows_dense(X, cell_c, dtype=np.float64)
-
-            has_explicit_root_c = False
-            if root is not None:
-                if isinstance(root, (int, np.integer)):
-                    has_explicit_root_c = bool(np.any(cell_c == int(root)))
-                else:
-                    rm_bool = np.asarray(root, dtype=bool)
-                    has_explicit_root_c = bool(np.any(rm_bool[cell_c]))
 
             st = test_component_static_null(
                 _X_st, comp,
                 has_significant_h1=(h1["n_cycles"] > 0),
                 has_significant_flux=comp_has_flux,
                 seed=self.random_state + comp["cid"],
+                counts=(resolved_counts if resolved_counts.is_usable else None),
+                counts_idx=_sub_st,
             )
             if st["is_static"]:
+                if has_explicit_root_c:
+                    rooted_comp_abstained = True
                 self.static_lm_[lm_c] = True
                 self.components_.append({
                     "cid": comp["cid"], "regime": "static", "is_static": True,
@@ -459,9 +640,10 @@ class Rheon:
                 })
                 continue
 
-            edge_mask_c, edge_len_c, D_geo_c = sparse_local_graph(
-                Dc, comp["K_c"], adj_local=comp.get("adj_local_c"),
-            )
+            if edge_mask_c is None:
+                edge_mask_c, edge_len_c, D_geo_c = sparse_local_graph(
+                    Dc, comp["K_c"], adj_local=comp.get("adj_local_c"),
+                )
             op_one = comp["op_one"]
             P_c = op_one["P"].copy()
             pi_c = op_one["pi"].copy()
@@ -548,61 +730,63 @@ class Rheon:
                 })
                 continue
 
-            explicit_root_lm = None
-            if root is not None:
-                if isinstance(root, (int, np.integer)):
-                    r_idx = int(root)
-                    if has_explicit_root_c:
-                        g_lm = int(sub["argmax_lm"][r_idx])
-                        pos = np.where(lm_c == g_lm)[0]
-                        if len(pos) > 0:
-                            explicit_root_lm = int(pos[0])
-                else:
-                    rmask_all = np.asarray(root, dtype=bool)
-                    rm_c = rmask_all[cell_c]
-                    if rm_c.sum() >= 1:
-                        r_lms = sub["argmax_lm"][cell_c[rm_c]]
-                        vals_r, cnts_r = np.unique(r_lms, return_counts=True)
-                        for g_lm in vals_r[np.argsort(cnts_r)[::-1]]:
-                            pos = np.where(lm_c == g_lm)[0]
-                            if len(pos) > 0:
-                                explicit_root_lm = int(pos[0])
-                                break
-
             h_refl_c = vp["h_refl"]
 
-            def _exclude_root_tips(r_lm: int) -> list[int]:
+            def _exclude_root_tips(r_lms: Union[int, list[int]]) -> list[int]:
+                r_list = [int(r_lms)] if isinstance(r_lms, (int, np.integer)) else [int(r) for r in r_lms]
                 tips_c = vp["tips"]
-                r_owner = -1
-                if len(tips_c) >= 2:
+                excluded_owners: set[int] = set()
+                if len(tips_c) >= 2 and len(r_list) >= 1:
                     adj_t = vp.get("tip_adj", edge_mask_c)
-                    cap = np.full(Mc, -np.inf, dtype=np.float64)
-                    cap[r_lm] = float(h_refl_c[r_lm])
-                    vis = np.zeros(Mc, dtype=bool)
-                    for _ in range(Mc):
-                        u = int(np.argmax(np.where(vis, -np.inf, cap)))
-                        cu = float(cap[u])
-                        if not np.isfinite(cu):
-                            break
-                        vis[u] = True
-                        nb = adj_t[u] & (~vis)
-                        cap[nb] = np.maximum(cap[nb], np.minimum(cu, h_refl_c[nb]))
-                    tb = cap[tips_c]
-                    ord_b = np.argsort(tb)
-                    t_top = int(tips_c[int(ord_b[-1])])
-                    b1, b2 = float(tb[ord_b[-1]]), float(tb[ord_b[-2]])
-                    if np.isfinite(b1) and np.isfinite(b2) and (b1 - b2) >= 0.5 * max(float(h_refl_c[t_top]) - b2, 1e-12):
-                        r_owner = t_top
+                    adj_t = adj_t | adj_t.T
+
+                    def _widest_cap(src: int) -> np.ndarray:
+                        cap = np.full(Mc, -np.inf, dtype=np.float64)
+                        cap[src] = float(h_refl_c[src])
+                        vis = np.zeros(Mc, dtype=bool)
+                        for _ in range(Mc):
+                            u = int(np.argmax(np.where(vis, -np.inf, cap)))
+                            cu = float(cap[u])
+                            if not np.isfinite(cu):
+                                break
+                            vis[u] = True
+                            nb = adj_t[u] & (~vis)
+                            cap[nb] = np.maximum(cap[nb], np.minimum(cu, h_refl_c[nb]))
+                        return cap
+
+                    if len(r_list) <= len(tips_c):
+                        tb_mat = np.vstack([_widest_cap(r_lm)[tips_c] for r_lm in r_list])
+                    else:
+                        tb_mat = np.column_stack([_widest_cap(int(t))[r_list] for t in tips_c])
+                    for row_i in range(len(r_list)):
+                        tb = tb_mat[row_i]
+                        ord_b = np.argsort(tb)
+                        t_top = int(tips_c[int(ord_b[-1])])
+                        b1, b2 = float(tb[ord_b[-1]]), float(tb[ord_b[-2]])
+                        if np.isfinite(b1) and np.isfinite(b2) and (b1 - b2) >= 0.5 * max(float(h_refl_c[t_top]) - b2, 1e-12):
+                            excluded_owners.add(t_top)
+
+                root_set = set(r_list)
+                r_arr = np.asarray(r_list, dtype=int)
+                eps_c = comp["eps_c"]
                 kept = [
                     t for t in tips_c
-                    if t != r_lm and t != r_owner
-                    and D_geo_c[t, r_lm] >= 3.0 * np.sqrt(comp["eps_c"][t] + comp["eps_c"][r_lm])
+                    if t not in root_set and t not in excluded_owners
+                    and bool(np.all(D_geo_c[t, r_arr] >= 3.0 * np.sqrt(eps_c[t] + eps_c[r_arr])))
                 ]
-                return kept if kept else [int(np.argmax(D_geo_c[r_lm]))]
+                if kept:
+                    return kept
+                if len(r_list) == 1:
+                    return [int(np.argmax(D_geo_c[r_list[0]]))]
+                d_min = np.min(D_geo_c[r_arr], axis=0)
+                tied = np.where(d_min == float(np.max(d_min)))[0]
+                if len(tied) > 1:
+                    return [int(tied[int(_canonical_cell_order(Zc[tied])[0])])]
+                return [int(tied[0])]
 
-            if explicit_root_lm is not None:
-                roots = [explicit_root_lm]
-                sinks = _exclude_root_tips(explicit_root_lm)
+            if explicit_root_lms is not None:
+                roots = explicit_root_lms
+                sinks = _exclude_root_tips(explicit_root_lms)
                 orient_ok = True
             elif has_time and time_has_flux and not has_h1 and rhos_c_use is not None:
                 delta_lms_c = delta_lms_wfr_c if delta_lms_wfr_c is not None else float((1.0 / np.pi) * np.sqrt(2.0 * comp["d_c"] / max(comp["mu1"], 1e-6)))
@@ -631,7 +815,10 @@ class Rheon:
                     phi_vel=phi_vel_c, edge_mask=edge_mask_c, eps_c=comp["eps_c"],
                 )
             else:
-                hub = vp["tensor_origin"]
+                hub, _ = rayleigh_diffusion_origin(
+                    op_one["P"], op_one["pi"], Zc, Dc, D_geo_c,
+                    edge_mask_c, edge_len_c, evals=op_one.get("evals"),
+                )
                 roots = [hub]
                 sinks = _exclude_root_tips(hub)
                 orient_ok = False
@@ -644,7 +831,8 @@ class Rheon:
                 branch_offset=fate_offset,
                 Pi_list=Pi_list_c,
                 rhos_c=rhos_c_use,
-                phi_vel=(phi_vel_c if (phi_vel_c is not None and orient_ok and explicit_root_lm is None and not has_h1) else None),
+                phi_vel=(phi_vel_c if (phi_vel_c is not None and orient_ok and explicit_root_lms is None and not has_h1) else None),
+                precomputed_phi=(precomp_varadhan_c if (explicit_root_lms is not None and t_mean_c is None) else None),
             )
             fate_offset += tpt["fate_probs"].shape[1]
             self.phi_lm_[lm_c] = tpt["pseudotime"]
@@ -691,14 +879,18 @@ class Rheon:
         else:
             self.vel_lm_orig_ = np.zeros((M, D), dtype=np.float64)
 
+        lift_fields_1d = {
+            "pseudotime": self.phi_lm_,
+            "fate_entropy": self.entropy_lm_,
+            "growth_rate": self.growth_lm_,
+            "is_static_prob": self.static_lm_.astype(np.float64),
+        }
+        if self.root_dist_lm_ is not None:
+            lift_fields_1d["root_distance"] = self.root_dist_lm_
+
         lifted = nystrom_lift_streaming(
             sub["X_den"], Z, sub["eps_a"],
-            fields_1d={
-                "pseudotime": self.phi_lm_,
-                "fate_entropy": self.entropy_lm_,
-                "growth_rate": self.growth_lm_,
-                "is_static_prob": self.static_lm_.astype(np.float64),
-            },
+            fields_1d=lift_fields_1d,
             fields_2d={
                 "fate_probs": self.fate_lm_,
                 "velocity": self.vel_lm_orig_,
@@ -707,17 +899,34 @@ class Rheon:
             device=sub["device"],
         )
 
+        self.is_static_ = lifted["is_static_prob"] > 0.5
         self.pseudotime_ = lifted["pseudotime"]
+        self.pseudotime_[self.is_static_] = np.nan
+        self.root_distance_ = (
+            np.clip(lifted["root_distance"], 0.0, 1.0)
+            if self.root_dist_lm_ is not None
+            else None
+        )
         self.cyclic_phase_ = lifted.get("cyclic_phase", np.full(N, np.nan, dtype=np.float64))
         self.fate_probs_ = lifted["fate_probs"]
         self.fate_entropy_ = lifted["fate_entropy"]
         self.growth_rate_ = lifted["growth_rate"]
         self.velocity_ = lifted["velocity"]
-        self.is_static_ = lifted["is_static_prob"] > 0.5
         # Strictly zero velocity on static cells in both fit() and transform()
         self.velocity_[self.is_static_] = 0.0
         self.branch_labels_ = self.branch_lm_[sub["argmax_lm"]]
         self.abstained_ = bool(np.all(self.is_static_))
+        self.orientation_identifiable_ = bool(
+            any(bool(c.get("orientation_identifiable", False)) for c in self.components_)
+        )
+        if root is not None and (self.abstained_ or rooted_comp_abstained):
+            warnings.warn(
+                "Rheon did not certify a statistically significant trajectory on the rooted component; "
+                "pseudotime_ is set to NaN there. Uncertified manifold distance from the root is "
+                "available in root_distance_.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.roots_ = np.array([sub["lm_idx"][r] for r in self.roots_lm_], dtype=int)
         self.terminals_ = np.array([sub["lm_idx"][t] for t in self.terminals_lm_], dtype=int)
         self.n_roots_ = len(self.roots_)
@@ -746,8 +955,10 @@ class Rheon:
             "n_terminals": int(self.n_terminals_),
             "n_fates": int(self.n_fates_),
             "abstained": bool(self.abstained_),
+            "orientation_identifiable": bool(self.orientation_identifiable_),
             "static_fraction": float(np.mean(self.is_static_)),
             "converged": dict(self.converged_),
+            "count_mode": str(getattr(self, "count_mode_", "none")),
             "components": list(self.components_),
         }
 
@@ -760,7 +971,22 @@ class Rheon:
             raise RuntimeError("Call fit() before transform().")
         if not _is_lazy_matrix(X_new):
             X_new = np.asarray(X_new)
-        N_new, _ = _validate_matrix_streaming(X_new, name="X_new", expected_cols=self.sub_["D"], min_rows=1)
+        D_fit = int(self.sub_["D"])
+        N_new, _ = _validate_matrix_streaming(X_new, name="X_new", expected_cols=D_fit, min_rows=1, min_cols=0)
+        has_root_dist = getattr(self, "root_dist_lm_", None) is not None
+        if D_fit == 0:
+            return {
+                "pseudotime": np.full(N_new, np.nan, dtype=np.float64),
+                "root_distance": np.full(N_new, np.nan, dtype=np.float64) if has_root_dist else None,
+                "cyclic_phase": np.full(N_new, np.nan, dtype=np.float64),
+                "fate_probs": np.zeros((N_new, 0), dtype=np.float64),
+                "fate_entropy": np.zeros(N_new, dtype=np.float64),
+                "growth_rate": np.zeros(N_new, dtype=np.float64),
+                "velocity": np.zeros((N_new, 0), dtype=np.float64),
+                "is_static": np.ones(N_new, dtype=bool),
+                "branch_labels": np.zeros(N_new, dtype=int),
+                "p_id": np.ones(N_new, dtype=np.float64),
+            }
 
         gd = self.sub_["gd"]
         rms = float(gd["rms_scale"])
@@ -770,14 +996,18 @@ class Rheon:
         else:
             X_den_new = np.zeros((N_new, self.sub_["Z"].shape[1]), dtype=np.float64)
 
+        tr_fields_1d = {
+            "pseudotime": self.phi_lm_,
+            "fate_entropy": self.entropy_lm_,
+            "growth_rate": self.growth_lm_,
+            "is_static_prob": self.static_lm_.astype(np.float64),
+        }
+        if has_root_dist:
+            tr_fields_1d["root_distance"] = self.root_dist_lm_
+
         lifted = nystrom_lift_streaming(
             X_den_new, self.sub_["Z"], self.sub_["eps_a"],
-            fields_1d={
-                "pseudotime": self.phi_lm_,
-                "fate_entropy": self.entropy_lm_,
-                "growth_rate": self.growth_lm_,
-                "is_static_prob": self.static_lm_.astype(np.float64),
-            },
+            fields_1d=tr_fields_1d,
             fields_2d={
                 "fate_probs": self.fate_lm_,
                 "velocity": self.vel_lm_orig_,
@@ -791,11 +1021,15 @@ class Rheon:
         p_id = (1.0 + ranks) / (float(len(z_ref)) + 1.0)
         branch_new = self.branch_lm_[lifted["argmax_lm"]]
         is_static_new = lifted["is_static_prob"] > 0.5
+        pt_new = lifted["pseudotime"]
+        pt_new[is_static_new] = np.nan
+        rd_new = np.clip(lifted["root_distance"], 0.0, 1.0) if has_root_dist else None
         vel_new = lifted["velocity"]
         vel_new[is_static_new] = 0.0
 
         return {
-            "pseudotime": lifted["pseudotime"],
+            "pseudotime": pt_new,
+            "root_distance": rd_new,
             "cyclic_phase": lifted.get("cyclic_phase", np.full(N_new, np.nan, dtype=np.float64)),
             "fate_probs": lifted["fate_probs"],
             "fate_entropy": lifted["fate_entropy"],

@@ -320,7 +320,11 @@ def find_timecourse_roots_and_sinks(
         rho_sm = rho_vec.copy()
         for _ in range(n_smooth):
             rho_sm = P_sm @ rho_sm
-        cand_peaks, prom_r, _ = morse_superlevel_peaks(rho_sm, adj_t, rel_prom_min=0.25)
+        # Anscombe variance-stabilizing sqrt transform makes homoscedastic Nyquist peak testing
+        # exact on unbalanced non-negative time-course densities, then maps prominence back to rho.
+        rho_sq = np.sqrt(np.maximum(rho_sm, 0.0))
+        cand_peaks, prom_sq, _ = morse_superlevel_peaks(rho_sq, adj_t)
+        prom_r = prom_sq * np.maximum(2.0 * rho_sq - prom_sq, 0.0)
         rho_max = float(np.max(rho_sm)) + 1e-30
         modes = []
         for a in cand_peaks:

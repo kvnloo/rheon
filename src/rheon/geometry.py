@@ -7,7 +7,7 @@ Provides O(N * M) streaming CPU and CUDA primitives with zero tuning knobs:
 - Canonical cell ordering for exact row-permutation invariance
 - TWO-NN Pareto MLE intrinsic dimension estimation
 - Two-stage O(1)-RAM streaming tail-residual RPCholesky landmark covering + per-component refinement
-- Berry-Harlim (2016) local bandwidths and chi^2_d tangent balls
+- Berry-Harlim (2016) local bandwidths, chi^2_d tangent balls, and mutual Cech witness-nerve component merging
 - Lazy Coifman-Lafon (alpha = 1) Laplace-Beltrami operator with enforced spectral tail bound
 - Universal static-null abstention (Schwarz BIC Gaussianity + Gauss-Weierstrass local sphericity)
 """
@@ -20,6 +20,10 @@ from scipy.optimize import brentq
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import eigsh
 from scipy.spatial.distance import cdist
+from scipy.special import digamma
+from scipy.stats import norm
+
+from .drivers import _ResolvedCounts, resolve_counts_matrix
 
 try:
     import torch
@@ -152,18 +156,33 @@ def gavish_donoho_omega(beta: float) -> float:
     return 0.56 * (b ** 3) - 0.95 * (b ** 2) + 1.82 * b + 1.43
 
 
-def marchenko_pastur_median_approx(beta: float) -> float:
-    """Marchenko-Pastur bulk median mu_beta via exact analytical CDF inversion."""
-    b = float(np.clip(beta, 1e-6, 1.0))
+def marchenko_pastur_quantile(beta: float, u: float) -> float:
+    """Exact Marchenko-Pastur bulk quantile Q_{MP(beta)}(u) via analytical CDF inversion."""
+    b = float(np.clip(beta, 1e-8, 1.0))
+    uq = float(np.clip(u, 1e-12, 1.0 - 1e-12))
     r = float(np.sqrt(b))
+    if b < 1e-7:
+        t_s = float(brentq(lambda t: t - np.sin(t) - np.pi * uq, 0.0, np.pi, xtol=1e-10))
+        return float(1.0 + b - 2.0 * r * np.cos(t_s))
 
     def _cdf_residual(t: float) -> float:
         # Substitution x = 1 + b - 2*r*cos(t) maps [lam_minus, lam_plus] onto [0, pi].
         a = np.arctan2((1.0 + r) * np.sin(0.5 * t), (1.0 - r) * np.cos(0.5 * t))
-        return float((1.0 + b) * t + 2.0 * r * np.sin(t) - 2.0 * (1.0 - b) * a - np.pi * b)
+        return float((1.0 + b) * t + 2.0 * r * np.sin(t) - 2.0 * (1.0 - b) * a - 2.0 * np.pi * b * uq)
 
-    t_med = float(brentq(_cdf_residual, 0.0, np.pi))
-    return float(1.0 + b - 2.0 * r * np.cos(t_med))
+    t_q = float(brentq(_cdf_residual, 0.0, np.pi, xtol=1e-10))
+    return float(1.0 + b - 2.0 * r * np.cos(t_q))
+
+
+def marchenko_pastur_median_approx(beta: float) -> float:
+    """Marchenko-Pastur bulk median mu_beta via exact analytical CDF inversion."""
+    return marchenko_pastur_quantile(beta, 0.5)
+
+
+def _gavish_donoho_y_star(beta: float) -> float:
+    """Exact Gavish-Donoho (2014) optimal Frobenius hard threshold in known-noise MP units."""
+    b = float(np.clip(beta, 1e-8, 1.0))
+    return float(np.sqrt(2.0 * (b + 1.0) + 8.0 * b / (b + 1.0 + np.sqrt(b * b + 14.0 * b + 1.0))))
 
 
 def gavish_donoho_denoise(
@@ -266,9 +285,11 @@ def gavish_donoho_denoise(
     #   signal dimensions cleanly with sigma_mp2 = 0.0.
     r_gd = 0
     has_mp_bulk = False
+    mp_scale_override = None
     tau_gd = 0.0
     sigma_mp = 0.0
     sigma_mp2 = 0.0
+    sigma_entry2 = 0.0
     beta_final = float(min(m, r_nz)) / float(max(m, r_nz))
     n_big_final = float(max(m, r_nz))
 
@@ -291,6 +312,7 @@ def gavish_donoho_denoise(
         n_big_final = n_big0
         sigma_mp = float(s_med0 / (np.sqrt(n_big0 * mu0) + 1e-12))
     sigma_mp2 = float(sigma_mp ** 2)
+    sigma_entry2 = sigma_mp2
 
     # Exact analytical Marchenko-Pastur lower bulk edge check (multiplier = 1.0, zero empirical thresholds):
     # Only when pass-1 discards a tail violating the MP lower edge (e.g. pre-truncated all-signal latents
@@ -330,12 +352,83 @@ def gavish_donoho_denoise(
                     n_big_final = n_big_q
                     sigma_mp = float(s_med / (np.sqrt(n_big_q * mu_q) + 1e-12))
                     sigma_mp2 = float(sigma_mp ** 2)
+                    sigma_entry2 = sigma_mp2
                 # Residual tail does not satisfy the MP lower edge (e.g. biological power-law PCA);
                 # retain clean pass-1 Gavish-Donoho rank r0_init without jumping discontinuously to r_nz.
                 break
             r_it = r_new
         if not converged_mp:
             r_gd = r0_init
+    elif (m - 1) >= 8 and (r_nz - r_gd) >= 6:
+        # Exact inverse truncated Marchenko-Pastur check for pre-truncated PCA inputs (top r_nz PCs
+        # of a wider ambient m x G matrix with G > r_nz): when the lower residual bulk is strictly
+        # compressed relative to untruncated G = r_nz, invert the strictly monotone top-q-of-K
+        # MP quantile ratio via brentq to recover the effective ambient width G_hat and aspect ratio
+        # beta_eff without assuming G = r_nz (eliminating small-N signal over-truncation while
+        # preserving exact zero-column padding isometry and untruncated Gauss/FACS calibration).
+        n_dof = float(m - 1)
+        q_chk = r_nz - r_gd
+        tail_chk = s_nz[r_gd:]
+        s_med_chk = float(np.median(tail_chk))
+        b_chk = min(n_dof, float(q_chk)) / max(n_dof, float(q_chk))
+        pr_chk = float(np.sqrt(marchenko_pastur_quantile(b_chk, 0.5 / float(q_chk)) / marchenko_pastur_quantile(b_chk, 0.5)))
+        if float(tail_chk[-1]) / max(s_med_chk, 1e-12) > pr_chk:
+            r_cur = r_gd
+            seen_r = set()
+            b_eff = b_chk
+            mu_mid_eff = marchenko_pastur_quantile(b_chk, 0.5)
+            s_med_eff = s_med_chk
+            tau_eff = tau_gd
+            n_big_eff = max(float(m), float(r_nz))
+            lg_lo = float(np.log(float(r_nz)))
+            lg_hi = float(np.log(max(float(r_nz), n_dof) * 1e4))
+            for _ in range(min(r_nz, 8)):
+                if r_cur in seen_r:
+                    break
+                seen_r.add(r_cur)
+                q_t = r_nz - r_cur
+                if q_t < 6:
+                    break
+                s_tail_t = s_nz[r_cur:]
+                s_med_eff = float(np.median(s_tail_t))
+                obs_r = float(s_tail_t[-1]) / max(s_med_eff, 1e-12)
+
+                def _pred_ratio(log_g: float) -> float:
+                    q_eff = max(float(np.exp(log_g)) - float(r_cur), float(q_t))
+                    k_tot = min(n_dof, q_eff)
+                    b_loc = k_tot / max(n_dof, q_eff)
+                    u_lo = max(1.0 - (float(q_t) - 0.5) / k_tot, 1e-4)
+                    u_mid = 1.0 - 0.5 * float(q_t) / k_tot
+                    return float(np.sqrt(marchenko_pastur_quantile(b_loc, u_lo) / marchenko_pastur_quantile(b_loc, u_mid)))
+
+                if obs_r <= _pred_ratio(lg_lo):
+                    g_hat = float(r_nz)
+                elif obs_r >= _pred_ratio(lg_hi):
+                    g_hat = float(np.exp(lg_hi))
+                else:
+                    g_hat = float(np.exp(brentq(lambda lg: _pred_ratio(lg) - obs_r, lg_lo, lg_hi, xtol=1e-6)))
+                q_eff = max(g_hat - float(r_cur), float(q_t))
+                n_big_eff = max(float(m), q_eff + float(r_cur))
+                k_tot = min(n_dof, q_eff)
+                b_eff = k_tot / max(n_dof, q_eff)
+                mu_mid_eff = marchenko_pastur_quantile(b_eff, 1.0 - 0.5 * float(q_t) / k_tot)
+                tau_eff = float(s_med_eff * _gavish_donoho_y_star(b_eff) / np.sqrt(max(mu_mid_eff, 1e-12)))
+                r_new = int(np.sum(s_nz > tau_eff))
+                if r_new == r_cur:
+                    break
+                r_cur = r_new
+            r_gd = r_cur
+            tau_gd = tau_eff
+            beta_final = b_eff
+            # Observed top-q median per-PC noise variance (continuous at mu_mid_eff = 1 with untruncated MP;
+            # never deflated by the upper-tail quantile factor mu_mid_eff > 1 when G_hat > r_nz).
+            sigma_mp = float(s_med_eff / np.sqrt(max(float(m) * min(mu_mid_eff, 1.0), 1e-12)))
+            sigma_mp2 = float(sigma_mp ** 2)
+            # Store exact MP-normalized scale denominator so y = s / mp_scale satisfies MP(beta_final),
+            # and exact entrywise noise variance sigma_entry^2 = s_med_eff^2 / (max(m, G_hat) * mu_mid_eff)
+            # (which equals sigma_mp2 on untruncated matrices and governs projected noise onto signal axes).
+            mp_scale_override = float(s_med_eff / np.sqrt(max(mu_mid_eff, 1e-12)))
+            sigma_entry2 = float((mp_scale_override ** 2) / max(n_big_eff, 1e-12))
 
     if r_gd == 0:
         # Isotropic bulk (r_mp == 0): retain all r_nz support directions unshrunk
@@ -348,10 +441,11 @@ def gavish_donoho_denoise(
             "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
             "V_extra": np.empty((D, 0), dtype=np.float64),
             "s": s, "r_gd": r_nz, "r_mp": 0, "r_subspace": r_nz,
-            "sigma_mp2": 0.0, "tau_gd": float(tau_gd), "sub_idx": sub_idx_gd,
+            "sigma_mp2": 0.0, "sigma_entry2": 0.0, "tau_gd": float(tau_gd), "sub_idx": sub_idx_gd,
         }
 
-    y = s[:r_gd] / (np.sqrt(n_big_final) * sigma_mp + 1e-12)
+    y_denom = (mp_scale_override if mp_scale_override is not None else (np.sqrt(n_big_final) * sigma_mp)) + 1e-12
+    y = s[:r_gd] / y_denom
     disc = np.maximum((y ** 2 - beta_final - 1.0) ** 2 - 4.0 * beta_final, 0.0)
     y_shrunk = np.sqrt(disc) / (y + 1e-12)
     shrink = np.clip(y_shrunk / (y + 1e-12), 0.0, 1.0)
@@ -363,7 +457,8 @@ def gavish_donoho_denoise(
         "X_den": X_den, "mean": mean, "rms_scale": rms_scale, "V_r": V_r, "shrink": shrink,
         "V_extra": V[:, r_gd:r_extra],
         "s": s, "r_gd": r_gd, "r_mp": r_gd, "r_subspace": r_gd,
-        "sigma_mp2": sigma_mp2, "tau_gd": float(tau_gd), "sub_idx": sub_idx_gd,
+        "sigma_mp2": sigma_mp2, "sigma_entry2": sigma_entry2,
+        "tau_gd": float(tau_gd), "sub_idx": sub_idx_gd,
     }
 
 
@@ -500,7 +595,7 @@ def _rpcholesky_on_pool(
     noise_k_floor: float,
     rng: np.random.Generator,
     max_add: int,
-    existing_Z: Optional[np.ndarray] = None,
+    existing_Z: np.ndarray | None = None,
     device: str = "cpu",
     use_float32: bool = False,
     check_step: int = 32,
@@ -844,6 +939,7 @@ def local_berry_harlim_bandwidths(
     mass: np.ndarray,
     eps_fallback: float,
     sigma_mp2: float = 0.0,
+    eps_hi_floor: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Per-landmark Berry-Harlim (2016) local tangent bandwidths via Elder-Rule superlevel
@@ -859,8 +955,8 @@ def local_berry_harlim_bandwidths(
     min_d2 = np.min(D2_pos, axis=1)
     min_d2_fin = min_d2[np.isfinite(min_d2)]
     nn1_lo = float(np.percentile(min_d2_fin, 1.0)) * 0.25 if len(min_d2_fin) > 0 else 1e-10
-    lo_global = max(1e-10, float(sigma_mp2), nn1_lo)
-    hi_global = max(lo_global * 10.0, float(eps_fallback) * 16.0)
+    lo_global = max(1e-10, 0.5 * float(sigma_mp2), nn1_lo)
+    hi_global = max(lo_global * 10.0, float(eps_fallback) * 16.0, float(eps_hi_floor) * 16.0)
     eps_grid = np.geomspace(lo_global, hi_global, 48)
     log_e = np.log(eps_grid)
 
@@ -873,11 +969,25 @@ def local_berry_harlim_bandwidths(
     log_S = np.log(np.maximum(S_mat, 1e-300))
     d_mat = 2.0 * np.gradient(log_S, log_e, axis=1)
 
-    best_idx = np.argmax(d_mat, axis=1)
-    best_eps = eps_grid[best_idx].copy()
-    best_d = d_mat[np.arange(M), best_idx].copy()
-    for a in np.flatnonzero(best_d >= 0.5):
-        best_eps[a], best_d[a] = _plateau_bandwidth_1d(d_mat[a], log_e, int(best_idx[a]))
+    # Select the smallest-scale (first) local scaling peak at >= half-maximum (>= 0.5) so
+    # microscopic 1-NN jitter on noiseless data is skipped while nearby branches or sheets
+    # across an empty void do not hijack the bandwidth via a larger-scale second peak.
+    n_g = len(eps_grid)
+    best_eps = np.empty(M, dtype=np.float64)
+    best_d = np.empty(M, dtype=np.float64)
+    for a in range(M):
+        da = d_mat[a]
+        pk = int(np.argmax(da))
+        d_thr = max(0.5, 0.5 * float(da[pk]))
+        for gi in range(n_g):
+            if (gi == 0 or da[gi] >= da[gi - 1]) and (gi == n_g - 1 or da[gi] > da[gi + 1]) and da[gi] >= d_thr:
+                pk = gi
+                break
+        if da[pk] >= 0.5:
+            best_eps[a], best_d[a] = _plateau_bandwidth_1d(da, log_e, pk)
+        else:
+            best_eps[a] = eps_grid[pk]
+            best_d[a] = da[pk]
 
     still_bad = best_d <= 0.1
     if np.any(still_bad):
@@ -1199,9 +1309,66 @@ def nystrom_lift_streaming(
     return out
 
 
-def _compute_laplace_beltrami_op(Mc: int, D2c: np.ndarray, Kc: np.ndarray, r2_c: np.ndarray, mc: np.ndarray, eps_bar_c: float) -> dict:
+def _witness_merge_components(
+    X_den: np.ndarray,
+    Z: np.ndarray,
+    r2_a: np.ndarray,
+    D2: np.ndarray,
+    argmax_lm: np.ndarray,
+    comp_lm: np.ndarray,
+    adj_local: np.ndarray,
+) -> tuple[np.ndarray, int]:
+    """
+    Merge local-tangent-ball connected components linked by the exact Cech 1-simplex
+    nerve of the cover {B(z_a, r_a)}: components c1 and c2 merge iff some pair of balls
+    intersects (||z_a - z_b|| <= r_a + r_b), linking each merged pair by its single
+    closest landmark edge in adj_local without adding dense cross-branch edges.
+    """
+    del X_den, Z, argmax_lm
+    n_comp = int(comp_lm.max()) + 1 if len(comp_lm) > 0 else 0
+    if n_comp <= 1:
+        return comp_lm, n_comp
+
+    r_a = np.sqrt(np.maximum(r2_a, 0.0))
+    members = [np.flatnonzero(comp_lm == c) for c in range(n_comp)]
+    bridge = np.zeros((n_comp, n_comp), dtype=bool)
+    for c1_i in range(n_comp):
+        la = members[c1_i]
+        if len(la) < 3:
+            continue
+        for c2_i in range(c1_i + 1, n_comp):
+            lb = members[c2_i]
+            if len(lb) < 3:
+                continue
+            sub_d2 = D2[np.ix_(la, lb)]
+            if np.any(sub_d2 <= (r_a[la, None] + r_a[None, lb]) ** 2):
+                bridge[c1_i, c2_i] = bridge[c2_i, c1_i] = True
+                flat_k = int(np.argmin(sub_d2))
+                a_star = int(la[flat_k // len(lb)])
+                b_star = int(lb[flat_k % len(lb)])
+                adj_local[a_star, b_star] = adj_local[b_star, a_star] = True
+
+    if not np.any(bridge):
+        return comp_lm, n_comp
+
+    _, new_lbl = connected_components(sp.csr_matrix(bridge.astype(int)), directed=False)
+    merged = new_lbl[comp_lm]
+    _, merged = np.unique(merged, return_inverse=True)
+    return merged, int(merged.max()) + 1
+
+
+def _compute_laplace_beltrami_op(
+    Mc: int,
+    D2c: np.ndarray,
+    Kc: np.ndarray,
+    r2_c: np.ndarray,
+    mc: np.ndarray,
+    eps_bar_c: float,
+    adj_c: np.ndarray | None = None,
+) -> dict:
     """Lazy Coifman-Lafon alpha=1 Laplace-Beltrami operator with enforced exp(-mu_k/mu_2) < 1e-4 tail bound."""
-    K_use = np.where(D2c <= 2.0 * r2_c, Kc, 0.0)
+    support = (D2c <= 2.0 * r2_c) if adj_c is None else ((D2c <= 2.0 * r2_c) | adj_c)
+    K_use = np.where(support, Kc, 0.0)
     np.fill_diagonal(K_use, 0.0)
     if Mc > 1:
         row_max = K_use.max(axis=1)
@@ -1385,13 +1552,16 @@ def build_mesoscopic_substrate(
             }],
         }
 
-    lm_idx, eps_pilot = select_rpcholesky_landmarks(X_den, gd["sigma_mp2"], seed=seed, device=dev)
+    sig_geom2 = float(gd.get("sigma_entry2", gd["sigma_mp2"]))
+    lm_idx, eps_pilot = select_rpcholesky_landmarks(X_den, sig_geom2, seed=seed, device=dev)
     Z = X_den[lm_idx].astype(np.float64)
     M = len(lm_idx)
 
     # First pass at pilot bandwidth for landmark masses
     st_pil = nystrom_stream_stats(X_den, Z, np.full(M, eps_pilot), device=dev)
-    eps_a, d_loc_a, D2 = local_berry_harlim_bandwidths(Z, st_pil["mass"], eps_pilot, sigma_mp2=gd["sigma_mp2"])
+    eps_a, d_loc_a, D2 = local_berry_harlim_bandwidths(
+        Z, st_pil["mass"], eps_pilot, sigma_mp2=sig_geom2, eps_hi_floor=gd["sigma_mp2"],
+    )
 
     # Second pass at exact local Berry-Harlim bandwidths
     st = nystrom_stream_stats(
@@ -1413,7 +1583,7 @@ def build_mesoscopic_substrate(
                 adj_local[a_iso, nb] = adj_local[nb, a_iso] = True
     _, comp_lm = connected_components(sp.csr_matrix(adj_local.astype(int)), directed=False)
     _, comp_lm = np.unique(comp_lm, return_inverse=True)
-    n_comp = int(comp_lm.max()) + 1
+    comp_lm, n_comp = _witness_merge_components(X_den, Z, r2_a, D2, argmax_lm, comp_lm, adj_local)
     comp_cell = comp_lm[argmax_lm]
 
     # Per-coarse-component recursive landmark refinement:
@@ -1451,7 +1621,7 @@ def build_mesoscopic_substrate(
                 idx_r = np.where(comp_lm_ref == cid_r)[0]
                 if len(idx_r) >= 3:
                     er, dr, _ = local_berry_harlim_bandwidths(
-                        Z[idx_r], st_pil["mass"][idx_r], eps_pilot, sigma_mp2=gd["sigma_mp2"],
+                        Z[idx_r], st_pil["mass"][idx_r], eps_pilot, sigma_mp2=sig_geom2, eps_hi_floor=gd["sigma_mp2"],
                     )
                     eps_a[idx_r] = er
                     d_loc_a[idx_r] = dr
@@ -1473,7 +1643,7 @@ def build_mesoscopic_substrate(
                         adj_local[a_iso, nb] = adj_local[nb, a_iso] = True
             _, comp_lm = connected_components(sp.csr_matrix(adj_local.astype(int)), directed=False)
             _, comp_lm = np.unique(comp_lm, return_inverse=True)
-            n_comp = int(comp_lm.max()) + 1
+            comp_lm, n_comp = _witness_merge_components(X_den, Z, r2_a, D2, argmax_lm, comp_lm, adj_local)
             comp_cell = comp_lm[argmax_lm]
 
     # Exact leave-self-out conformal kernel-density reference z_sorted over all N cells:
@@ -1500,7 +1670,7 @@ def build_mesoscopic_substrate(
         mc = mc / (mc.sum() + 1e-30)
         eps_bar_c = float(np.average(eps_c, weights=mc))
 
-        op_one = _compute_laplace_beltrami_op(Mc, D2c, Kc, r2_c, mc, eps_bar_c)
+        op_one = _compute_laplace_beltrami_op(Mc, D2c, Kc, r2_c, mc, eps_bar_c, adj_c=adj_c)
         # Subsample indices before indexing X_den[cell_c] to avoid O(N_c * r) full component copy
         if len(cell_c) >= 16:
             if len(cell_c) > 16384:
@@ -1541,42 +1711,199 @@ def build_mesoscopic_substrate(
     }
 
 
-def _local_sphericity_ratio(A: np.ndarray, sigma_mp_raw2: float = 0.0, n_ref: int = 1024, n_ctr: int = 256) -> float:
+def _otsu_within_variance(t: np.ndarray, w: np.ndarray, var_t: float) -> float:
     """
-    Scale-, shift-, rotation-, and permutation-invariant upper-decile lower confidence bound
-    of leave-one-out Gauss-Weierstrass local John sphericity, divided by the exact
-    Kantorovich-orthant supremum ``U_K = 1 / (pi * (pi - 2))``.
+    Exact minimal weighted within-group variance of a 1-D optimal 2-partition (Otsu/Ward)
+    for a zero-mean coordinate ``t`` with normalized weights ``w`` (``sum(w) = 1``).
+    Restricts splits to strict gaps ``t_{(k)} < t_{(k+1)}`` for exact permutation and
+    sign-flip invariance even with duplicate coordinates.
+    """
+    ord_t = np.argsort(t, kind="mergesort")
+    ts = t[ord_t]
+    ws = w[ord_t]
+    cw = np.cumsum(ws)[:-1]
+    cwt = np.cumsum(ws * ts)[:-1]
+    rem = 1.0 - cw
+    ok = (cw > 1e-12) & (rem > 1e-12) & (ts[:-1] < ts[1:])
+    if not np.any(ok):
+        return var_t
+    vb_max = float(np.max((cwt[ok] * cwt[ok]) / (cw[ok] * rem[ok])))
+    return max(var_t - vb_max, 0.0)
 
-    For centered data normalized to unit per-coordinate RMS and Gaussian window
-    ``w_{ij} = exp(-||z_i - z_j||^2 / (2 h^2))`` at the Wand-Jones (1995) density-gradient
-    rate ``h = n_ref^{-1/(d+6)}`` (widened via geometric bisection only when required to
-    keep the median effective sample size non-degenerate):
-      - Any isotropic Gaussian or isotropic Gaussian mixture inside each mode basin has
-        exact spherical local covariance ``(sigma_k^2 h^2 / (sigma_k^2 + h^2)) I_d``.
-      - Any uniform hypercube ``[0, L]^d`` (and smooth convex disk or ball) in ``R^d`` has
-        each truncated coordinate variance in ``[(1 - 2/pi) h^2, h^2]``, so Kantorovich's
-        inequality gives ``U_i = d * tr(C_i^2) / tr(C_i)^2 - 1 <= 1 / (pi * (pi - 2))``.
-      - A lower-dimensional curved, branching, or 1-D filament manifold concentrates variance
-        onto ``k < d`` tangent axes, giving ``U_i -> d / k - 1 > U_K``.
 
-    Exact distribution-free weighted spherical-null bias
-    ``E[U_i] = (d - 1) * sum(p_j^2) / (1 - sum(w_j^2))`` and variance
-    ``Var[U_i] = (4 * (d - 1) / (d + 2)) * ((sum(p_j^2))^2 - sum(p_j^4))``
-    (with ``p_j = w_j * ||z_j - mu_i||^2 / tr(C_i)``) are subtracted using the extreme-value
-    margin ``sqrt(2 * ln(n_valid))``.
+def _fit_student_t_precision_weights(
+    X: np.ndarray,
+    mean0: np.ndarray,
+    s0: np.ndarray,
+    max_iter: int = 200,
+    tol: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """
+    Exact shift-, scale-, orthogonal-rotation-, zero-padding-, and row-permutation-invariant
+    ECME (Liu & Rubin, 1995) for a Satterthwaite-calibrated spherical Student-t scale mixture
+    ``x_i = mu + tau_i^{-1/2} eps_i``, ``tau_i ~ Gamma(nu / 2, nu / 2)``, yielding posterior
+    precision weights ``w_i = (nu + d_eff) / (nu + ||x_i - mu||^2 / s^2)``.
+
+    Restricts ``nu >= 4.0``, the infimum/boundary of the finite-fourth-moment regime (``nu > 4``)
+    required by Bai-Yin / Gavish-Donoho Marchenko-Pastur theory and John's sphericity
+    influence variance, preventing extreme 1-5% heavy-tailed rare-gene spikes (e.g. Pearson
+    residuals) from hijacking the spectral subspace while preventing a minority biological
+    lineage from collapsing ``nu`` below 4. Returns ``None`` whenever the MLE reaches the
+    Gaussian limit (``nu -> inf``), preserving Gaussian and sub-Gaussian inputs identically.
+    """
+    n, D = X.shape
+    if n < 8 or D < 2:
+        return None
+    m0 = np.asarray(mean0, dtype=np.float64).ravel()
+    Xc0 = X - m0
+    r2_0 = np.einsum("ij,ij->i", Xc0, Xc0)
+    if float(np.max(r2_0)) <= 1e-30:
+        return None
+    s_arr = np.asarray(s0, dtype=np.float64)
+    if s_arr.size == 0 or float(s_arr[0]) <= 0.0:
+        return None
+    ev0 = s_arr[s_arr > 1e-12 * float(s_arr[0])] ** 2
+    if ev0.size < 2:
+        return None
+    d_eff = max(float(np.sum(ev0) ** 2) / max(float(np.sum(ev0 * ev0)), 1e-30), 1.0)
+    # Pre-center X once by m0 so ||mu_c|| stays O(std(X)) and inner r2 uses O(nD) dgemv without cancellation
+    mu_c = np.mean(Xc0[r2_0 <= float(np.median(r2_0))], axis=0)
+    r2 = np.maximum(r2_0 - 2.0 * (Xc0 @ mu_c) + float(mu_c @ mu_c), 0.0)
+    s2 = max(float(np.median(r2)) / d_eff, 1e-30)
+    nu_min = 4.0
+    nu_max = 1e4
+    log_lo = float(np.log(nu_min))
+    log_hi = float(np.log(nu_max))
+    nu = 10.0
+
+    # Nested block-coordinate ECME: converge (mu, s2, nu) with O(nD) dgemv at fixed d_eff,
+    # then refresh exact Satterthwaite d_eff = tr(S_w)^2 / ||S_w||_F^2 in an outer loop
+    # (solves the identical fixed point with ~2-4 Gram evaluations instead of up to 200;
+    # returns None with 0 Gram evaluations whenever the MLE reaches the Gaussian limit).
+    for _ in range(20):
+        w = np.ones(n, dtype=np.float64)
+        tr1 = 0.0
+        for _ in range(max_iter):
+            delta = np.maximum(r2 / s2, 0.0)
+            w = (nu + d_eff) / (nu + delta)
+            sw = float(np.sum(w))
+            if not np.isfinite(sw) or sw <= 1e-30:
+                return None
+            mu_c_new = (w @ Xc0) / sw
+            r2_new = np.maximum(r2_0 - 2.0 * (Xc0 @ mu_c_new) + float(mu_c_new @ mu_c_new), 0.0)
+            tr1 = float(np.sum(w * r2_new))
+            if tr1 <= 1e-30:
+                return None
+            s2_new = max(tr1 / (float(n) * d_eff), 1e-30)
+            d_new = np.maximum(r2_new / s2_new, 0.0)
+
+            def _grad_nu(log_v: float) -> float:
+                v = float(np.exp(log_v))
+                return 0.5 * (
+                    float(digamma(0.5 * (v + d_eff)))
+                    - float(digamma(0.5 * v))
+                    - float(np.mean(np.log1p(d_new / v)))
+                    + float(np.mean((d_new - d_eff) / (v + d_new)))
+                )
+
+            if _grad_nu(log_hi) >= 0.0:
+                return None
+            if _grad_nu(log_lo) <= 0.0:
+                nu_new = nu_min
+            else:
+                nu_new = float(np.exp(brentq(_grad_nu, log_lo, log_hi, xtol=1e-4)))
+
+            conv_in = (
+                abs(float(np.log(nu_new / nu))) < tol
+                and abs(float(np.log(s2_new / s2))) < tol
+            )
+            mu_c, r2, s2, nu = mu_c_new, r2_new, s2_new, nu_new
+            if conv_in:
+                break
+
+        Xw = (Xc0 - mu_c) * np.sqrt(w)[:, None]
+        G = (Xw.T @ Xw) if n >= D else (Xw @ Xw.T)
+        tr2 = float(np.sum(G * G))
+        de_new = max((tr1 * tr1) / max(tr2, 1e-30), 1.0)
+        if abs(de_new - d_eff) <= tol * d_eff:
+            d_eff = de_new
+            break
+        s2 = max(tr1 / (float(n) * de_new), 1e-30)
+        d_eff = de_new
+
+    mu = m0 + mu_c
+    w_final = (nu + d_eff) / (nu + np.maximum(r2 / s2, 0.0))
+    if not np.all(np.isfinite(w_final)) or float(np.mean(w_final)) <= 1e-30:
+        return None
+    return mu, w_final
+
+
+def _local_sphericity_ratio(
+    A: np.ndarray,
+    sigma_mp_raw2: float = 0.0,
+    n_ref: int = 1024,
+    n_ctr: int = 256,
+    sample_weight: np.ndarray | None = None,
+) -> float:
+    """
+    Scale-, shift-, rotation-, and permutation-invariant Benjamini-Hochberg (FDR <= 0.01)
+    lower confidence bound of leave-one-out Gauss-Weierstrass local John sphericity, divided
+    by the exact Kantorovich-orthant supremum ``U_K = 1 / (pi * (pi - 2))``.
+
+    Values ``<= 1.0`` indicate that no probe center rejects the composite null ``U_i <= U_K``
+    under BH step-up at level ``0.01`` (equivalently ``min_k p_{(k)} * m / k >= 0.01``).
+
+    Every analytical scale and constant is derived from closed-form null theory:
+      1. **Hessian normal-scale bandwidth** (Chacon, Duong & Wand, 2011, ``r = 2`` matching
+         Tweedie's local log-density Hessian ``(C - h^2 I) / h^4``):
+         ``h_ns = (4 / (d + 6))^{1/(d+8)} * n_ref_eff^{-1/(d+8)}``, combined in quadrature with
+         the exact filament-vs-orthant noise resolution variance ``(2 / (pi - 2)) * sigma_eff^2``
+         (where ``1 + h^2 / sigma^2 = pi / (pi - 2)``) and widened via geometric bisection only
+         when fewer than 4 probe centers satisfy ``n_eff >= max(d + 2, 10)``.
+      2. **Gaussian-calibrated Otsu top-axis deflation**: for any univariate ``N(0, sigma^2)``
+         (including a uniform 1-D filament weighted by a Gaussian kernel), the optimal 1-D
+         2-split achieves ``sigma_W^2 / sigma^2 = 1 - 2 / pi``. Replacing the leading simple
+         eigenvalue with ``min(lambda_1, sigma_W^2 / (1 - 2 / pi))`` leaves unimodal Gaussian
+         filaments unchanged while capping any 2-component isotropic Gaussian mixture (at any
+         separation or mixing weight) at ``lambda_1_tilde / lambda_2 <= pi / (pi - 2)``, hence
+         ``U_eff <= U_K`` by Kantorovich's inequality.
+      3. **Exact hybrid sampling variance**: combines the degenerate isotropic (``U = 0``)
+         second-order variance ``(4(d-1)/(d+2)) * ((sum p_j^2)^2 - sum p_j^4)`` in quadrature
+         with the first-order Frechet influence-function (sandwich) variance ``sum (w_j psi_j)^2``
+         for ``psi_j = (2d / tr(C)^2) * (r_j^T C r_j - (tr(C^2) / tr(C)) * ||r_j||^2)``, which
+         captures the exact ``O(1 / n_eff)`` variance on the composite null boundary ``U = U_K``.
+      4. **Optional Student-t precision weights** (``sample_weight``): preserves exact unwarped
+         point coordinates while downweighting extreme heavy-tailed outliers in ``rms_c``,
+         ``n_ref_eff``, and kernel weights ``W_ij = w_j * exp(-||z_i - z_j||^2 / (2 h^2))``.
     """
     N, d = A.shape
     min_neff = max(d + 2, 10)
     if d < 2 or N < min_neff + 2:
         return 0.0
 
-    rms_c = float(np.sqrt(np.mean(np.einsum("ij,ij->i", A, A)) / float(d)))
+    r2_all = np.einsum("ij,ij->i", A, A)
+    if sample_weight is not None:
+        wn = np.asarray(sample_weight, dtype=np.float64).ravel()
+        wm = float(np.mean(wn))
+        if wn.shape[0] != N or not np.isfinite(wm) or wm <= 1e-30:
+            return 0.0
+        wn = wn / wm
+        rms_c = float(np.sqrt(np.mean(wn * r2_all) / float(d)))
+    else:
+        wn = None
+        rms_c = float(np.sqrt(np.mean(r2_all) / float(d)))
     if not np.isfinite(rms_c) or rms_c <= 0.0:
         return 0.0
     Z = A / rms_c
     zero_mean = np.zeros((1, d), dtype=np.float64)
 
-    Zr = Z[_canonical_norm_subsample(Z, None, max_rows=n_ref, mean=zero_mean)] if N > n_ref else Z
+    if N > n_ref:
+        idx_r = _canonical_norm_subsample(Z, None, max_rows=n_ref, mean=zero_mean)
+        Zr = Z[idx_r]
+        wr = None if wn is None else wn[idx_r]
+    else:
+        Zr = Z
+        wr = wn
     nr = int(Zr.shape[0])
     ci = (
         _canonical_norm_subsample(Zr, None, max_rows=n_ctr, mean=zero_mean)
@@ -1591,25 +1918,28 @@ def _local_sphericity_ratio(A: np.ndarray, sigma_mp_raw2: float = 0.0, n_ref: in
     if fin.size == 0 or float(np.max(fin)) <= 0.0:
         return 0.0
 
-    h = float(nr) ** (-1.0 / float(d + 6))
+    nr_eff = float(nr) if wr is None else max(float(np.sum(wr) ** 2) / max(float(np.sum(wr * wr)), 1e-30), 1.0)
+    h_ns = ((4.0 / float(d + 6)) ** (1.0 / float(d + 8))) * (nr_eff ** (-1.0 / float(d + 8)))
     sig_eff2 = float(max(sigma_mp_raw2, 0.0)) / max(rms_c * rms_c, 1e-30)
-    h2 = h * h + sig_eff2
-    target = min(max(3.0 * float(d), 20.0), 0.5 * float(nr - 1))
+    c_res = 2.0 / (float(np.pi) - 2.0)
+    h2 = h_ns * h_ns + c_res * sig_eff2
 
     def _kernel_neff(bw2: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         W_k = np.exp(-0.5 * D2 / bw2)
+        if wr is not None:
+            W_k *= wr[None, :]
         sw_k = W_k.sum(axis=1)
         sw2_k = np.einsum("ij,ij->i", W_k, W_k)
         return W_k, sw_k, sw2_k, (sw_k * sw_k) / np.maximum(sw2_k, 1e-30)
 
     W, sw, sw2, neff = _kernel_neff(h2)
-    if float(np.median(neff)) < target:
+    if int(np.count_nonzero(neff >= float(min_neff))) < 4:
         lo = h2
-        # At bw2 = max(D2), all weights lie in [exp(-0.5), 1], so neff / (nr - 1) >= 0.94 > 0.5.
+        # At bw2 = max(D2), Gaussian kernel factors lie in [exp(-0.5), 1].
         hi = max(h2, float(np.max(fin)))
         for _ in range(16):
             mid = float(np.sqrt(lo * hi))
-            if float(np.median(_kernel_neff(mid)[3])) < target:
+            if int(np.count_nonzero(_kernel_neff(mid)[3] >= float(min_neff))) < 4:
                 lo = mid
             else:
                 hi = mid
@@ -1620,7 +1950,7 @@ def _local_sphericity_ratio(A: np.ndarray, sigma_mp_raw2: float = 0.0, n_ref: in
     if nv < 4:
         return 0.0
 
-    z_sig = float(np.sqrt(2.0 * np.log(float(nv))))
+    gauss_within = 1.0 - 2.0 / float(np.pi)
     u_orthant = 1.0 / (float(np.pi) * (float(np.pi) - 2.0))
     dm1 = float(d - 1)
     df_fac = 4.0 * dm1 / float(d + 2)
@@ -1629,26 +1959,221 @@ def _local_sphericity_ratio(A: np.ndarray, sigma_mp_raw2: float = 0.0, n_ref: in
     w2_sum = sw2[valid] / (sw[valid] * sw[valid])
     mu = Wv @ Zr
 
-    ratios = []
+    z_vals = []
+    u_exc = []
+    sd_vals = []
     for i in range(nv):
         wi = Wv[i]
         diff = Zr - mu[i]
         C = (diff * wi[:, None]).T @ diff
-        tr1 = float(np.trace(C))
+        ev, evec = np.linalg.eigh(C)
+        tr1 = float(np.sum(ev))
         if tr1 <= 1e-30:
             continue
-        tr2 = float(np.sum(C * C))
-        u_raw = float(d) * tr2 / (tr1 * tr1) - 1.0
-        p = (wi * np.einsum("ij,ij->i", diff, diff)) / tr1
+        tr2 = float(np.sum(ev * ev))
+        r2 = np.einsum("ij,ij->i", diff, diff)
+        p = (wi * r2) / tr1
         sp2 = float(np.dot(p, p))
         sp4 = float(np.sum((p * p) ** 2))
         e_u = dm1 * sp2 / max(1.0 - float(w2_sum[i]), 0.5)
-        sd_u = float(np.sqrt(max(df_fac * max(sp2 * sp2 - sp4, 0.0), 0.0)))
-        ratios.append((u_raw - e_u - z_sig * sd_u) / u_orthant)
+        var_0 = df_fac * max(sp2 * sp2 - sp4, 0.0)
+        dcd = np.einsum("ij,ij->i", diff @ C, diff)
+        psi = (2.0 * float(d) / (tr1 * tr1)) * (dcd - (tr2 / tr1) * r2)
+        var_lin = float(np.sum((wi * psi) ** 2))
+        sd_u = float(np.sqrt(max(var_0 + var_lin, 1e-30)))
 
-    if len(ratios) < 4:
+        ev_eff = ev.copy()
+        lam1 = float(ev[-1])
+        if lam1 - float(ev[-2]) > 1e-12 * max(lam1, 1e-30):
+            vw = _otsu_within_variance(diff @ evec[:, -1], wi, lam1)
+            ev_eff[-1] = min(lam1, vw / max(gauss_within - float(w2_sum[i]), 0.5 * gauss_within))
+        tr1_e = float(np.sum(ev_eff))
+        tr2_e = float(np.sum(ev_eff * ev_eff))
+        u_eff = float(d) * tr2_e / max(tr1_e * tr1_e, 1e-30) - 1.0
+
+        ue = u_eff - e_u
+        u_exc.append(ue)
+        sd_vals.append(sd_u)
+        z_vals.append((ue - u_orthant) / sd_u)
+
+    m = len(z_vals)
+    if m < 4:
         return 0.0
-    return float(np.quantile(ratios, 0.90))
+    z_arr = np.asarray(z_vals, dtype=np.float64)
+    u_arr = np.asarray(u_exc, dtype=np.float64)
+    s_arr = np.asarray(sd_vals, dtype=np.float64)
+    ord_z = np.argsort(z_arr)[::-1]
+    z_bh = norm.isf(0.01 * np.arange(1, m + 1, dtype=np.float64) / float(m))
+    return float(np.max((u_arr[ord_z] - z_bh * s_arr[ord_z]) / u_orthant))
+
+
+def _read_rows_sparse_or_dense(X, idx: np.ndarray):
+    """Extract rows indexed by ``idx`` preserving sparsity for dense, scipy.sparse, and backed matrices."""
+    idx = np.asarray(idx, dtype=np.int64)
+    if hasattr(X, "read_rows"):
+        return X.read_rows(idx)
+    if sp.issparse(X):
+        return X.tocsr()[idx] if getattr(X, "format", None) != "csr" else X[idx]
+    if isinstance(X, np.ndarray):
+        return X[idx]
+    uniq_idx, u_inv = np.unique(idx, return_inverse=True)
+    blk = X[uniq_idx]
+    if sp.issparse(blk):
+        return blk.tocsr()[u_inv]
+    return np.asarray(blk)[u_inv]
+
+
+def _is_poisson_compositional_null(
+    X_sub: np.ndarray,
+    counts,
+    counts_idx: np.ndarray | None = None,
+    seed: int = 0,
+    max_cells: int = 1024,
+    col_chunk: int = 4096,
+) -> dict:
+    """
+    Test whether a non-static embedding ``X_sub`` is an unstabilized-normalization depth artifact
+    of a pure rank-1 Poisson/multinomial UMI count matrix ``C_ij ~ Poisson(L_i * p_g)`` (or
+    homogeneous binomial thinning thereof) in bounded ``O(max_cells * col_chunk)`` RAM:
+
+      1. Subsamples up to ``max_cells`` rows canonically via centered squared-norm ranks of
+         ``X_sub`` (row-permutation-, rotation-, and scale-invariant) and verifies exact integer
+         UMI counts via ``resolve_counts_matrix`` (raw integers or invertible normalized/log1p).
+      2. Streams the truncated Pearson residual matrix ``R_ij = (C_ij - mu_ij) / sqrt(max(mu_ij, 1))``
+         (``mu_ij = L_i * g_j / sum(L)``) in ``col_chunk`` gene blocks to accumulate its exact
+         ``n x n`` Gram matrix ``K_R = R R^T`` and exact Bandeira-van Handel inhomogeneous variance
+         profile edge ``sigma_row + sigma_col`` (with ``v_ij = min(mu_ij, 1)``) plus the 99%
+         Tracy-Widom TW1 finite-sample fluctuation bound.
+      3. When ``sigma_1(R)`` lies inside the Poisson bulk, confirms that ``X_sub`` is genuinely
+         coupled to ``counts`` (not an independent modality) via the exact depth-residualized
+         Haar O(n - p) RV trace z-test between ``X_r = (I - P_L) X_s`` and ``K_Rr = (I - P_L) K_R (I - P_L)``
+         (where ``P_L`` projects onto the cubic polynomial span of ``log(L)``), and confirms that
+         ``X_r`` itself carries no independent non-static manifold structure.
+    """
+    n_sub = int(X_sub.shape[0])
+    if n_sub < 16 or counts is None:
+        return {"is_null": False}
+    n_cols_c = counts.n_cols if isinstance(counts, _ResolvedCounts) else counts.shape[1]
+    if n_cols_c < 4:
+        return {"is_null": False}
+    row_idx = np.arange(n_sub, dtype=np.int64) if counts_idx is None else np.asarray(counts_idx, dtype=np.int64)
+    if n_sub > max_cells:
+        loc = _canonical_norm_subsample(X_sub, None, max_rows=max_cells)
+        Xs = np.asarray(X_sub[loc], dtype=np.float64)
+        c_idx = row_idx[loc]
+    else:
+        Xs = np.asarray(X_sub, dtype=np.float64)
+        c_idx = row_idx
+
+    if isinstance(counts, _ResolvedCounts):
+        if not counts.is_usable:
+            return {"is_null": False, "count_mode": counts.mode}
+        Cs = _read_rows_sparse_or_dense(counts.counts, c_idx)
+    else:
+        Cs_raw = _read_rows_sparse_or_dense(counts, c_idx)
+        res_c = resolve_counts_matrix(Cs_raw, warn=True)
+        if not res_c.is_usable:
+            return {"is_null": False, "count_mode": res_c.mode}
+        Cs = (
+            res_c.counts.read_rows(slice(None))
+            if hasattr(res_c.counts, "read_rows")
+            else res_c.counts
+        )
+    is_sp = sp.issparse(Cs)
+    if is_sp:
+        Cs.sum_duplicates()
+    vals = None if is_sp else np.asarray(Cs, dtype=np.float64)
+    L = np.asarray(Cs.astype(np.float64, copy=False).sum(axis=1)).ravel() if is_sp else vals.sum(axis=1)
+    keep_r = L > 0.0
+    if int(np.count_nonzero(keep_r)) < 16:
+        return {"is_null": False}
+    if not np.all(keep_r):
+        Cs = Cs[keep_r] if is_sp else vals[keep_r]
+        Xs = Xs[keep_r]
+        L = L[keep_r]
+    elif not is_sp:
+        Cs = vals
+    gsum = np.asarray(_sparse_col_sum_f64(Cs, Cs.shape[1])).ravel() if is_sp else Cs.sum(axis=0)
+    nz_cols = np.where(gsum > 0.0)[0]
+    if nz_cols.size < 4:
+        return {"is_null": False}
+    Cs = Cs[:, nz_cols].tocsc() if is_sp else Cs[:, nz_cols]
+    gsum = gsum[nz_cols]
+
+    n = int(len(L))
+    g_nz = int(len(gsum))
+    tot = float(np.sum(L))
+    if tot <= 0.0:
+        return {"is_null": False}
+
+    K_R = np.zeros((n, n), dtype=np.float64)
+    row_vsum = np.zeros(n, dtype=np.float64)
+    col_vmax = 0.0
+    for j0 in range(0, g_nz, col_chunk):
+        j1 = min(g_nz, j0 + col_chunk)
+        mu_b = np.outer(L, gsum[j0:j1]) / tot
+        vb = np.minimum(mu_b, 1.0)
+        row_vsum += vb.sum(axis=1)
+        cm = float(np.max(vb.sum(axis=0)))
+        if cm > col_vmax:
+            col_vmax = cm
+        cb = Cs[:, j0:j1].toarray().astype(np.float64, copy=False) if is_sp else np.asarray(Cs[:, j0:j1], dtype=np.float64)
+        rb = (cb - mu_b) / np.sqrt(np.maximum(mu_b, 1.0))
+        K_R += rb @ rb.T
+    K_R = 0.5 * (K_R + K_R.T)
+
+    sv1 = float(np.sqrt(max(float(eigh(K_R, eigvals_only=True)[-1]), 0.0)))
+    sr = float(np.sqrt(max(float(np.max(row_vsum)), 1e-12)))
+    sc = float(np.sqrt(max(col_vmax, 1e-12)))
+    mp_var = sr + sc
+    sig_tw = mp_var * ((1.0 / sr + 1.0 / sc) ** (1.0 / 3.0))
+    mp_hi = float(np.sqrt(mp_var * mp_var + 2.0234 * sig_tw))
+    mp_ratio = sv1 / max(mp_hi, 1e-12)
+    if sv1 > mp_hi:
+        return {"is_null": False, "poisson_mp_ratio": mp_ratio}
+
+    log_l = np.log(L)
+    std_l = float(np.std(log_l))
+    if std_l > 1e-12:
+        lz = (log_l - float(np.mean(log_l))) / std_l
+        basis = np.column_stack([np.ones(n, dtype=np.float64), lz, lz * lz, lz * lz * lz])
+        q_b, r_b = np.linalg.qr(basis, mode="reduced")
+        diag_r = np.abs(np.diag(r_b))
+        q_b = q_b[:, diag_r > 1e-10 * max(float(diag_r[0]), 1e-30)]
+    else:
+        q_b = np.full((n, 1), 1.0 / np.sqrt(float(n)), dtype=np.float64)
+
+    Xr = Xs - q_b @ (q_b.T @ Xs)
+    kq = K_R @ q_b
+    qtkq = q_b.T @ kq
+    K_Rr = K_R - kq @ q_b.T - q_b @ kq.T + q_b @ qtkq @ q_b.T
+    m_dof = float(n - int(q_b.shape[1]))
+    if m_dof < 4.0:
+        return {"is_null": False, "poisson_mp_ratio": mp_ratio}
+    K_X = Xr @ Xr.T
+    tr_x = float(np.trace(K_X))
+    tr_r = float(np.trace(K_Rr))
+    vx = max(float(np.sum(K_X * K_X)) - (tr_x * tr_x) / m_dof, 0.0)
+    vr = max(float(np.sum(K_Rr * K_Rr)) - (tr_r * tr_r) / m_dof, 0.0)
+    if vx <= 1e-30 or vr <= 1e-30:
+        return {"is_null": False, "poisson_mp_ratio": mp_ratio}
+
+    # Exact Weingarten / Haar O(n - p) moments of tr(K_X K_Rr) inside the depth-orthogonal subspace
+    s_obs = float(np.sum(K_X * K_Rr))
+    e_s = (tr_x * tr_r) / m_dof
+    var_s = (2.0 / ((m_dof - 1.0) * (m_dof + 2.0))) * vx * vr
+    z_rv = (s_obs - e_s) / float(np.sqrt(max(var_s, 1e-30)))
+    if z_rv <= float(norm.isf(0.001)):
+        return {"is_null": False, "poisson_mp_ratio": mp_ratio, "counts_coupling_z": z_rv}
+
+    st_res = test_component_static_null(
+        Xr, {"M_c": max(n, 16), "force_mp_static": False}, seed=seed,
+    )
+    return {
+        "is_null": bool(st_res["is_static"]),
+        "poisson_mp_ratio": mp_ratio,
+        "counts_coupling_z": z_rv,
+    }
 
 
 def test_component_static_null(
@@ -1657,6 +2182,8 @@ def test_component_static_null(
     has_significant_h1: bool = False,
     has_significant_flux: bool = False,
     seed: int = 0,
+    counts=None,
+    counts_idx: np.ndarray | None = None,
 ) -> dict:
     """
     Unified universal static-null abstention test combining:
@@ -1684,8 +2211,12 @@ def test_component_static_null(
     if N_c > 16384:
         sub_idx = _canonical_norm_subsample(X_orig_c, None, max_rows=16384)
         X_sub = _read_rows_dense(X_orig_c, sub_idx, dtype=np.float64)
+        c_sub_idx = None if counts_idx is None else np.asarray(counts_idx, dtype=np.int64)[sub_idx]
+        if counts is not None and counts_idx is None:
+            c_sub_idx = sub_idx
     else:
         X_sub = _read_rows_dense(X_orig_c, slice(0, N_c), dtype=np.float64)
+        c_sub_idx = counts_idx
 
     gd_c = gavish_donoho_denoise(X_sub, max_rows=X_sub.shape[0], seed=seed, device="cpu")
     r_gd = gd_c.get("r_subspace", gd_c["r_gd"])
@@ -1735,33 +2266,103 @@ def test_component_static_null(
     # Exact Schwarz BIC with dof_bic degrees of freedom
     delta_bic = (t_jb + t_rad + t_sph4) - float(dof_bic) * float(np.log(max(n_obs, 2.0)))
 
-    sph_y = _local_sphericity_ratio(Y_sig) if (delta_bic <= 0.0 and r_eff >= 2) else 0.0
-    if delta_bic <= 0.0 and sph_y <= 1.0:
+    sph_y: float | None = _local_sphericity_ratio(Y_sig) if (delta_bic <= 0.0 and r_eff >= 2) else None
+    if delta_bic <= 0.0 and (sph_y is None or sph_y <= 1.0):
         return {
             "is_static": True, "reason": "gaussian_null_bic",
             "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
-            "local_sphericity_ratio": round(float(sph_y), 4),
+            "local_sphericity_ratio": round(float(0.0 if sph_y is None else sph_y), 4),
         }
 
-    V_extra = gd_c.get("V_extra")
-    U_loc = U_sig[:, keep]
-    if V_extra is not None and V_extra.shape[1] > 0:
-        U_loc = np.hstack([U_loc, Xc @ V_extra])
+    # Robustify the unwhitened subspace and local scatter against heavy-tailed spikes (e.g.
+    # Pearson residuals) via finite-fourth-moment (nu >= 4) Satterthwaite Student-t ECME.
+    # Returns None (reusing gd_c unchanged with zero extra SVD) in the Gaussian limit nu -> inf.
+    w_loc: np.ndarray | None = None
+    t_fit = _fit_student_t_precision_weights(X_sub, gd_c["mean"], gd_c["s"])
+    if t_fit is not None:
+        mu_t, w_loc = t_fit
+        Xc_loc = X_sub - mu_t
+        X_wt = Xc_loc * np.sqrt(w_loc / float(np.mean(w_loc)))[:, None]
+        gd_loc = gavish_donoho_denoise(X_wt, max_rows=X_wt.shape[0], seed=seed, device="cpu")
+        if gd_loc.get("r_subspace", gd_loc["r_gd"]) == 0 or gd_loc["rms_scale"] <= 0.0:
+            return {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
+        U_sig_loc = Xc_loc @ gd_loc["V_r"]
+        U_loc = U_sig_loc
+        V_extra = gd_loc.get("V_extra")
+        if V_extra is not None and V_extra.shape[1] > 0:
+            U_loc = np.hstack([U_loc, Xc_loc @ V_extra])
         std_loc = np.std(U_loc, axis=0)
-        U_loc = U_loc[:, std_loc > 1e-10 * float(np.max(std_loc))]
+        U_loc = U_loc[:, std_loc > 1e-10 * (float(np.max(std_loc)) + 1e-12)]
+    else:
+        gd_loc = gd_c
+        V_extra = gd_c.get("V_extra")
+        U_loc = U_sig[:, keep]
+        if V_extra is not None and V_extra.shape[1] > 0:
+            U_loc = np.hstack([U_loc, Xc @ V_extra])
+            std_loc = np.std(U_loc, axis=0)
+            U_loc = U_loc[:, std_loc > 1e-10 * float(np.max(std_loc))]
 
-    sig_raw2 = float(max(gd_c.get("sigma_mp2", 0.0), 0.0)) * (float(gd_c.get("rms_scale", 0.0)) ** 2)
-    sph_u = _local_sphericity_ratio(U_loc, sigma_mp_raw2=sig_raw2) if U_loc.shape[1] >= 2 else np.inf
+    s_all = gd_loc.get("s")
+    s_top = float(s_all[0]) if (s_all is not None and len(s_all) > 0) else 0.0
+    r_nz = int(np.sum(s_all > 1e-12 * s_top)) if s_top > 0.0 else 0
+    has_mp_tail = (r_nz - int(gd_loc.get("r_gd", 0))) >= 3 and int(gd_loc.get("r_mp", 0)) > 0
+    sig_raw2 = (
+        float(max(gd_loc.get("sigma_mp2", 0.0), 0.0)) * (float(gd_loc.get("rms_scale", 0.0)) ** 2)
+        if has_mp_tail
+        else 0.0
+    )
+    # Cap local kernel weights at 1.0 (inliers with delta_i <= d_eff keep exact unit weight so
+    # the local kernel never creates a spurious density spike at mu, e.g. a star hub, while
+    # heavy-tailed outliers with delta_i > d_eff are smoothly downweighted by (nu+d)/(nu+delta)).
+    w_kern = None if w_loc is None else np.minimum(w_loc, 1.0)
+    sph_u = (
+        _local_sphericity_ratio(U_loc, sigma_mp_raw2=sig_raw2, sample_weight=w_kern)
+        if U_loc.shape[1] >= 2
+        else np.inf
+    )
     if sph_u <= 1.0:
-        return {
-            "is_static": True, "reason": "locally_isotropic_null",
-            "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
-            "local_sphericity_ratio": round(float(sph_u), 4),
-        }
+        # Retain whitened-subspace local anisotropy (affine-invariant detection of curved/branching
+        # tangent rotation). When Student-t ECME is active (heavy-tailed inputs such as Pearson
+        # residuals), whiten using the precision-weighted robust subspace and sample_weight=w_kern
+        # so heavy-tailed spikes cannot leak through sph_y.
+        if t_fit is not None and w_kern is not None:
+            sw_k = max(float(np.sum(w_kern)), 1e-30)
+            mu_yl = (w_kern @ U_sig_loc) / sw_k
+            d_yl = U_sig_loc - mu_yl
+            std_yl = np.sqrt(np.maximum((w_kern @ (d_yl * d_yl)) / sw_k, 0.0))
+            keep_yl = std_yl > 1e-10 * (float(np.max(std_yl)) + 1e-12)
+            sph_y_eval: float | None = (
+                _local_sphericity_ratio(d_yl[:, keep_yl] / std_yl[keep_yl], sample_weight=w_kern)
+                if int(np.count_nonzero(keep_yl)) >= 2
+                else None
+            )
+        else:
+            if sph_y is None and r_eff >= 2:
+                sph_y = _local_sphericity_ratio(Y_sig)
+            sph_y_eval = sph_y
+        if sph_y_eval is None or sph_y_eval <= 1.0:
+            sph_low = sph_u if sph_y_eval is None else max(sph_u, sph_y_eval)
+            return {
+                "is_static": True, "reason": "locally_isotropic_null",
+                "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
+                "local_sphericity_ratio": round(float(sph_low), 4),
+            }
+        sph_rep = max(sph_u, sph_y_eval)
+    else:
+        sph_rep = sph_u if (sph_y is None or not np.isfinite(sph_u)) else max(sph_u, sph_y)
+    if counts is not None:
+        p_null = _is_poisson_compositional_null(X_sub, counts, counts_idx=c_sub_idx, seed=seed)
+        if p_null.get("is_null", False):
+            return {
+                "is_static": True, "reason": "poisson_compositional_null",
+                "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
+                "local_sphericity_ratio": round(float(sph_rep), 4) if np.isfinite(sph_rep) else None,
+                "poisson_mp_ratio": round(float(p_null["poisson_mp_ratio"]), 4),
+            }
     return {
         "is_static": False, "reason": "structured_manifold",
         "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
-        "local_sphericity_ratio": round(float(sph_u), 4) if np.isfinite(sph_u) else None,
+        "local_sphericity_ratio": round(float(sph_rep), 4) if np.isfinite(sph_rep) else None,
     }
 
 

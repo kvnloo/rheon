@@ -6,8 +6,11 @@ from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 
+from .drivers import _DeclaredTotalCounts
 from .model import Rheon, _is_lazy_matrix
 from .geometry import nystrom_lift_streaming
+
+_OBS_TOTAL_COUNT_KEYS = ("total_counts", "n_counts", "nCount_RNA", "n_umi", "total_umis")
 
 
 def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray:
@@ -60,6 +63,7 @@ def embed_anndata(
     Reads representation `adata.obsm[use_rep]` (auto-computing standard Scanpy PCA if absent),
     fits Rheon, and stores outputs cleanly into:
       - `adata.obs['rheon_pseudotime']`
+      - `adata.obs['rheon_root_distance']` (when `root` is provided)
       - `adata.obs['rheon_cyclic_phase']`
       - `adata.obs['rheon_fate_entropy']`
       - `adata.obs['rheon_growth_rate']`
@@ -110,12 +114,29 @@ def embed_anndata(
         else:
             raise ValueError(f"root={root!r} not found in obs_names and root_cluster_key not provided.")
 
-    # Pass raw counts only when explicitly requested via counts_layer (never silently guessing from adata.X!)
+    # Prefer declared raw counts provenance: explicit counts_layer -> layers['counts'] -> raw.X
+    # -> adata.X paired with a declared obs total-count column (never silently sniffing undeclared adata.X).
     counts = None
+    counts_source = None
     if counts_layer is not None:
         if counts_layer not in ad.layers:
             raise ValueError(f"counts_layer={counts_layer!r} not found in adata.layers.")
         counts = ad.layers[counts_layer]
+        counts_source = f"layers[{counts_layer!r}]"
+    elif "counts" in ad.layers:
+        counts = ad.layers["counts"]
+        counts_source = "layers['counts']"
+    elif getattr(ad, "raw", None) is not None and ad.raw.X is not None and ad.raw.X.shape[0] == ad.n_obs:
+        counts = ad.raw.X
+        counts_source = "raw.X"
+    else:
+        for _ck in _OBS_TOTAL_COUNT_KEYS:
+            if _ck in ad.obs:
+                _vals = ad.obs[_ck].to_numpy()
+                if np.issubdtype(_vals.dtype, np.number):
+                    counts = _DeclaredTotalCounts(ad.X, np.asarray(_vals, dtype=np.float64), key=_ck)
+                    counts_source = f"X+obs[{_ck!r}]"
+                    break
 
     model = Rheon(device=device, random_state=random_state).fit(
         X,
@@ -130,6 +151,8 @@ def embed_anndata(
         return ad, model
 
     ad.obs["rheon_pseudotime"] = model.pseudotime_
+    if model.root_distance_ is not None:
+        ad.obs["rheon_root_distance"] = model.root_distance_
     ad.obs["rheon_cyclic_phase"] = model.cyclic_phase_
     ad.obs["rheon_fate_entropy"] = model.fate_entropy_
     ad.obs["rheon_growth_rate"] = model.growth_rate_
@@ -148,6 +171,8 @@ def embed_anndata(
         "terminals": model.terminals_,
         "branchpoints": model.branchpoints_,
         "branch_graph": model.branch_graph_,
+        "count_mode": model.count_mode_,
+        "counts_source": counts_source,
     }
     return ad, model
 

@@ -9,7 +9,10 @@ Separates true early fate-biasing switch genes at bifurcation saddles from both:
      (4 * q_k^+ * (1 - q_k^+))^2, which vanishes on committed terminal arms).
 """
 from __future__ import annotations
+from dataclasses import dataclass
+import math
 from typing import Optional, Sequence
+import warnings
 import numpy as np
 import scipy.sparse as sp
 from scipy.stats import t as student_t
@@ -155,83 +158,884 @@ def rank_driver_genes(
     return ranked
 
 
+# IEEE-754 rounding guard (2^4 = 16 ULPs): covers up to 4 faithfully rounded operations
+# (sum, divide, multiply, log1p/expm1) at both x_ig and x_min_i with a 2x factor.
+_IEEE_ROUND_ULPS = 16.0
+_EPS_F32 = float(np.finfo(np.float32).eps)
+_F32_MAX = float(np.finfo(np.float32).max)
+_F32_TINY = float(np.finfo(np.float32).tiny)
+_LOG_F64_MAX = float(np.log(np.finfo(np.float64).max))
+_SKIP_SUFFIX = (
+    "so molecule depth is unrecoverable; Poisson compositional depth-null abstention "
+    "and depth-unbiased UMI potency calibration are skipped. "
+    "Pass raw integer UMI counts (or exact unsubsetted normalize_total + log1p counts) for depth protection."
+)
+
+
+class _DeclaredTotalCounts:
+    """Internal wrapper pairing a matrix with a declared per-cell total count vector from AnnData.obs."""
+
+    def __init__(self, matrix, total_counts: np.ndarray, key: str = "total_counts"):
+        self.matrix = matrix
+        self.total_counts = np.asarray(total_counts, dtype=np.float64)
+        self.key = str(key)
+        self.shape = tuple(matrix.shape)
+        self.ndim = 2
+        self.dtype = getattr(matrix, "dtype", np.float64)
+
+    def to_memory(self):
+        return self
+
+
+class _RecoveredCountsView:
+    """Lazy O(N)-RAM view yielding exact recovered integer UMI counts without copying the matrix."""
+
+    def __init__(self, raw, is_log: bool, row_alpha: Optional[np.ndarray] = None):
+        self._raw = raw
+        self._is_log = bool(is_log)
+        self._row_alpha = row_alpha
+        self.shape = tuple(raw.shape)
+        self.ndim = 2
+        self.dtype = np.dtype(np.float64)
+
+    def to_memory(self):
+        return self
+
+    def _invert_sparse(self, indptr: np.ndarray, data: np.ndarray, alpha: Optional[np.ndarray]) -> np.ndarray:
+        if len(data) == 0:
+            return np.empty(0, dtype=np.float64)
+        d = np.asarray(data, dtype=np.float64)
+        u = np.expm1(d) if self._is_log else d
+        if alpha is None:
+            return np.rint(u)
+        ai = alpha[np.repeat(np.arange(len(indptr) - 1, dtype=np.int64), np.diff(indptr))]
+        return np.where(ai > 0.0, np.rint(u / np.where(ai > 0.0, ai, 1.0)), 0.0)
+
+    def _invert_dense(self, blk: np.ndarray, alpha: Optional[np.ndarray]) -> np.ndarray:
+        d = np.asarray(blk, dtype=np.float64)
+        u = np.expm1(d) if self._is_log else d
+        if alpha is None:
+            return np.rint(u)
+        ai = alpha[:, None]
+        return np.where(ai > 0.0, np.rint(u / np.where(ai > 0.0, ai, 1.0)), 0.0)
+
+    def read_rows(self, idx):
+        if isinstance(idx, slice):
+            blk = self._raw[idx]
+            alpha = None if self._row_alpha is None else self._row_alpha[idx]
+        else:
+            idx_arr = np.asarray(idx, dtype=np.int64)
+            alpha = None if self._row_alpha is None else self._row_alpha[idx_arr]
+            if sp.issparse(self._raw):
+                blk = self._raw.tocsr()[idx_arr] if getattr(self._raw, "format", None) != "csr" else self._raw[idx_arr]
+            elif isinstance(self._raw, np.ndarray):
+                blk = self._raw[idx_arr]
+            else:
+                uniq_idx, u_inv = np.unique(idx_arr, return_inverse=True)
+                raw_blk = self._raw[uniq_idx]
+                blk = raw_blk.tocsr()[u_inv] if sp.issparse(raw_blk) else np.asarray(raw_blk)[u_inv]
+        if sp.issparse(blk):
+            csr = blk.tocsr(copy=True)
+            if not getattr(csr, "has_canonical_format", True):
+                csr.sum_duplicates()
+            csr.data = self._invert_sparse(csr.indptr, csr.data, alpha)
+            return csr
+        return self._invert_dense(np.asarray(blk), alpha)
+
+
+@dataclass(frozen=True)
+class _ResolvedCounts:
+    """Result of exact, deterministic, permutation-invariant count provenance resolution."""
+
+    mode: str
+    counts: object
+    is_usable: bool
+    warning_msg: str
+    n_rows: int
+    n_cols: int
+
+
+def _iter_count_chunks(counts, chunk_size: int):
+    """
+    Yield streaming row blocks without full-matrix copies (zero-copy slices on canonical CSR).
+    Preserves original element dtypes and sums duplicate entries per chunk on non-canonical CSR.
+    """
+    if isinstance(counts, _RecoveredCountsView):
+        for is_sp, s0, s1, a, b, c in _iter_count_chunks(counts._raw, chunk_size):
+            alpha = None if counts._row_alpha is None else counts._row_alpha[s0:s1]
+            if is_sp:
+                yield True, s0, s1, a, b, counts._invert_sparse(a, c, alpha)
+            else:
+                yield False, s0, s1, counts._invert_dense(a, alpha), None, None
+        return
+
+    n_rows = counts.shape[0]
+    if sp.issparse(counts) and getattr(counts, "format", None) == "csr":
+        has_canon = bool(getattr(counts, "has_canonical_format", True))
+        indptr, indices, data = counts.indptr, counts.indices, counts.data
+        for s0 in range(0, n_rows, chunk_size):
+            s1 = min(n_rows, s0 + chunk_size)
+            if has_canon:
+                p0 = int(indptr[s0])
+                p1 = int(indptr[s1])
+                yield True, s0, s1, indptr[s0 : s1 + 1] - p0, indices[p0:p1], data[p0:p1]
+            else:
+                blk = counts[s0:s1].copy()
+                blk.sum_duplicates()
+                yield True, s0, s1, blk.indptr, blk.indices, blk.data
+    else:
+        for s0 in range(0, n_rows, chunk_size):
+            s1 = min(n_rows, s0 + chunk_size)
+            blk = counts[s0:s1]
+            if sp.issparse(blk):
+                X_csr = blk.tocsr()
+                if not getattr(X_csr, "has_canonical_format", True):
+                    X_csr.sum_duplicates()
+                yield True, s0, s1, X_csr.indptr, X_csr.indices, X_csr.data
+            else:
+                yield False, s0, s1, np.asarray(blk), None, None
+
+
+def _extract_pos_csr(is_sp: bool, a, c, n_b: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return strictly positive entries of a sparse or dense chunk as (indptr, row_ids, vals_f64)."""
+    if is_sp:
+        vals = np.asarray(c, dtype=np.float64)
+        row_lens = np.diff(a)
+        row_ids = np.repeat(np.arange(n_b, dtype=np.int64), row_lens)
+        pos = vals > 0.0
+        if np.all(pos):
+            return a, row_ids, vals
+        vals = vals[pos]
+        row_ids = row_ids[pos]
+        row_lens = np.bincount(row_ids, minlength=n_b)
+        indptr = np.empty(n_b + 1, dtype=np.int64)
+        indptr[0] = 0
+        np.cumsum(row_lens, out=indptr[1:])
+        return indptr, row_ids, vals
+    arr = np.asarray(a, dtype=np.float64)
+    pos = arr > 0.0
+    row_ids, _ = np.nonzero(pos)
+    row_ids = row_ids.astype(np.int64, copy=False)
+    vals = arr[pos]
+    row_lens = np.bincount(row_ids, minlength=n_b)
+    indptr = np.empty(n_b + 1, dtype=np.int64)
+    indptr[0] = 0
+    np.cumsum(row_lens, out=indptr[1:])
+    return indptr, row_ids, vals
+
+
+def _find_cmin_euclidean(
+    u_i: np.ndarray,
+    xd_i: np.ndarray,
+    u_min: float,
+    is_log: bool,
+    eps_row: float,
+    tol_rel: float,
+) -> Optional[tuple[float, np.ndarray, np.ndarray]]:
+    """
+    Recover the integer minimum nonzero count k = u_min / alpha_i for a row where k >= 2
+    via floating-point Euclidean GCD on consecutive distinct sorted values of u_i.
+    Because it acts solely on sorted unique entries of row i and terminates strictly at the
+    IEEE-754 distinguishability scale g_min = u_min * sqrt(eps_row), it is row- and
+    column-permutation invariant and self-stopping (centered remainder halves b each step).
+    """
+    u_uniq, u_idx = np.unique(u_i, return_index=True)
+    if len(u_uniq) < 2:
+        return None
+    x_uniq = xd_i[u_idx]
+    du = np.diff(u_uniq)
+    amp = (1.0 + x_uniq[1:]) if is_log else 1.0
+    du_tol = _IEEE_ROUND_ULPS * eps_row * u_uniq[1:] * amp
+    keep = du > du_tol
+    if not np.any(keep):
+        return None
+    du_pos = du[keep]
+    tol_pos = du_tol[keep]
+    order = np.argsort(du_pos)
+    g = float(du_pos[order[0]])
+    g_tol = float(tol_pos[order[0]])
+    k_max = max(2, int(round(1.0 / math.sqrt(eps_row))))
+    g_min = u_min / float(k_max)
+    u_min_tol = float(_IEEE_ROUND_ULPS * eps_row * u_min * ((1.0 + math.log1p(u_min)) if is_log else 1.0))
+
+    candidates = [(u_min, u_min_tol)] + [(float(du_pos[j]), float(tol_pos[j])) for j in order[1:]]
+    for val, vt in candidates:
+        a, ta = val, vt
+        b, tb = g, g_tol
+        if b > a:
+            a, ta, b, tb = b, tb, a, ta
+        while b > max(tb, g_min):
+            ratio = a / b
+            if not math.isfinite(ratio) or ratio > float(k_max) * 1e6:
+                return None
+            q = round(ratio)
+            rem = abs(a - q * b)
+            tr = ta + abs(q) * tb
+            if rem <= tr:
+                a, ta = b, tb
+                break
+            a, ta, b, tb = b, tb, rem, tr
+        if b > tb and b < g_min:
+            return None
+        g, g_tol = a, ta
+        if g < g_min:
+            return None
+
+    k0_f = u_min / g
+    if not math.isfinite(k0_f) or k0_f < 1.5 or k0_f > float(k_max) + 1.0:
+        return None
+    k0 = int(round(k0_f))
+    for k in (k0, k0 - 1, k0 + 1):
+        if k < 2 or k > k_max:
+            continue
+        a_k = u_min / float(k)
+        with np.errstate(over="ignore", invalid="ignore"):
+            ch_i = np.rint(u_i / a_k)
+            if not np.all(np.isfinite(ch_i)):
+                continue
+            sc_i = a_k * ch_i
+            xrt_i = np.log1p(sc_i) if is_log else sc_i
+            rel_i = np.abs(xrt_i - xd_i) / xd_i
+        if np.all(np.isfinite(rel_i)) and float(np.max(rel_i)) <= tol_rel:
+            return a_k, ch_i, rel_i
+    return None
+
+
+def _frexp_const_check(sm: np.ndarray, se: np.ndarray, amp: Optional[np.ndarray], tol: float) -> bool:
+    """Check whether S_i = sm_i * 2**se_i is constant within relative tol (overflow- and cancellation-free)."""
+    se_min = int(np.min(se))
+    se_max = int(np.max(se))
+    if se_max - se_min > 1:
+        return False
+    s_sc = np.where(se == se_min, sm, 2.0 * sm)
+    s_med = float(np.median(s_sc))
+    if amp is None:
+        return bool(np.all(np.abs(s_sc - s_med) <= 4.0 * tol * s_med))
+    amp_med = float(np.median(amp))
+    return bool(np.all(np.abs(s_sc - s_med) <= tol * (amp + amp_med) * s_med))
+
+
+def _check_rescaled_pos(
+    indptr: np.ndarray,
+    row_ids: np.ndarray,
+    xd: np.ndarray,
+    u: np.ndarray,
+    is_log: bool,
+    tol_rel: float,
+    eps_dt: float,
+    is_f64: bool,
+    n_b: int,
+) -> tuple[bool, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], float, float]:
+    """
+    Verify whether every non-empty row satisfies x_ig = f(alpha_i * c_ig) for positive integers c_ig
+    (with f = log1p if is_log else identity) within relative IEEE-754 rounding tolerance tol_rel.
+    Resolves cells whose minimum nonzero count k_i >= 2 via Euclidean GCD on sorted differences.
+    Returns implied cell scale S_i = alpha_i * sum(c_hat_i) as exact frexp (mantissa, exponent).
+    """
+    starts = indptr[:-1]
+    nz_r = indptr[1:] > starts
+    alpha = np.zeros(n_b, dtype=np.float64)
+    s_mant = np.zeros(n_b, dtype=np.float64)
+    s_exp = np.zeros(n_b, dtype=np.int32)
+    amp = np.ones(n_b, dtype=np.float64)
+    if not np.any(nz_r):
+        return True, alpha, s_mant, s_exp, amp, 0.0, 0.0
+
+    u_min = np.zeros(n_b, dtype=np.float64)
+    u_min[nz_r] = np.minimum.reduceat(u, starts[nz_r])
+    if np.any(u_min[nz_r] <= 0.0) or not np.all(np.isfinite(u_min[nz_r])):
+        return False, None, None, None, None, np.inf, 0.0
+
+    alpha[:] = u_min
+    with np.errstate(over="ignore", invalid="ignore"):
+        r = u / u_min[row_ids]
+        if not np.all(np.isfinite(r)):
+            return False, None, None, None, None, np.inf, 0.0
+        c_hat = np.rint(r)
+        scaled = u_min[row_ids] * c_hat
+        x_rt = np.log1p(scaled) if is_log else scaled
+        rel = np.abs(x_rt - xd) / xd
+
+    bad = (~np.isfinite(rel)) | (rel > tol_rel)
+    if np.any(bad):
+        for ri in np.unique(row_ids[bad]):
+            p0, p1 = int(indptr[ri]), int(indptr[ri + 1])
+            xd_i = xd[p0:p1]
+            u_i = u[p0:p1]
+            eps_row = eps_dt
+            if is_f64 and float(np.max(xd_i)) <= _F32_MAX and float(np.min(xd_i)) >= _F32_TINY:
+                with np.errstate(over="ignore", under="ignore"):
+                    if np.all(xd_i == xd_i.astype(np.float32)):
+                        eps_row = _EPS_F32
+            found = _find_cmin_euclidean(u_i, xd_i, float(u_min[ri]), is_log, eps_row, tol_rel)
+            if found is None:
+                return False, None, None, None, None, np.inf, 0.0
+            a_k, ch_i, rel_i = found
+            alpha[ri] = a_k
+            c_hat[p0:p1] = ch_i
+            rel[p0:p1] = rel_i
+
+    l_hat = np.zeros(n_b, dtype=np.float64)
+    l_hat[nz_r] = np.add.reduceat(c_hat, starts[nz_r])
+    ma, ea = np.frexp(alpha[nz_r])
+    ml, el = np.frexp(l_hat[nz_r])
+    pm, pe = np.frexp(ma * ml)
+    s_mant[nz_r] = pm
+    s_exp[nz_r] = (ea + el + pe).astype(np.int32)
+    if is_log:
+        um_nz = u_min[nz_r]
+        amp[nz_r] = 1.0 + np.where(um_nz > 1e-12, np.log1p(um_nz) * (1.0 + um_nz) / um_nz, 1.0)
+    else:
+        amp[nz_r] = 2.0
+    return True, alpha, s_mant, s_exp, amp, float(np.max(rel)), float(np.max(c_hat))
+
+
+def _resolve_with_obs_totals(
+    matrix,
+    l_obs: np.ndarray,
+    is_log: bool,
+    chunk_size: int,
+) -> Optional[tuple[_RecoveredCountsView, float]]:
+    """Verify exact recovery c_ig = rint(L_obs_i * u_ig / sum_g u_ig) against declared integer cell totals."""
+    n_rows = int(matrix.shape[0])
+    if l_obs.shape != (n_rows,) or not np.all(np.isfinite(l_obs)):
+        return None
+    if float(np.min(l_obs)) < 0.0 or not np.all(l_obs == np.rint(l_obs)) or float(np.max(l_obs)) <= 1.0:
+        return None
+
+    alpha = np.zeros(n_rows, dtype=np.float64)
+    orig_dtype = getattr(matrix, "dtype", None)
+    is_f64 = orig_dtype == np.float64
+    f32_exact = is_f64
+    max_norm_rel = 0.0
+    max_c = 0.0
+    eps_probe = _EPS_F32 if is_f64 else float(np.finfo(orig_dtype).eps) if (
+        orig_dtype is not None and np.issubdtype(orig_dtype, np.floating)
+    ) else _EPS_F32
+
+    for is_sp, s0, s1, a, _, c in _iter_count_chunks(matrix, chunk_size):
+        n_b = s1 - s0
+        raw_vals = c if is_sp else a
+        if orig_dtype is None:
+            orig_dtype = raw_vals.dtype
+            if not np.issubdtype(orig_dtype, np.floating):
+                return None
+            is_f64 = orig_dtype == np.float64
+            f32_exact = is_f64
+            eps_probe = _EPS_F32 if is_f64 else float(np.finfo(orig_dtype).eps)
+        if not np.issubdtype(raw_vals.dtype, np.floating):
+            return None
+        if raw_vals.size == 0:
+            if np.any(l_obs[s0:s1] > 0.0):
+                return None
+            continue
+        vf = np.asarray(raw_vals, dtype=np.float64)
+        if not np.all(np.isfinite(vf)) or float(np.min(vf)) < 0.0:
+            return None
+        if is_log and float(np.max(vf)) >= _LOG_F64_MAX:
+            return None
+        indptr, row_ids, xd = _extract_pos_csr(is_sp, a, c, n_b)
+        starts = indptr[:-1]
+        nz_r = indptr[1:] > starts
+        lb = l_obs[s0:s1]
+        if not np.array_equal(nz_r, lb > 0.0):
+            return None
+        if xd.size == 0:
+            continue
+        if f32_exact:
+            if float(np.max(xd)) <= _F32_MAX and float(np.min(xd)) >= _F32_TINY:
+                with np.errstate(over="ignore", under="ignore"):
+                    if not np.all(xd == xd.astype(np.float32)):
+                        f32_exact = False
+                        eps_probe = float(np.finfo(np.float64).eps)
+            else:
+                f32_exact = False
+                eps_probe = float(np.finfo(np.float64).eps)
+        u = np.expm1(xd) if is_log else xd
+        u_sum = np.zeros(n_b, dtype=np.float64)
+        u_sum[nz_r] = np.add.reduceat(u, starts[nz_r])
+        ab = np.zeros(n_b, dtype=np.float64)
+        ab[nz_r] = u_sum[nz_r] / lb[nz_r]
+        if np.any(ab[nz_r] <= 0.0) or not np.all(np.isfinite(ab[nz_r])):
+            return None
+        with np.errstate(over="ignore", invalid="ignore"):
+            c_hat = np.rint(u / ab[row_ids])
+            if not np.all(np.isfinite(c_hat)) or np.any(c_hat < 1.0):
+                return None
+            sc = ab[row_ids] * c_hat
+            x_rt = np.log1p(sc) if is_log else sc
+            rel = np.abs(x_rt - xd) / xd
+        if is_log:
+            x_max_r = np.zeros(n_b, dtype=np.float64)
+            x_max_r[nz_r] = np.maximum.reduceat(xd, starts[nz_r])
+            amp_e = 1.0 + x_max_r[row_ids]
+        else:
+            amp_e = 2.0
+        norm_rel = rel / amp_e
+        if not np.all(np.isfinite(norm_rel)):
+            return None
+        mr = float(np.max(norm_rel))
+        if mr > _IEEE_ROUND_ULPS * eps_probe:
+            return None
+        if mr > max_norm_rel:
+            max_norm_rel = mr
+        l_hat = np.zeros(n_b, dtype=np.float64)
+        l_hat[nz_r] = np.add.reduceat(c_hat, starts[nz_r])
+        if not np.array_equal(l_hat[nz_r], lb[nz_r]):
+            return None
+        mc = float(np.max(c_hat))
+        if mc > max_c:
+            max_c = mc
+        alpha[s0:s1] = ab
+
+    if orig_dtype is None:
+        return None
+    eff_eps = _EPS_F32 if (is_f64 and f32_exact) else float(np.finfo(orig_dtype).eps)
+    if max_norm_rel > _IEEE_ROUND_ULPS * eff_eps or max_c <= 1.0:
+        return None
+    return _RecoveredCountsView(matrix, is_log=is_log, row_alpha=alpha), max_c
+
+
+def _emit_counts_warning(res: _ResolvedCounts, warn: bool) -> _ResolvedCounts:
+    if warn and res.warning_msg:
+        warnings.warn(res.warning_msg, UserWarning, stacklevel=3)
+    return res
+
+
+def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) -> _ResolvedCounts:
+    """
+    Resolve a supplied counts matrix strictly without silent heuristic value-sniffing.
+
+    Streaming O(nnz) single pass across all rows (exact row- and column-permutation invariant):
+      - Declared AnnData.obs total counts (when passed via _DeclaredTotalCounts) are verified
+        by exact round-trip reconstruction before falling back to self-contained resolution.
+      - Exact non-negative integers with max > 1 -> mode ``"raw_int"``.
+      - Exact log1p(c), log1p(S * c / L_i), or S * c / L_i (constant S across all non-empty cells,
+        verified within 16 * eps_mach of dtype precision, supporting float32/float64 and float32
+        upcast to float64) -> lazy ``_RecoveredCountsView`` recovering exact integer counts.
+      - Binary {0, 1} (or exact rescaling/log1p thereof, max recovered count == 1) -> ``"binary_01"``
+        with an explicit UserWarning (not usable).
+      - All other matrices (negative, non-finite, z-scored, arbitrary fractional, subsetted/perturbed)
+        -> ``"unrecoverable"`` with an explicit UserWarning naming the reason (not usable).
+    """
+    if counts is None:
+        return _ResolvedCounts("none", None, False, "", 0, 0)
+    if isinstance(counts, _ResolvedCounts):
+        return counts
+    if isinstance(counts, _DeclaredTotalCounts):
+        n_rows, n_cols = int(counts.shape[0]), int(counts.shape[1])
+        base = resolve_counts_matrix(counts.matrix, chunk_size=chunk_size, warn=False)
+        if base.mode in ("raw_int", "empty", "inverted_log1p"):
+            return base
+        for is_log in (True, False):
+            rec = _resolve_with_obs_totals(counts.matrix, counts.total_counts, is_log=is_log, chunk_size=chunk_size)
+            if rec is not None:
+                view, _ = rec
+                return _ResolvedCounts("inverted_obs_total", view, True, "", n_rows, n_cols)
+        if base.is_usable:
+            return base
+        msg = f"{base.warning_msg} (Declared obs[{counts.key!r}] could not verify exact integer count reconstruction.)"
+        return _emit_counts_warning(_ResolvedCounts(base.mode, None, False, msg, n_rows, n_cols), warn)
+
+    n_rows, n_cols = int(counts.shape[0]), int(counts.shape[1])
+    if n_rows == 0 or n_cols == 0:
+        return _ResolvedCounts("empty", None, False, "", n_rows, n_cols)
+
+    orig_dtype = getattr(counts, "dtype", None)
+    if orig_dtype is not None:
+        orig_dtype = np.dtype(orig_dtype)
+    if orig_dtype is not None and np.issubdtype(orig_dtype, np.complexfloating):
+        msg = f"counts has complex dtype {orig_dtype}, {_SKIP_SUFFIX}"
+        return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+
+    # Fast path for integer and boolean dtypes (no floating-point inversion possible)
+    if orig_dtype is not None and (np.issubdtype(orig_dtype, np.integer) or orig_dtype == np.bool_):
+        is_unsigned = orig_dtype == np.bool_ or np.issubdtype(orig_dtype, np.unsignedinteger)
+        has_neg = False
+        has_pos = False
+        max_gt1 = False
+        for is_sp, _, _, a, _, c in _iter_count_chunks(counts, chunk_size):
+            vals = c if is_sp else a
+            if vals.size == 0:
+                continue
+            if not is_unsigned and int(np.min(vals)) < 0:
+                has_neg = True
+                break
+            mv = int(np.max(vals))
+            if mv > 0:
+                has_pos = True
+            if mv > 1:
+                max_gt1 = True
+        if has_neg:
+            msg = f"counts contains negative values, {_SKIP_SUFFIX}"
+            return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+        if not has_pos:
+            return _ResolvedCounts("empty", None, False, "", n_rows, n_cols)
+        if not max_gt1:
+            msg = f"counts contains only binary {{0, 1}} presence/absence values, {_SKIP_SUFFIX}"
+            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, msg, n_rows, n_cols), warn)
+        return _ResolvedCounts("raw_int", counts, True, "", n_rows, n_cols)
+
+    # Floating-point single-pass exact verification
+    eps_dt = float(np.finfo(orig_dtype).eps) if (orig_dtype is not None and np.issubdtype(orig_dtype, np.floating)) else float(np.finfo(np.float64).eps)
+    is_f64 = orig_dtype is None or orig_dtype == np.float64
+    f32_exact = is_f64
+    eps_probe = _EPS_F32 if is_f64 else eps_dt
+
+    has_nonfinite = False
+    has_negative = False
+    n_pos = 0
+    max_val = 0.0
+    min_val = np.inf
+    nz_rows = np.zeros(n_rows, dtype=bool)
+
+    cand_int = True
+    cand_log1p = True
+    max_rel_l1p = 0.0
+    max_c_l1p = 0.0
+
+    cand_nl1p = True
+    alpha_nl1p: Optional[np.ndarray] = None
+    sm_nl1p: Optional[np.ndarray] = None
+    se_nl1p: Optional[np.ndarray] = None
+    amp_nl1p: Optional[np.ndarray] = None
+    se_lo_nl1p: Optional[int] = None
+    se_hi_nl1p: Optional[int] = None
+    max_rel_nl1p = 0.0
+    max_c_nl1p = 0.0
+
+    cand_norm = True
+    alpha_norm: Optional[np.ndarray] = None
+    sm_norm: Optional[np.ndarray] = None
+    se_norm: Optional[np.ndarray] = None
+    se_lo_norm: Optional[int] = None
+    se_hi_norm: Optional[int] = None
+    max_rel_norm = 0.0
+    max_c_norm = 0.0
+
+    for is_sp, s0, s1, a, _, c in _iter_count_chunks(counts, chunk_size):
+        n_b = s1 - s0
+        raw_vals = c if is_sp else a
+        if raw_vals.size == 0:
+            continue
+        if np.iscomplexobj(raw_vals):
+            msg = f"counts has complex values, {_SKIP_SUFFIX}"
+            return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+        if orig_dtype is None:
+            orig_dtype = np.dtype(raw_vals.dtype)
+            if np.issubdtype(orig_dtype, np.floating):
+                eps_dt = float(np.finfo(orig_dtype).eps)
+                is_f64 = orig_dtype == np.float64
+                f32_exact = is_f64
+                eps_probe = _EPS_F32 if is_f64 else eps_dt
+            else:
+                cand_log1p = cand_nl1p = cand_norm = False
+
+        vf = np.asarray(raw_vals, dtype=np.float64)
+        if not np.all(np.isfinite(vf)):
+            has_nonfinite = True
+            cand_int = cand_log1p = cand_nl1p = cand_norm = False
+            continue
+        if float(np.min(vf)) < 0.0:
+            has_negative = True
+            cand_int = cand_log1p = cand_nl1p = cand_norm = False
+            continue
+        if not (cand_int or cand_log1p or cand_nl1p or cand_norm):
+            continue
+
+        indptr, row_ids, xd = _extract_pos_csr(is_sp, a, c, n_b)
+        if xd.size == 0:
+            continue
+        n_pos += int(xd.size)
+        nz_b = indptr[1:] > indptr[:-1]
+        nz_rows[s0:s1] = nz_b
+        mv = float(np.max(xd))
+        mn = float(np.min(xd))
+        if mv > max_val:
+            max_val = mv
+        if mn < min_val:
+            min_val = mn
+
+        if cand_int and (mv >= (1.0 / eps_dt) or not np.all(xd == np.rint(xd))):
+            cand_int = False
+
+        if f32_exact and (cand_log1p or cand_nl1p or cand_norm):
+            if mv <= _F32_MAX and mn >= _F32_TINY:
+                with np.errstate(over="ignore", under="ignore"):
+                    if not np.all(xd == xd.astype(np.float32)):
+                        f32_exact = False
+                        eps_probe = eps_dt
+            else:
+                f32_exact = False
+                eps_probe = eps_dt
+
+        tol_probe = _IEEE_ROUND_ULPS * eps_probe
+        if (cand_log1p or cand_nl1p) and mv >= _LOG_F64_MAX:
+            cand_log1p = cand_nl1p = False
+            alpha_nl1p = sm_nl1p = se_nl1p = amp_nl1p = None
+
+        if cand_log1p and mv >= -math.log(eps_probe):
+            cand_log1p = False
+        u_exp = np.expm1(xd) if (cand_log1p or cand_nl1p) else None
+        if cand_log1p and u_exp is not None:
+            ch_l1p = np.rint(u_exp)
+            if np.any(ch_l1p < 1.0):
+                cand_log1p = False
+            else:
+                rel_l1p = np.abs(np.log1p(ch_l1p) - xd) / xd
+                mr = float(np.max(rel_l1p))
+                if not np.isfinite(mr) or mr > tol_probe:
+                    cand_log1p = False
+                else:
+                    if mr > max_rel_l1p:
+                        max_rel_l1p = mr
+                    mc = float(np.max(ch_l1p))
+                    if mc > max_c_l1p:
+                        max_c_l1p = mc
+
+        if cand_nl1p and u_exp is not None:
+            ok, ab, smb, seb, ampb, mr, mc = _check_rescaled_pos(indptr, row_ids, xd, u_exp, True, tol_probe, eps_dt, is_f64, n_b)
+            if ok:
+                se_nz = seb[nz_b]
+                c_lo, c_hi = int(np.min(se_nz)), int(np.max(se_nz))
+                se_lo_nl1p = c_lo if se_lo_nl1p is None else min(se_lo_nl1p, c_lo)
+                se_hi_nl1p = c_hi if se_hi_nl1p is None else max(se_hi_nl1p, c_hi)
+                if (se_hi_nl1p - se_lo_nl1p) > 1 or not _frexp_const_check(smb[nz_b], se_nz, ampb[nz_b], 2.0 * tol_probe):
+                    ok = False
+            if ok:
+                if alpha_nl1p is None:
+                    alpha_nl1p = np.zeros(n_rows, dtype=np.float64)
+                    sm_nl1p = np.zeros(n_rows, dtype=np.float64)
+                    se_nl1p = np.zeros(n_rows, dtype=np.int32)
+                    amp_nl1p = np.ones(n_rows, dtype=np.float64)
+                alpha_nl1p[s0:s1] = ab
+                sm_nl1p[s0:s1] = smb
+                se_nl1p[s0:s1] = seb
+                amp_nl1p[s0:s1] = ampb
+                max_rel_nl1p = max(max_rel_nl1p, mr)
+                max_c_nl1p = max(max_c_nl1p, mc)
+            else:
+                cand_nl1p = False
+                alpha_nl1p = sm_nl1p = se_nl1p = amp_nl1p = None
+
+        if cand_norm:
+            ok, ab, smb, seb, _, mr, mc = _check_rescaled_pos(indptr, row_ids, xd, xd, False, tol_probe, eps_dt, is_f64, n_b)
+            if ok:
+                se_nz = seb[nz_b]
+                c_lo, c_hi = int(np.min(se_nz)), int(np.max(se_nz))
+                se_lo_norm = c_lo if se_lo_norm is None else min(se_lo_norm, c_lo)
+                se_hi_norm = c_hi if se_hi_norm is None else max(se_hi_norm, c_hi)
+                if (se_hi_norm - se_lo_norm) > 1 or not _frexp_const_check(smb[nz_b], se_nz, None, 2.0 * tol_probe):
+                    ok = False
+            if ok:
+                if alpha_norm is None:
+                    alpha_norm = np.zeros(n_rows, dtype=np.float64)
+                    sm_norm = np.zeros(n_rows, dtype=np.float64)
+                    se_norm = np.zeros(n_rows, dtype=np.int32)
+                alpha_norm[s0:s1] = ab
+                sm_norm[s0:s1] = smb
+                se_norm[s0:s1] = seb
+                max_rel_norm = max(max_rel_norm, mr)
+                max_c_norm = max(max_c_norm, mc)
+            else:
+                cand_norm = False
+                alpha_norm = sm_norm = se_norm = None
+
+    if has_nonfinite:
+        msg = f"counts contains non-finite (NaN or Inf) values, {_SKIP_SUFFIX}"
+        return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+    if has_negative:
+        msg = f"counts contains negative values (e.g. scaled or z-scored expression), {_SKIP_SUFFIX}"
+        return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+    if n_pos == 0:
+        return _ResolvedCounts("empty", None, False, "", n_rows, n_cols)
+
+    bin_msg = (
+        f"counts contains only binary {{0, 1}} presence/absence values "
+        f"(or an exact rescaling/log1p thereof), {_SKIP_SUFFIX}"
+    )
+    if cand_int:
+        if max_val > 1.0:
+            return _ResolvedCounts("raw_int", counts, True, "", n_rows, n_cols)
+        return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols), warn)
+
+    eff_eps = _EPS_F32 if (is_f64 and f32_exact) else eps_dt
+    tol = _IEEE_ROUND_ULPS * eff_eps
+
+    if (
+        cand_log1p
+        and max_rel_l1p <= tol
+        and max_val < -math.log(eff_eps)
+        and (1.0 / (max(math.expm1(min_val), 1.0) * max(min_val, 1.0))) > 2.0 * tol
+    ):
+        if max_c_l1p > 1.0:
+            return _ResolvedCounts("inverted_log1p", _RecoveredCountsView(counts, is_log=True), True, "", n_rows, n_cols)
+        return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols), warn)
+
+    if cand_norm and alpha_norm is not None and sm_norm is not None and se_norm is not None and max_rel_norm <= tol:
+        if _frexp_const_check(sm_norm[nz_rows], se_norm[nz_rows], None, tol):
+            if max_c_norm > 1.0:
+                return _ResolvedCounts(
+                    "inverted_norm",
+                    _RecoveredCountsView(counts, is_log=False, row_alpha=alpha_norm),
+                    True,
+                    "",
+                    n_rows,
+                    n_cols,
+                )
+            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols), warn)
+
+    if cand_nl1p and alpha_nl1p is not None and sm_nl1p is not None and se_nl1p is not None and amp_nl1p is not None and max_rel_nl1p <= tol:
+        if _frexp_const_check(sm_nl1p[nz_rows], se_nl1p[nz_rows], amp_nl1p[nz_rows], tol):
+            if max_c_nl1p > 1.0:
+                return _ResolvedCounts(
+                    "inverted_norm_log1p",
+                    _RecoveredCountsView(counts, is_log=True, row_alpha=alpha_nl1p),
+                    True,
+                    "",
+                    n_rows,
+                    n_cols,
+                )
+            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols), warn)
+
+    msg = (
+        "counts contains non-integer values that are not an exact invertible normalize_total, "
+        f"log1p(normalize_total), or log1p(counts) transform of integer UMI counts, {_SKIP_SUFFIX}"
+    )
+    return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+
+
+def _csr_row_sums(indptr: np.ndarray, vals: np.ndarray, n_rows: int) -> np.ndarray:
+    """Compute exact per-row sums of a CSR slice via add.reduceat (handles empty rows safely)."""
+    out = np.zeros(n_rows, dtype=np.float64)
+    if len(vals) == 0:
+        return out
+    starts = indptr[:-1]
+    nz = indptr[1:] > starts
+    if np.any(nz):
+        out[nz] = np.add.reduceat(vals, starts[nz])
+    return out
+
+
+def _equal_collision_gene_weights(mean_p: np.ndarray) -> np.ndarray:
+    """
+    Self-consistent equal-Simpson-contribution Gaussian gene damping weights w_g in [0, 1].
+
+    Solves the fixed point w_g = exp(-N_{1/2}(q) * mean_p_g^2) with q_g proportional to w_g * mean_p_g,
+    where N_{1/2}(q) = (sum_g sqrt(q_g))^2 is the Hill diversity of order 1/2. At the natural scale
+    mean_p_g = 1 / sqrt(N_{1/2}), a single gene's squared collision term matches the entire background
+    1 / N_{1/2}: typical genes (mean_p_g ~ 1 / N_{1/2}) stay near w_g ~ 1, while extreme dominant
+    genes (e.g. MALAT1, HBB, MT-*) are smoothly attenuated to zero with no hard cutoffs.
+    """
+    w = np.ones_like(mean_p, dtype=np.float64)
+    for _ in range(64):
+        q = w * mean_p
+        qs = float(q.sum())
+        if qs <= 0.0:
+            break
+        inv_tau = float(np.sum(np.sqrt(q / qs)))
+        scaled = inv_tau * mean_p
+        with np.errstate(under="ignore"):
+            w_new = np.exp(-(scaled * scaled))
+        if float(np.max(np.abs(w_new - w))) <= 1e-12:
+            return w_new
+        w = w_new
+    return w
+
+
 def shannon_transcriptional_entropy(counts, chunk_size: int = 16384) -> np.ndarray:
     """
-    Streaming O(chunk) depth-unbiased transcriptional diversity (exact unbiased Renyi-2
-    collision entropy H_2(i) = -ln(sum_g c_ig (c_ig - 1) / (N_i (N_i - 1))) on UMI counts,
-    with seamless fallback to streaming plug-in Shannon entropy on fractional normalized matrices).
+    Streaming O(nnz), O(chunk + G)-RAM, depth-unbiased, outlier-gene-immune transcriptional diversity.
 
-    Eliminates both the O(1/N_i) sequencing-depth bias of plug-in Shannon entropy (Spearman
-    vs library size drops from +0.82 to ~0.00 on constant-profile Zipfian counts) and the
-    unchunked float64 sparse copy OOM wall on 1M-100M cells / backed AnnData.
+    Resolves exact integer UMI counts via ``resolve_counts_matrix`` (accepting raw integers or exact
+    algebraically invertible ``normalize_total``, ``log1p(normalize_total)``, or ``log1p(counts)``).
+    For binary ``{0, 1}`` or unrecoverable continuous matrices where molecule depth is lost, emits
+    an explicit ``UserWarning`` and returns ``NaN`` rather than silently switching to a depth-biased
+    plug-in estimator.
+
+    Uses two row-chunked passes on the exact integer counts:
+      1. Accumulates exact row/column-permutation-invariant corpus mean per-cell gene shares
+         mean_p_g = (1 / N_pos) sum_i c_ig / L_i, then solves the self-consistent
+         equal-Simpson-contribution weights w_g = exp(-N_{1/2}(q) mean_p_g^2).
+      2. Computes the exact unbiased weighted Gini-Simpson diversity
+         1 - sum_g w_g^2 c_ig (c_ig - 1) / ((sum_g w_g c_ig)^2 - sum_g w_g^2 c_ig) in [0, 1],
+         avoiding both the O(1 / L_i) sequencing-depth bias of plug-in Shannon entropy and the
+         Jensen bias of -ln(D_2).
     """
-    n_rows = counts.shape[0]
+    res = resolve_counts_matrix(counts, chunk_size=chunk_size, warn=True)
+    if not res.is_usable:
+        if res.mode in ("empty", "none"):
+            return np.zeros(res.n_rows, dtype=np.float64)
+        return np.full(res.n_rows, np.nan, dtype=np.float64)
+
+    c_use = res.counts
+    n_rows, n_cols = res.n_rows, res.n_cols
     out = np.zeros(n_rows, dtype=np.float64)
-    if n_rows == 0:
+    if n_rows == 0 or n_cols == 0:
         return out
 
-    # Probe chunks until non-zero entries are found to distinguish integer UMI counts from fractional data
-    is_umi_like = False
-    for p0 in range(0, min(n_rows, 4096), 256):
-        probe = counts[p0 : min(n_rows, p0 + 256)]
-        if sp.issparse(probe):
-            p_vals = np.asarray(probe.data, dtype=np.float64)
-        else:
-            p_vals = np.asarray(probe, dtype=np.float64).ravel()
-        pos_p = p_vals[p_vals > 0.0]
-        if len(pos_p) > 0:
-            is_umi_like = bool(
-                float(np.max(pos_p)) >= 2.0
-                and float(np.mean(np.abs(pos_p - np.round(pos_p)) < 1e-4)) > 0.95
-            )
-            break
-
-    for s0 in range(0, n_rows, chunk_size):
-        s1 = min(n_rows, s0 + chunk_size)
-        blk = counts[s0:s1]
-        if sp.issparse(blk):
-            X_csr = blk.tocsr()
-            if X_csr.nnz == 0:
+    # Pass 1: exact permutation-invariant corpus mean per-cell gene share
+    sum_p = np.zeros(n_cols, dtype=np.float64)
+    n_pos_rows = 0
+    for is_sp, s0, s1, a, b, c in _iter_count_chunks(c_use, chunk_size):
+        n_b = s1 - s0
+        if is_sp:
+            indptr, indices, data = a, b, c
+            if len(data) == 0:
                 continue
-            d = np.maximum(np.asarray(X_csr.data, dtype=np.float64), 0.0)
-            indptr = X_csr.indptr
-            if is_umi_like:
-                # Vectorized exact sum(c) and sum(c*(c-1)) per row via bincount (O(nnz_chunk) RAM)
-                nnz_row = np.diff(indptr)
-                if not np.any(nnz_row > 0):
-                    continue
-                loc_r = np.repeat(np.arange(s1 - s0, dtype=np.int32), nnz_row)
-                n_i = np.bincount(loc_r, weights=d, minlength=s1 - s0)
-                c2_i = np.bincount(loc_r, weights=d * np.maximum(d - 1.0, 0.0), minlength=s1 - s0)
-                den = n_i * (n_i - 1.0)
-                valid_u = (den > 0.0) & (c2_i > 0.0)
-                h_blk = np.zeros(s1 - s0, dtype=np.float64)
-                h_blk[valid_u] = -np.log(np.maximum(c2_i[valid_u] / den[valid_u], 1e-12))
-                # If all expressed genes in a cell have count 1 (c2_i == 0, n_i >= 2), diversity is ln(n_i)
-                all_one = (n_i >= 2.0) & (c2_i <= 0.0)
-                h_blk[all_one] = np.log(n_i[all_one])
-                out[s0:s1] = h_blk
-            else:
-                nnz_row = np.diff(indptr)
-                loc_r = np.repeat(np.arange(s1 - s0, dtype=np.int32), nnz_row)
-                rs = np.bincount(loc_r, weights=d, minlength=s1 - s0)
-                inv_rs = np.divide(1.0, rs, out=np.zeros_like(rs), where=rs > 0.0)
-                p_d = d * inv_rs[loc_r]
-                ent_d = np.where(p_d > 0.0, -p_d * np.log(np.maximum(p_d, 1e-30)), 0.0)
-                out[s0:s1] = np.bincount(loc_r, weights=ent_d, minlength=s1 - s0)
+            d = np.asarray(data, dtype=np.float64)
+            rs = _csr_row_sums(indptr, d, n_b)
+            pos_r = rs > 0.0
+            if not np.any(pos_r):
+                continue
+            n_pos_rows += int(np.count_nonzero(pos_r))
+            inv_rs = np.divide(1.0, rs, out=np.zeros_like(rs), where=pos_r)
+            sum_p += np.bincount(indices, weights=d * np.repeat(inv_rs, np.diff(indptr)), minlength=n_cols)
         else:
-            X_b = np.maximum(np.asarray(blk, dtype=np.float64), 0.0)
-            if is_umi_like:
-                n_i = X_b.sum(axis=1)
-                c2_i = np.sum(X_b * np.maximum(X_b - 1.0, 0.0), axis=1)
-                den = n_i * (n_i - 1.0)
-                valid_u = (den > 0.0) & (c2_i > 0.0)
-                h_blk = np.zeros(s1 - s0, dtype=np.float64)
-                h_blk[valid_u] = -np.log(np.maximum(c2_i[valid_u] / den[valid_u], 1e-12))
-                all_one = (n_i >= 2.0) & (c2_i <= 0.0)
-                h_blk[all_one] = np.log(n_i[all_one])
-                out[s0:s1] = h_blk
-            else:
-                P = X_b / np.maximum(X_b.sum(axis=1, keepdims=True), 1e-30)
-                out[s0:s1] = -np.sum(np.where(P > 0.0, P * np.log(np.maximum(P, 1e-30)), 0.0), axis=1)
+            X_b = np.asarray(a, dtype=np.float64)
+            rs = X_b.sum(axis=1)
+            pos_r = rs > 0.0
+            if not np.any(pos_r):
+                continue
+            n_pos_rows += int(np.count_nonzero(pos_r))
+            inv_rs = np.divide(1.0, rs, out=np.zeros_like(rs), where=pos_r)
+            sum_p += (X_b * inv_rs[:, None]).sum(axis=0)
+
+    if n_pos_rows == 0:
+        return out
+
+    w = _equal_collision_gene_weights(sum_p / float(n_pos_rows))
+    with np.errstate(under="ignore"):
+        w2 = w * w
+
+    # Pass 2: streaming exact unbiased weighted Gini-Simpson diversity
+    for is_sp, s0, s1, a, b, c in _iter_count_chunks(c_use, chunk_size):
+        n_b = s1 - s0
+        if is_sp:
+            indptr, indices, data = a, b, c
+            if len(data) == 0:
+                continue
+            d = np.asarray(data, dtype=np.float64)
+            with np.errstate(under="ignore"):
+                wd = w[indices] * d
+                sw = _csr_row_sums(indptr, wd, n_b)
+                w2d = w2[indices] * d
+                sw2 = _csr_row_sums(indptr, w2d, n_b)
+                num = _csr_row_sums(indptr, w2d * np.maximum(d - 1.0, 0.0), n_b)
+                den = sw * sw - sw2
+                valid = den > 0.0
+                if np.any(valid):
+                    out[s0:s1][valid] = np.clip(1.0 - num[valid] / den[valid], 0.0, 1.0)
+        else:
+            X_b = np.asarray(a, dtype=np.float64)
+            with np.errstate(under="ignore"):
+                wd = X_b * w[None, :]
+                sw = wd.sum(axis=1)
+                w2d = X_b * w2[None, :]
+                sw2 = w2d.sum(axis=1)
+                num = (w2d * np.maximum(X_b - 1.0, 0.0)).sum(axis=1)
+                den = sw * sw - sw2
+                valid = den > 0.0
+                if np.any(valid):
+                    out[s0:s1][valid] = np.clip(1.0 - num[valid] / den[valid], 0.0, 1.0)
     return out
