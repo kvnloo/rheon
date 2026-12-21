@@ -37,7 +37,7 @@ def test_embed_anndata_root_cluster_key_validation():
         X=np.zeros((n, 4), dtype=np.float32),
         obs=pd.DataFrame(
             {
-                "cluster": pd.Series(["stem"] * 20 + ["mid"] * 100 + [pd.NA] * (n - 120), dtype="string"),
+                "cluster": pd.array(["stem"] * 20 + ["mid"] * 100 + [pd.NA] * (n - 120), dtype="string"),
                 "leiden_int": int_clusters,
             },
             index=[f"cell_{i}" for i in range(n)],
@@ -55,7 +55,10 @@ def test_embed_anndata_root_cluster_key_validation():
     with pytest.raises(ValueError, match="nonexistent_cluster.*cluster"):
         embed_anndata(ad, root="nonexistent_cluster", root_cluster_key="cluster", embedding_key=None, device="cpu", random_state=0)
 
-    # Missing values in cluster column must not match literal "<NA>"
+    # Positive cluster match on nullable string column matches direct boolean mask fit, while "<NA>" matches 0 cells
+    _, m_stem = embed_anndata(ad, root="stem", root_cluster_key="cluster", embedding_key=None, device="cpu", random_state=0)
+    m_ref_stem = Rheon(device="cpu", random_state=0).fit(x_pca, root=(np.arange(n) < 20))
+    assert np.allclose(m_stem.root_distance_, m_ref_stem.root_distance_, equal_nan=True)
     with pytest.raises(ValueError, match="matched 0 cells"):
         embed_anndata(ad, root="<NA>", root_cluster_key="cluster", embedding_key=None, device="cpu", random_state=0)
 
@@ -78,14 +81,15 @@ def test_embed_anndata_duplicate_obs_names_root():
     _, _, x_pca = _make_trajectory_pca()
     n = x_pca.shape[0]
 
-    # Contiguous duplicates: pd.Index.get_loc returns a slice
-    names_contig = ["dup_root", "dup_root", "dup_root"] + [f"c_{i}" for i in range(3, n)]
+    # Contiguous duplicates on monotonic sorted index: pd.Index.get_loc returns a slice
+    names_contig = ["a_dup_root", "a_dup_root", "a_dup_root"] + [f"c_{i:04d}" for i in range(3, n)]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         ad_contig = anndata.AnnData(X=np.zeros((n, 4), dtype=np.float32), obs=pd.DataFrame(index=names_contig))
+    assert isinstance(ad_contig.obs_names.get_loc("a_dup_root"), slice)
     ad_contig.obsm["X_pca"] = x_pca
-    _, m_contig = embed_anndata(ad_contig, root="dup_root", embedding_key=None, device="cpu", random_state=0)
-    mask_contig = np.asarray(ad_contig.obs_names == "dup_root", dtype=bool)
+    _, m_contig = embed_anndata(ad_contig, root="a_dup_root", embedding_key=None, device="cpu", random_state=0)
+    mask_contig = np.asarray(ad_contig.obs_names == "a_dup_root", dtype=bool)
     m_ref_contig = Rheon(device="cpu", random_state=0).fit(x_pca, root=mask_contig)
     assert np.allclose(m_contig.pseudotime_, m_ref_contig.pseudotime_, equal_nan=True)
     assert np.allclose(m_contig.root_distance_, m_ref_contig.root_distance_, equal_nan=True)
@@ -97,6 +101,7 @@ def test_embed_anndata_duplicate_obs_names_root():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         ad_nc = anndata.AnnData(X=np.zeros((n, 4), dtype=np.float32), obs=pd.DataFrame(index=names_noncontig))
+    assert isinstance(ad_nc.obs_names.get_loc("dup_root"), np.ndarray)
     ad_nc.obsm["X_pca"] = x_pca
     _, m_nc = embed_anndata(ad_nc, root="dup_root", embedding_key=None, device="cpu", random_state=0)
     mask_nc = np.asarray(ad_nc.obs_names == "dup_root", dtype=bool)
