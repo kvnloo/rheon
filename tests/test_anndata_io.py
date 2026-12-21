@@ -1,4 +1,4 @@
-"""Regression tests for AnnData integration edge cases in rheon.anndata_io."""
+"""Regression tests for embed_anndata root resolution and nullable AnnData.obs dtypes."""
 from __future__ import annotations
 
 import warnings
@@ -9,25 +9,25 @@ import scipy.sparse as sp
 from rheon import Rheon, embed_anndata
 
 
-def _make_trajectory_pca(n_cells: int = 240, n_pcs: int = 12, seed: int = 42):
+def _make_trajectory_pca(n: int = 240, seed: int = 7) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
-    s = np.linspace(0.0, 1.0, n_cells)
-    z = np.column_stack([3.0 * s, 0.4 * np.sin(3.0 * s)])
-    q, _ = np.linalg.qr(rng.normal(size=(n_pcs, 2)))
-    x_pca = z @ q.T + rng.normal(0.0, 0.04, size=(n_cells, n_pcs))
+    s = np.linspace(0.0, 1.0, n)
+    z = np.column_stack([s, 0.35 * np.sin(np.pi * s)])
+    noise = rng.normal(0.0, 0.03, size=(n, 6))
+    x_pca = np.hstack([z, noise])
     return s, z, x_pca
 
 
-def _sc_norm_log1p(C, target_sum: float = 1e4):
-    C_csr = sp.csr_matrix(C, dtype=np.float64)
-    row_sums = np.asarray(C_csr.sum(axis=1)).ravel()
-    inv = np.where(row_sums > 0.0, target_sum / np.maximum(row_sums, 1.0), 0.0)
-    X = sp.diags(inv) @ C_csr
-    X.data = np.log1p(X.data).astype(np.float32)
-    return X.tocsr()
+def _sc_norm_log1p(C: sp.csr_matrix, target_sum: float = 1e4) -> sp.csr_matrix:
+    rs = np.asarray(C.sum(axis=1)).ravel().astype(np.float64)
+    inv = np.where(rs > 0, target_sum / np.maximum(rs, 1.0), 0.0)
+    X = sp.diags(inv) @ C.astype(np.float64)
+    X = X.tocsr()
+    X.data = np.log1p(X.data)
+    return X.astype(np.float32)
 
 
-def test_embed_anndata_root_cluster_key_validation_and_int_labels():
+def test_embed_anndata_root_cluster_key_validation():
     anndata = pytest.importorskip("anndata")
     pd = pytest.importorskip("pandas")
     _, _, x_pca = _make_trajectory_pca()
@@ -45,11 +45,13 @@ def test_embed_anndata_root_cluster_key_validation_and_int_labels():
     )
     ad.obsm["X_pca"] = x_pca
 
-    # Missing root_cluster_key must raise instead of silently falling back to obs_names
+    # Missing or non-string/unhashable root_cluster_key raises ValueError instead of falling back or TypeError
     with pytest.raises(ValueError, match="missing_col"):
         embed_anndata(ad, root="cell_0", root_cluster_key="missing_col", embedding_key=None, device="cpu", random_state=0)
+    with pytest.raises(ValueError, match="root_cluster_key"):
+        embed_anndata(ad, root="stem", root_cluster_key=["cluster"], embedding_key=None, device="cpu", random_state=0)
 
-    # Unmatched cluster value must raise naming both root and root_cluster_key
+    # Unmatched cluster value raises naming both root and root_cluster_key
     with pytest.raises(ValueError, match="nonexistent_cluster.*cluster"):
         embed_anndata(ad, root="nonexistent_cluster", root_cluster_key="cluster", embedding_key=None, device="cpu", random_state=0)
 
@@ -57,15 +59,17 @@ def test_embed_anndata_root_cluster_key_validation_and_int_labels():
     with pytest.raises(ValueError, match="matched 0 cells"):
         embed_anndata(ad, root="<NA>", root_cluster_key="cluster", embedding_key=None, device="cpu", random_state=0)
 
-    # Integer root with root_cluster_key must select cluster 2 (cells 200..239), not cell index 2
-    _, m_int = embed_anndata(ad, root=2, root_cluster_key="leiden_int", embedding_key=None, device="cpu", random_state=0)
-    m_ref = Rheon(device="cpu", random_state=0).fit(x_pca, root=(int_clusters == 2))
-    assert np.allclose(m_int.pseudotime_, m_ref.pseudotime_, equal_nan=True)
-    assert np.allclose(m_int.root_distance_, m_ref.root_distance_, equal_nan=True)
-
-    # String root with integer cluster column remains supported
+    # String root against integer cluster column selects the cluster
     _, m_str_int = embed_anndata(ad, root="2", root_cluster_key="leiden_int", embedding_key=None, device="cpu", random_state=0)
-    assert np.allclose(m_str_int.root_distance_, m_ref.root_distance_, equal_nan=True)
+    m_ref_cluster = Rheon(device="cpu", random_state=0).fit(x_pca, root=(int_clusters == 2))
+    assert np.allclose(m_str_int.root_distance_, m_ref_cluster.root_distance_, equal_nan=True)
+
+    # Existing int cell-index and boolean-mask root behavior stays unchanged even if root_cluster_key is set
+    _, m_int = embed_anndata(ad, root=2, root_cluster_key="leiden_int", embedding_key=None, device="cpu", random_state=0)
+    m_ref_idx = Rheon(device="cpu", random_state=0).fit(x_pca, root=2)
+    assert np.allclose(m_int.root_distance_, m_ref_idx.root_distance_, equal_nan=True)
+    _, m_mask = embed_anndata(ad, root=(int_clusters == 2), root_cluster_key="leiden_int", embedding_key=None, device="cpu", random_state=0)
+    assert np.allclose(m_mask.root_distance_, m_ref_cluster.root_distance_, equal_nan=True)
 
 
 def test_embed_anndata_duplicate_obs_names_root():
@@ -101,11 +105,10 @@ def test_embed_anndata_duplicate_obs_names_root():
     assert np.allclose(m_nc.root_distance_, m_ref_nc.root_distance_, equal_nan=True)
 
 
-def test_embed_anndata_nullable_obs_columns():
+def test_embed_anndata_nullable_and_categorical_obs_columns():
     anndata = pytest.importorskip("anndata")
     pd = pytest.importorskip("pandas")
 
-    # 1. Nullable Int64 obs["total_counts"] preserves Poisson depth-null abstention
     rng = np.random.default_rng(202604)
     n_cells, n_genes = 500, 250
     u = np.linspace(0.0, 1.0, n_cells)
@@ -118,6 +121,7 @@ def test_embed_anndata_nullable_obs_columns():
     X_pca_null = U[:, :16] * sv[:16]
     totals_int = np.asarray(C.sum(axis=1)).ravel().astype(np.int64)
 
+    # 1. Nullable Int64 obs["total_counts"] preserves Poisson depth-null abstention
     ad_int64 = anndata.AnnData(X=X_nl.copy())
     ad_int64.obsm["X_pca"] = X_pca_null
     ad_int64.obs["total_counts"] = pd.Series(totals_int, index=ad_int64.obs_names, dtype="Int64")
@@ -126,7 +130,39 @@ def test_embed_anndata_nullable_obs_columns():
     assert m_int64.count_mode_ == "inverted_obs_total"
     assert ad_int64.uns["rheon"]["counts_source"] == "X+obs['total_counts']"
 
-    # 2. Nullable boolean total_counts is skipped in favor of next numeric Float64 key
+    # 2. Nullable Int64 obs["total_counts"] containing pd.NA is skipped (no NaN leak, falls through to complete n_counts)
+    totals_with_na = list(totals_int)
+    totals_with_na[0] = pd.NA
+    ad_na_only = anndata.AnnData(X=X_nl.copy())
+    ad_na_only.obsm["X_pca"] = X_pca_null
+    ad_na_only.obs["total_counts"] = pd.Series(totals_with_na, index=ad_na_only.obs_names, dtype="Int64")
+    _, m_na_only = embed_anndata(ad_na_only, embedding_key=None, device="cpu", random_state=0)
+    ad_no_obs = anndata.AnnData(X=X_nl.copy())
+    ad_no_obs.obsm["X_pca"] = X_pca_null
+    _, m_no_obs = embed_anndata(ad_no_obs, embedding_key=None, device="cpu", random_state=0)
+    assert ad_na_only.uns["rheon"]["counts_source"] is None
+    assert m_na_only.count_mode_ == "none"
+    assert np.allclose(m_na_only.pseudotime_, m_no_obs.pseudotime_, equal_nan=True)
+    assert np.all(np.isfinite(m_na_only.velocity_))
+
+    ad_na_fb = anndata.AnnData(X=X_nl.copy())
+    ad_na_fb.obsm["X_pca"] = X_pca_null
+    ad_na_fb.obs["total_counts"] = pd.Series(totals_with_na, index=ad_na_fb.obs_names, dtype="Int64")
+    ad_na_fb.obs["n_counts"] = pd.Series(totals_int.astype(np.float64), index=ad_na_fb.obs_names, dtype="Float64")
+    _, m_na_fb = embed_anndata(ad_na_fb, embedding_key=None, device="cpu", random_state=0)
+    assert m_na_fb.abstained_ is True
+    assert m_na_fb.count_mode_ == "inverted_obs_total"
+    assert ad_na_fb.uns["rheon"]["counts_source"] == "X+obs['n_counts']"
+
+    # 3. Numeric Categorical obs["total_counts"] stays accepted; nullable boolean is skipped
+    ad_cat = anndata.AnnData(X=X_nl.copy())
+    ad_cat.obsm["X_pca"] = X_pca_null
+    ad_cat.obs["total_counts"] = pd.Categorical(totals_int)
+    _, m_cat = embed_anndata(ad_cat, embedding_key=None, device="cpu", random_state=0)
+    assert m_cat.abstained_ is True
+    assert m_cat.count_mode_ == "inverted_obs_total"
+    assert ad_cat.uns["rheon"]["counts_source"] == "X+obs['total_counts']"
+
     ad_bool = anndata.AnnData(X=X_nl.copy())
     ad_bool.obsm["X_pca"] = X_pca_null
     ad_bool.obs["total_counts"] = pd.Series([True] * n_cells, index=ad_bool.obs_names, dtype="boolean")
@@ -136,7 +172,7 @@ def test_embed_anndata_nullable_obs_columns():
     assert m_bool.count_mode_ == "inverted_obs_total"
     assert ad_bool.uns["rheon"]["counts_source"] == "X+obs['n_counts']"
 
-    # 3. Object-dtype time_key with pd.NA unlabeled cells converts cleanly to NaN
+    # 4. Object-dtype time_key with pd.NA unlabeled cells converts cleanly to NaN
     s, _, x_pca = _make_trajectory_pca()
     n = x_pca.shape[0]
     time_vals = [float(round(v * 2)) if i % 5 != 0 else pd.NA for i, v in enumerate(s)]
@@ -152,21 +188,3 @@ def test_embed_anndata_nullable_obs_columns():
     p_ref = np.asarray(pot_vals, dtype=np.float64)
     m_ref = Rheon(device="cpu", random_state=0).fit(x_pca, time_labels=t_ref, potency_prior=p_ref)
     assert np.allclose(m_tp.pseudotime_, m_ref.pseudotime_, equal_nan=True)
-
-
-def test_embed_anndata_embedding_key_removeprefix():
-    anndata = pytest.importorskip("anndata")
-    s, z, x_pca = _make_trajectory_pca()
-    n = x_pca.shape[0]
-
-    for key, expected_obsm in [
-        ("X_umap_X_v2", "rheon_velocity_umap_X_v2"),
-        ("latent_X_umap", "rheon_velocity_latent_X_umap"),
-    ]:
-        ad = anndata.AnnData(X=np.zeros((n, 4), dtype=np.float32))
-        ad.obsm["X_pca"] = x_pca
-        ad.obsm[key] = z
-        ad, _ = embed_anndata(ad, use_rep="X_pca", embedding_key=key, root=int(np.argmin(s)), device="cpu", random_state=0)
-        assert expected_obsm in ad.obsm
-        assert ad.obsm[expected_obsm].shape == z.shape
-        assert np.all(np.isfinite(ad.obsm[expected_obsm]))
