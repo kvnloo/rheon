@@ -12,6 +12,7 @@ Provides O(N * M) streaming CPU and CUDA primitives with zero tuning knobs:
 - Universal static-null abstention (Schwarz BIC Gaussianity + Gauss-Weierstrass local sphericity)
 """
 from __future__ import annotations
+import math
 import os
 import numpy as np
 import scipy.sparse as sp
@@ -560,12 +561,19 @@ def _first_persistent_peak_1d(
     return int(np.argmax(d_arr))
 
 
-def _berry_harlim_pilot(X_sub: np.ndarray) -> tuple[float, float]:
-    """
-    Asymmetric self-included Berry-Harlim (2016) pilot on up to 512 x 4,096 canonical points
-    with nn1-anchored lower bound and first persistent local maximum (eliminating inter-lineage
-    Lambert-W phase-transition collapse while keeping single Gaussians unimodal).
-    """
+_PILOT_UNIT_ROUNDOFF = float(np.finfo(np.float64).eps) * 0.5
+_PILOT_MANTISSA_BITS = int(np.finfo(np.float64).nmant) + 1
+_PILOT_MOMENT_BITS = math.ceil(math.sqrt(_PILOT_MANTISSA_BITS))
+_PILOT_TINY = float(np.finfo(np.float64).tiny)
+_PILOT_TILE_BYTES = 1 << 20
+
+
+def _pilot_gamma(n: int) -> float:
+    r = n * _PILOT_UNIT_ROUNDOFF
+    return r / (1.0 - r) if r < 0.5 else math.inf
+
+
+def _pilot_distance_grid(X_sub: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
     n_p = X_sub.shape[0]
     if n_p > 4096:
         idx_r = np.linspace(0, n_p - 1, num=4096, dtype=np.int64)
@@ -579,14 +587,240 @@ def _berry_harlim_pilot(X_sub: np.ndarray) -> tuple[float, float]:
     nn1 = np.min(D2_pos, axis=1)
     nn1_fin = nn1[np.isfinite(nn1)]
     if len(nn1_fin) == 0:
-        return 1.0, 1.0
+        return D2, None
     lo_g = max(float(np.percentile(nn1_fin, 1.0)) / (8.0 * np.log(max(n_r, 2))), 1e-12)
     hi_g = max(float(np.median(D2)) * 2.0, lo_g * 10.0)
-    grid_g = np.geomspace(lo_g, hi_g, 96)
-    s_g = np.array([float(np.mean(np.exp(-D2 / (4.0 * e)))) for e in grid_g])
-    d_g = 2.0 * np.gradient(np.log(s_g + 1e-300), np.log(grid_g))
-    ig = _first_persistent_peak_1d(d_g, rel_prom_min=0.25, d_min=0.5)
-    return float(grid_g[ig]), max(float(d_g[ig]), 0.5)
+    return D2, np.geomspace(lo_g, hi_g, 96)
+
+
+def _pilot_heat_means_native(D2: np.ndarray, grid_g: np.ndarray) -> np.ndarray:
+    return np.array([float(np.mean(np.exp(-D2 / (4.0 * e)))) for e in grid_g])
+
+
+def _pilot_log_slope(s_g: np.ndarray, grid_g: np.ndarray) -> np.ndarray:
+    return 2.0 * np.gradient(np.log(s_g + 1e-300), np.log(grid_g))
+
+
+def _pack_dyadic_heat_moments(
+    D2: np.ndarray,
+    bits: int = _PILOT_MOMENT_BITS,
+    tile_bytes: int = _PILOT_TILE_BYTES,
+) -> tuple[np.ndarray, np.ndarray, int, int, int] | None:
+    d = np.ascontiguousarray(D2, dtype=np.float64).ravel()
+    if d.size == 0 or bits <= 0 or bits >= 52 or tile_bytes <= 0:
+        return None
+    dmin_all = float(np.min(d))
+    dmax = float(np.max(d))
+    if (
+        not (np.isfinite(dmin_all) and np.isfinite(dmax) and dmax < np.ldexp(1.0, 1023))
+        or dmin_all < 0.0
+    ):
+        return None
+    dmin = float(np.min(d, where=(d >= _PILOT_TINY), initial=np.inf))
+    if not np.isfinite(dmin):
+        return None
+    k_order = math.ceil(_PILOT_MANTISSA_BITS / bits)
+    shift = 52 - bits
+    lo = int(np.float64(dmin).view(np.int64)) >> shift
+    hi = int(np.float64(dmax).view(np.int64)) >> shift
+    size = hi - lo + 1
+    if size <= 0 or k_order * size > d.size:
+        return None
+    up = ((np.arange(lo, hi + 1, dtype=np.int64) + 1) << shift).view(np.float64)
+    M = np.zeros((size, k_order), dtype=np.float64)
+    code = d.view(np.int64)
+    step = max(1, tile_bytes // 8)
+    nz = 0
+    fmax = 0.0
+    for i in range(0, d.size, step):
+        x = d[i : i + step]
+        q = x >= _PILOT_TINY
+        n_q = int(q.sum())
+        nz += x.size - n_q
+        if n_q == 0:
+            continue
+        xq = x[q]
+        b = (code[i : i + step][q] >> shift) - lo
+        v = up[b]
+        f = (v - xq) / v
+        fmax = max(fmax, float(f.max()))
+        if float(f.min()) < 0.0:
+            return None
+        M[:, 0] += np.bincount(b, minlength=size)
+        p = f.copy()
+        for k in range(1, k_order):
+            M[:, k] += np.bincount(b, weights=p, minlength=size)
+            if k + 1 < k_order:
+                p *= f
+    if fmax > np.ldexp(1.0, -bits) or not np.isfinite(M).all():
+        return None
+    ok = M[:, 0] > 0.0
+    M = M[ok]
+    up = up[ok]
+    if up.size == 0 or int(M[:, 0].sum()) + nz != d.size:
+        return None
+    n_tiles = (d.size + step - 1) // step
+    return up, M, nz, k_order, n_tiles
+
+
+def _eval_dyadic_heat_moments(
+    D2: np.ndarray,
+    grid_g: np.ndarray,
+    bits: int = _PILOT_MOMENT_BITS,
+    tile_bytes: int = _PILOT_TILE_BYTES,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    if grid_g.size < 2 or not np.isfinite(grid_g).all() or float(np.min(grid_g)) <= 0.0:
+        return None
+    T = 4.0 * grid_g
+    if not np.isfinite(T).all() or float(np.min(T)) <= 0.0:
+        return None
+    inv_t_min = 1.0 / float(np.min(T))
+    if not np.isfinite(inv_t_min):
+        return None
+    packed = _pack_dyadic_heat_moments(D2, bits=bits, tile_bytes=tile_bytes)
+    if packed is None:
+        return None
+    up, M, nz, k_order, n_tiles = packed
+    t_cut = -math.log(_PILOT_TINY) / (1.0 - np.ldexp(1.0, -bits))
+    ng = int(grid_g.size)
+    s = np.empty(ng, dtype=np.float64)
+    chunk_g = max(1, tile_bytes // max(8 * int(up.size), 1))
+    for g0 in range(0, ng, chunk_g):
+        g1 = min(ng, g0 + chunk_g)
+        zc = up[None, :] / T[g0:g1, None]
+        if not np.isfinite(zc).all():
+            return None
+        np.minimum(zc, t_cut, out=zc)
+        w = np.exp(-zc)
+        h = w @ M[:, 0]
+        tmp = np.empty_like(zc)
+        for j in range(1, k_order):
+            np.divide(zc, float(j), out=tmp)
+            w *= tmp
+            h += w @ M[:, j]
+        s[g0:g1] = (h + nz) / D2.size
+    if not np.isfinite(s).all() or float(np.min(s)) <= 0.0:
+        return None
+    max_bin = int(M[:, 0].max())
+    rn = _pilot_gamma(D2.size + int(math.ceil(t_cut)) + 24)
+    rf = _pilot_gamma(max_bin + int(up.size) + n_tiles + int(math.ceil(t_cut)) + 8 * k_order + 33)
+    if not (np.isfinite(rn) and np.isfinite(rf)) or rf >= 1.0:
+        return None
+    abs_err = np.ldexp(1.0, -bits * k_order) + _PILOT_TINY * (1.0 + inv_t_min + 4.0)
+    er = (((1.0 + rn) * rf / (1.0 - rf) + rn) * s + (1.0 + rn) * abs_err) * (1.0 + _pilot_gamma(16))
+    u = er / s
+    if not np.isfinite(u).all() or float(np.max(u)) >= 1.0:
+        return None
+    hh = np.diff(np.log(grid_g))
+    if hh.size == 0 or not np.isfinite(hh).all() or np.any(hh <= 0.0):
+        return None
+    d_approx = _pilot_log_slope(s, grid_g)
+    log_s = np.log(s + 1e-300)
+    C = np.zeros((ng, ng), dtype=np.float64)
+    C[0, :2] = 1.0 / hh[0]
+    C[-1, -2:] = 1.0 / hh[-1]
+    if ng > 2:
+        ab = hh[:-1]
+        bc = hh[1:]
+        v = np.arange(1, ng - 1)
+        C[v, v - 1] = bc / (ab * (ab + bc))
+        C[v, v] = np.abs((bc - ab) / (ab * bc))
+        C[v, v + 1] = ab / (bc * (ab + bc))
+    err_d = 2.0 * (C @ (u / (1.0 - u) + _pilot_gamma(48) * (np.abs(log_s) + 1.0))) * (1.0 + _pilot_gamma(32))
+    if not np.isfinite(err_d).all() or np.any(err_d <= 0.0):
+        return None
+    return s, d_approx, err_d
+
+
+def _first_persistent_peak_1d_interval(
+    mean_d: np.ndarray,
+    err_d: np.ndarray,
+    rel_prom_min: float = 0.25,
+    d_min: float = 0.5,
+) -> int | None:
+    if (
+        mean_d.size == 0
+        or mean_d.shape != err_d.shape
+        or not np.isfinite(mean_d).all()
+        or not np.isfinite(err_d).all()
+        or float(np.min(err_d)) < 0.0
+    ):
+        return None
+    a = np.nextafter(mean_d - err_d, -np.inf)
+    b = np.nextafter(mean_d + err_d, np.inf)
+    n = int(mean_d.size)
+    if n <= 2:
+        j = int(np.argmax(mean_d))
+        other_hi = max(float(np.max(b[:j], initial=-np.inf)), float(np.max(b[j + 1 :], initial=-np.inf)))
+        return j if float(a[j]) > other_hi else None
+    lo = float(np.min(a))
+    hi = float(np.min(b))
+    eps = float(np.finfo(np.float64).eps)
+    rel_lo = rel_prom_min * (1.0 - 8.0 * eps) if rel_prom_min > 0.0 else rel_prom_min - 8.0 * eps
+    rel_hi = rel_prom_min * (1.0 + 8.0 * eps) if rel_prom_min > 0.0 else rel_prom_min + 8.0 * eps
+    for i in np.flatnonzero(b >= d_min):
+        ii = int(i)
+        if (ii > 0 and b[ii] < a[ii - 1]) or (ii + 1 < n and b[ii] <= a[ii + 1]):
+            continue
+        sure = (
+            a[ii] >= d_min
+            and (ii == 0 or a[ii] >= b[ii - 1])
+            and (ii + 1 == n or a[ii] > b[ii + 1])
+        )
+        base_lo = lo
+        base_hi = hi
+        for side_lo, side_hi in ((a[:ii][::-1], b[:ii][::-1]), (a[ii + 1 :], b[ii + 1 :])):
+            q = np.flatnonzero(side_hi > a[ii])
+            p = np.flatnonzero(side_lo > b[ii])
+            if q.size:
+                base_hi = max(base_hi, float(np.min(side_hi[: int(q[0]) + 1])))
+            if p.size:
+                base_lo = max(base_lo, float(np.min(side_lo[: int(p[0]) + 1])))
+        upper = (float(b[ii]) - base_lo) / max(float(a[ii]) - hi, 1e-12)
+        if upper < rel_lo:
+            continue
+        lower = (float(a[ii]) - base_hi) / max(float(b[ii]) - lo, 1e-12)
+        if sure and lower >= rel_hi:
+            return ii
+        return None
+    j = int(np.argmax(mean_d))
+    other_hi = max(float(np.max(b[:j], initial=-np.inf)), float(np.max(b[j + 1 :], initial=-np.inf)))
+    return j if float(a[j]) > other_hi else None
+
+
+def _berry_harlim_pilot(X_sub: np.ndarray, *, _use_moments: bool = True) -> tuple[float, float]:
+    """
+    Asymmetric self-included Berry-Harlim (2016) pilot on up to 512 x 4,096 canonical points
+    with nn1-anchored lower bound and first persistent local maximum (eliminating inter-lineage
+    Lambert-W phase-transition collapse while keeping single Gaussians unimodal).
+    Uses a certified dyadic heat-moment contraction with exact native reread on the winning
+    3-point stencil (bit-identical to the full native scan, falling back to native whenever
+    the error box does not certify a unique peak).
+    """
+    rel_prom_min = 0.25
+    d_min = 0.5
+    D2, grid_g = _pilot_distance_grid(X_sub)
+    if grid_g is None:
+        return 1.0, 1.0
+    ig = None
+    s_cert = None
+    if _use_moments:
+        res = _eval_dyadic_heat_moments(D2, grid_g)
+        if res is not None:
+            s_cert, d_approx, err_d = res
+            ig = _first_persistent_peak_1d_interval(
+                d_approx, err_d, rel_prom_min=rel_prom_min, d_min=d_min
+            )
+    if ig is None:
+        s_g = _pilot_heat_means_native(D2, grid_g)
+        d_g = _pilot_log_slope(s_g, grid_g)
+        ig = _first_persistent_peak_1d(d_g, rel_prom_min=rel_prom_min, d_min=d_min)
+    else:
+        stencil = np.arange(max(0, ig - 1), min(ig + 2, grid_g.size))
+        s_g = s_cert.copy()
+        s_g[stencil] = _pilot_heat_means_native(D2, grid_g[stencil])
+        d_g = _pilot_log_slope(s_g, grid_g)
+    return float(grid_g[ig]), max(float(d_g[ig]), d_min)
 
 
 def _rpcholesky_on_pool(
@@ -903,6 +1137,24 @@ def select_rpcholesky_landmarks(
     return np.array(sorted(set(chosen_all)), dtype=int), eps_pilot
 
 
+def _plateau_window_1d(
+    d_arr: np.ndarray,
+    pk: int,
+    rel_prom_min: float = 0.25,
+) -> tuple[int, int, float]:
+    """Return Elder-Rule superlevel plateau bounds (lo, hi) and median dimension d_hat containing pk."""
+    n = len(d_arr)
+    thr = (1.0 - rel_prom_min) * float(d_arr[pk])
+    lo = pk
+    while lo > 0 and float(d_arr[lo - 1]) >= thr:
+        lo -= 1
+    hi = pk
+    while hi < n - 1 and float(d_arr[hi + 1]) >= thr:
+        hi += 1
+    d_hat = max(float(np.median(d_arr[lo : hi + 1])), 0.5)
+    return lo, hi, d_hat
+
+
 def _plateau_bandwidth_1d(
     d_arr: np.ndarray,
     log_e: np.ndarray,
@@ -919,15 +1171,7 @@ def _plateau_bandwidth_1d(
     exact scale-invariant asymptotic rate eps ~ R_c^{4/(d+2)} * n_c^{-2/(d+2)} without latching
     onto microscopic jitter along a flat scaling plateau.
     """
-    n = len(d_arr)
-    thr = (1.0 - rel_prom_min) * float(d_arr[pk])
-    lo = pk
-    while lo > 0 and float(d_arr[lo - 1]) >= thr:
-        lo -= 1
-    hi = pk
-    while hi < n - 1 and float(d_arr[hi + 1]) >= thr:
-        hi += 1
-    d_hat = max(float(np.median(d_arr[lo : hi + 1])), 0.5)
+    lo, hi, d_hat = _plateau_window_1d(d_arr, pk, rel_prom_min=rel_prom_min)
     alpha = d_hat / (d_hat + 2.0)
     u = alpha * float(log_e[lo]) + (1.0 - alpha) * float(log_e[hi])
     im = int(np.argmin(np.abs(log_e - u)))
@@ -954,35 +1198,54 @@ def local_berry_harlim_bandwidths(
     D2_pos = np.where(D2 > 1e-12, D2, np.inf)
     min_d2 = np.min(D2_pos, axis=1)
     min_d2_fin = min_d2[np.isfinite(min_d2)]
-    nn1_lo = float(np.percentile(min_d2_fin, 1.0)) * 0.25 if len(min_d2_fin) > 0 else 1e-10
+    nn1_lo = (
+        float(np.percentile(min_d2_fin, 1.0)) / (8.0 * np.log(max(M, 2)))
+        if len(min_d2_fin) > 0
+        else 1e-10
+    )
     lo_global = max(1e-10, 0.5 * float(sigma_mp2), nn1_lo)
     hi_global = max(lo_global * 10.0, float(eps_fallback) * 16.0, float(eps_hi_floor) * 16.0)
     eps_grid = np.geomspace(lo_global, hi_global, 48)
     log_e = np.log(eps_grid)
+    n_g = len(eps_grid)
 
     w = mass / (mass.sum() + 1e-30)
-    S_mat = np.zeros((M, len(eps_grid)), dtype=np.float64)
+    d_mat = np.empty((M, n_g), dtype=np.float64)
+    dp_mat = np.empty((M, n_g), dtype=np.float64)
+    neff_mat = np.empty((M, n_g), dtype=np.float64)
     for gi, eps in enumerate(eps_grid):
         K = np.exp(-D2 / (4.0 * eps))
-        S_mat[:, gi] = K @ w
+        Kw = K * w[None, :]
+        S = np.maximum(Kw.sum(axis=1), 1e-300)
+        P = Kw / S[:, None]
+        U = D2 / (2.0 * eps)
+        mU = np.sum(np.where(P > 0.0, P * U, 0.0), axis=1)
+        vU = np.sum(np.where(P > 0.0, P * (U - mU[:, None]) ** 2, 0.0), axis=1)
+        d_mat[:, gi] = mU
+        dp_mat[:, gi] = 0.5 * vU - mU
+        neff_mat[:, gi] = 1.0 / np.maximum(np.sum(P * P, axis=1), 1e-30)
 
-    log_S = np.log(np.maximum(S_mat, 1e-300))
-    d_mat = 2.0 * np.gradient(log_S, log_e, axis=1)
-
-    # Select the smallest-scale (first) local scaling peak at >= half-maximum (>= 0.5) so
-    # microscopic 1-NN jitter on noiseless data is skipped while nearby branches or sheets
-    # across an empty void do not hijack the bandwidth via a larger-scale second peak.
-    n_g = len(eps_grid)
+    # Exact analytic local Berry-Harlim peak selection:
+    # d_a(eps) = E_p[U] and d_a'(log eps) = 0.5 * Var_p(U) - d_a(eps), where U = D^2 / (2 * eps).
+    # Select the smallest-scale continuous local maximum (sign change of d_a' from >= 0 to < 0,
+    # d_a >= 0.5) whose Elder-Rule superlevel plateau satisfies Wishart inverse-precision
+    # nonsingularity (centered DOF nu = n_eff - 1 > d_hat + 1, i.e., median n_eff >= d_hat + 2),
+    # eliminating microscopic 1-NN/2-NN bumps without any global half-maximum cutoff.
     best_eps = np.empty(M, dtype=np.float64)
     best_d = np.empty(M, dtype=np.float64)
     for a in range(M):
         da = d_mat[a]
+        dp = dp_mat[a]
+        ne = neff_mat[a]
         pk = int(np.argmax(da))
-        d_thr = max(0.5, 0.5 * float(da[pk]))
-        for gi in range(n_g):
-            if (gi == 0 or da[gi] >= da[gi - 1]) and (gi == n_g - 1 or da[gi] > da[gi + 1]) and da[gi] >= d_thr:
-                pk = gi
-                break
+        for gi in range(pk):
+            if dp[gi] >= 0.0 and dp[gi + 1] < 0.0:
+                cand = gi if da[gi] >= da[gi + 1] else gi + 1
+                if da[cand] >= 0.5:
+                    lo, hi, d_hat = _plateau_window_1d(da, cand)
+                    if float(np.median(ne[lo : hi + 1])) >= d_hat + 2.0:
+                        pk = cand
+                        break
         if da[pk] >= 0.5:
             best_eps[a], best_d[a] = _plateau_bandwidth_1d(da, log_e, pk)
         else:

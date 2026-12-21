@@ -948,13 +948,33 @@ def _hodge_integrate_tangent(
         out -= float(np.min(out))
         return out
     w_norm = w_e / w_sc
-    X_hat = _unit_rows(X_a)
-    x_mid = 0.5 * (X_hat[u_idx] + X_hat[v_idx])
+    nrm = np.linalg.norm(X_a, axis=1)
+    max_nrm = float(np.max(nrm)) if nrm.size > 0 else 0.0
+    if max_nrm <= 0.0 or not np.isfinite(max_nrm):
+        out = np.asarray(fallback, dtype=np.float64).copy()
+        out -= float(np.min(out))
+        return out
+    thr = 1e-12 * max_nrm
+    X_hat = np.divide(X_a, nrm[:, None], out=np.zeros_like(X_a), where=(nrm[:, None] > thr))
+    # Local spherical directional variance V_a = 1 - ||mean_{b in N[a]} X_hat_b||^2 in [0, 1].
+    # Coherent straight arms have V_a -> 0 (exact unit-speed integration regardless of amplitude);
+    # swirling flat basins have V_a -> 1 (median-scale Wiener regularization suppresses gradient noise).
+    sum_dir = X_hat.copy()
+    deg_self = np.ones(Mc, dtype=np.float64)
+    np.add.at(sum_dir, u_idx, X_hat[v_idx])
+    np.add.at(sum_dir, v_idx, X_hat[u_idx])
+    np.add.at(deg_self, u_idx, 1.0)
+    np.add.at(deg_self, v_idx, 1.0)
+    c_a = np.clip(np.linalg.norm(sum_dir, axis=1) / deg_self, 0.0, 1.0)
+    var_dir = np.maximum(1.0 - c_a ** 2, 0.0)
+    s_med = float(np.median(nrm))
+    denom = np.hypot(nrm, var_dir * s_med)
+    X_use = np.divide(
+        X_a, denom[:, None], out=np.zeros_like(X_a), where=((denom[:, None] > 0.0) & (nrm[:, None] > thr))
+    )
+    x_mid = 0.5 * (X_use[u_idx] + X_use[v_idx])
     dz_e = Zc[v_idx] - Zc[u_idx]
     target = np.sum(x_mid * dz_e, axis=1)
-    zero_mid = np.linalg.norm(x_mid, axis=1) <= 1e-12
-    if np.any(zero_mid):
-        target[zero_mid] = np.sign(fallback[v_idx[zero_mid]] - fallback[u_idx[zero_mid]]) * ell[zero_mid]
     n_e = len(u_idx)
     rows = np.concatenate([np.arange(n_e), np.arange(n_e)])
     cols = np.concatenate([u_idx, v_idx])

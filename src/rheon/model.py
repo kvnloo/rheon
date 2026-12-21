@@ -499,7 +499,15 @@ class Rheon:
 
         n_comps_tot = max(1, len(comp_list))
         n_comps_h1 = max(
-            1, sum(1 for c in comp_list if (not c["force_mp_static"]) and c["op_one"] is not None and c["M_c"] >= 12)
+            1,
+            sum(
+                1 for c in comp_list
+                if (not c["force_mp_static"])
+                and c["op_one"] is not None
+                and c["M_c"] >= 12
+                and c["D2_c"].size > 0
+                and float(np.max(c["D2_c"])) > 0.0
+            ),
         )
         rooted_comp_abstained = False
         fate_blocks = []
@@ -510,6 +518,7 @@ class Rheon:
             Mc = comp["M_c"]
             Zc = comp["Z_c"]
             Dc = np.sqrt(np.maximum(comp["D2_c"], 0.0))
+            is_zero_diam = (Dc.size == 0) or (float(np.max(Dc)) <= 0.0)
 
             has_explicit_root_c, explicit_root_lms = _resolve_explicit_root_lms(
                 root, cell_c, lm_c, sub["argmax_lm"], Zc,
@@ -519,8 +528,8 @@ class Rheon:
             D_geo_c = None
             precomp_varadhan_c: Optional[np.ndarray] = None
             if explicit_root_lms is not None and self.root_dist_lm_ is not None:
-                if comp["force_mp_static"] or comp["op_one"] is None:
-                    if Mc <= 1 or float(gd.get("rms_scale", 0.0)) <= 0.0:
+                if is_zero_diam or comp["force_mp_static"] or comp["op_one"] is None:
+                    if is_zero_diam or Mc <= 1 or float(gd.get("rms_scale", 0.0)) <= 0.0:
                         self.root_dist_lm_[lm_c] = 0.0
                     else:
                         d_euc_r = np.min(Dc[explicit_root_lms], axis=0)
@@ -543,14 +552,18 @@ class Rheon:
                         (d_lm_r - d_min_r) / d_span_r if d_span_r > 1e-12 else np.zeros(Mc, dtype=np.float64)
                     )
 
-            if comp["force_mp_static"] or comp["op_one"] is None:
+            if is_zero_diam or comp["force_mp_static"] or comp["op_one"] is None:
                 if has_explicit_root_c:
                     rooted_comp_abstained = True
                 self.static_lm_[lm_c] = True
-                self.components_.append({
+                comp_info = {
                     "cid": comp["cid"], "regime": "static", "is_static": True,
                     "n_cycles": 0, "n_roots": 0, "n_terminals": 0,
-                })
+                    "orientation_identifiable": False,
+                }
+                if is_zero_diam:
+                    comp_info["static_reason"] = "zero_diameter"
+                self.components_.append(comp_info)
                 continue
 
             if len(cell_c) > 16384:

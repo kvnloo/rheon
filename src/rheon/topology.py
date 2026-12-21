@@ -17,7 +17,7 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sp
 from scipy.interpolate import CubicSpline
-from scipy.sparse.csgraph import shortest_path
+from scipy.sparse.csgraph import connected_components, shortest_path
 from scipy.sparse.linalg import spsolve
 from scipy.spatial.distance import cdist
 from scipy.special import log_ndtr, ndtr
@@ -593,6 +593,82 @@ def _is_closed_cycle_supported(
     return not _gap_mbic_is_open(s1, L1, sig_use)
 
 
+def _canonical_metric_node_rank(D_h: np.ndarray) -> np.ndarray:
+    """
+    Strictly row-permutation-, orthogonal-rotation-, reflection- (-X), shift-, and
+    scale-invariant canonical node rank in {0, ..., n - 1} derived solely from the
+    normalized pairwise distance matrix Dn = D_h / max(D_h).
+    """
+    n = D_h.shape[0]
+    if n <= 1:
+        return np.zeros(n, dtype=int)
+    d_scale = float(np.max(D_h))
+    if d_scale <= 0.0:
+        return np.arange(n, dtype=int)
+    Dn = D_h / d_scale
+    r2 = np.mean(Dn * Dn, axis=1)
+    order = np.argsort(r2, kind="mergesort")
+    r2_s = r2[order]
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and abs(float(r2_s[j] - r2_s[j - 1])) <= 1e-11:
+            j += 1
+        if j - i > 1:
+            grp = order[i:j]
+            prof = np.sort(Dn[grp], axis=1)
+            keys = [prof[:, col] for col in range(n - 1, -1, -1)]
+            order[i:j] = grp[np.lexsort(keys)]
+        i = j
+    rank = np.empty(n, dtype=int)
+    rank[order] = np.arange(n, dtype=int)
+    return rank
+
+
+def _canonicalize_harmonic_sign(
+    rank: np.ndarray,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    eta_e: np.ndarray,
+    theta_full: np.ndarray,
+    core_mask_sub: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """
+    Anchor the global +/- sign of a harmonic 1-form canonically via the first edge (u, v)
+    in strictly metric-invariant canonical node rank order (min(rank[u], rank[v]), max(rank[u], rank[v]))
+    with |eta_e| > 1e-9 * max(|eta|), preferring cycle-core edges when available.
+    """
+    if len(eu) == 0 or len(eta_e) == 0:
+        return eta_e, theta_full, 1.0
+    ru = rank[eu]
+    rv = rank[ev]
+    fwd = ru < rv
+    r_lo = np.where(fwd, ru, rv)
+    r_hi = np.where(fwd, rv, ru)
+    eta_canon = np.where(fwd, eta_e, -eta_e)
+    eta_abs = np.abs(eta_canon)
+    eta_max = float(np.max(eta_abs))
+    if eta_max <= 0.0:
+        return eta_e, theta_full, 1.0
+    thresh = 1e-9 * eta_max
+    edge_ord = np.lexsort((r_hi, r_lo))
+    anchor_val = 0.0
+    if core_mask_sub is not None and len(core_mask_sub) == len(rank):
+        in_core = core_mask_sub[eu] & core_mask_sub[ev]
+        for k in edge_ord:
+            if in_core[k] and eta_abs[k] > thresh:
+                anchor_val = float(eta_canon[k])
+                break
+    if anchor_val == 0.0:
+        for k in edge_ord:
+            if eta_abs[k] > thresh:
+                anchor_val = float(eta_canon[k])
+                break
+    if anchor_val < 0.0:
+        return -eta_e, (-theta_full) % (2.0 * np.pi), -1.0
+    return eta_e, theta_full, 1.0
+
+
 def _solve_harmonic_on_graph(
     n_nodes: int,
     eu: np.ndarray,
@@ -600,8 +676,14 @@ def _solve_harmonic_on_graph(
     ce: np.ndarray,
     de: np.ndarray,
     harm_power: float = 1.0,
+    pin_rank: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Solve harmonic 1-form on a graph with 1-D Riemannian conductance weights w_e = 1 / d_e**harm_power."""
+    """
+    Solve exact harmonic 1-form on a graph with 1-D Riemannian conductance weights
+    w_e = 1 / d_e**harm_power using a canonically grounded graph Laplacian (one pinned
+    node f[pin] = 0 per connected component) so eta and theta are exact to machine
+    precision across integer coboundary shifts c -> c + d g.
+    """
     d_safe = np.maximum(de, 1e-12 * max(float(np.max(de)), 1e-30))
     if harm_power == 0.0:
         we = np.ones(len(eu), dtype=np.float64)
@@ -615,8 +697,29 @@ def _solve_harmonic_on_graph(
     rhs = np.zeros(n_nodes, dtype=np.float64)
     np.add.at(rhs, ev, we * ce)
     np.add.at(rhs, eu, -we * ce)
-    diag_scale = max(float(np.mean(L_w.diagonal())), 1e-12)
-    f = spsolve(L_w + sp.eye(n_nodes, format="csr") * (1e-9 * diag_scale), rhs)
+    adj = sp.coo_matrix(
+        (np.ones(2 * len(eu), dtype=np.int8), (np.concatenate([eu, ev]), np.concatenate([ev, eu]))),
+        shape=(n_nodes, n_nodes),
+    ).tocsr()
+    n_cc, cc_lbl = connected_components(adj, directed=False)
+    free_mask = np.ones(n_nodes, dtype=bool)
+    for cid in range(n_cc):
+        nodes_c = np.flatnonzero(cc_lbl == cid)
+        if pin_rank is not None:
+            pin_c = int(nodes_c[int(np.argmin(pin_rank[nodes_c]))])
+        else:
+            pin_c = int(nodes_c[0])
+        free_mask[pin_c] = False
+    f = np.zeros(n_nodes, dtype=np.float64)
+    free_idx = np.flatnonzero(free_mask)
+    if len(free_idx) > 0:
+        L_ff = L_w[free_idx][:, free_idx].tocsc()
+        f_free = spsolve(L_ff, rhs[free_idx])
+        if np.all(np.isfinite(f_free)):
+            f[free_idx] = f_free
+        else:
+            diag_scale = max(float(np.mean(L_w.diagonal())), 1e-12)
+            f = spsolve((L_w + sp.eye(n_nodes, format="csr") * (1e-9 * diag_scale)).tocsc(), rhs)
     eta = ce - (f[ev] - f[eu])
     theta = (-2.0 * np.pi * f) % (2.0 * np.pi)
     speed_e = np.abs(eta) / d_safe
@@ -628,6 +731,216 @@ def _solve_harmonic_on_graph(
     np.add.at(e_den, ev, 1.0)
     harm_speed = e_num / (e_den + 1e-12)
     return theta, eta, we, harm_speed
+
+
+
+
+def _biconnected_cocycle_mask(
+    n_nodes: int,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    ce: np.ndarray,
+) -> np.ndarray:
+    """
+    Exact iterative Tarjan biconnected components containing at least one cocycle-support
+    edge (|c_e| > 0.5) inside a non-bridge block (>= 3 edges). Zero constants, exact
+    O(|V| + |E|), and strictly permutation-invariant.
+    """
+    adj: list[list[int]] = [[] for _ in range(n_nodes)]
+    seen: set[tuple[int, int]] = set()
+    coc_edges: set[tuple[int, int]] = set()
+    for u, v, c in zip(eu.tolist(), ev.tolist(), ce.tolist()):
+        if u == v:
+            continue
+        key = (u, v) if u < v else (v, u)
+        if abs(c) > 0.5:
+            coc_edges.add(key)
+        if key not in seen:
+            seen.add(key)
+            adj[u].append(v)
+            adj[v].append(u)
+    mask = np.zeros(n_nodes, dtype=bool)
+    if not coc_edges:
+        return mask
+    disc = [-1] * n_nodes
+    low = [0] * n_nodes
+    parent = [-1] * n_nodes
+    timer = 0
+    edge_stack: list[tuple[int, int]] = []
+
+    def _process_block(blk: list[tuple[int, int]]) -> None:
+        if len(blk) < 3:
+            return
+        if any(((a, b) if a < b else (b, a)) in coc_edges for a, b in blk):
+            for a, b in blk:
+                mask[a] = True
+                mask[b] = True
+
+    for start in range(n_nodes):
+        if disc[start] != -1 or not adj[start]:
+            continue
+        disc[start] = low[start] = timer
+        timer += 1
+        call_stack: list[tuple[int, int]] = [(start, 0)]
+        while call_stack:
+            u, ni = call_stack[-1]
+            nbrs = adj[u]
+            if ni < len(nbrs):
+                call_stack[-1] = (u, ni + 1)
+                v = nbrs[ni]
+                if disc[v] == -1:
+                    parent[v] = u
+                    disc[v] = low[v] = timer
+                    timer += 1
+                    edge_stack.append((u, v))
+                    call_stack.append((v, 0))
+                elif v != parent[u] and disc[v] < disc[u]:
+                    edge_stack.append((u, v))
+                    if disc[v] < low[u]:
+                        low[u] = disc[v]
+            else:
+                call_stack.pop()
+                p = parent[u]
+                if p != -1:
+                    if low[u] < low[p]:
+                        low[p] = low[u]
+                    if low[u] >= disc[p]:
+                        blk: list[tuple[int, int]] = []
+                        while edge_stack:
+                            e = edge_stack.pop()
+                            blk.append(e)
+                            if e == (p, u):
+                                break
+                        _process_block(blk)
+        if edge_stack:
+            _process_block(edge_stack)
+            edge_stack.clear()
+    return mask
+
+
+def _sub_carries_cocycle(
+    n_nodes: int,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    ce: np.ndarray,
+    mask: np.ndarray,
+) -> bool:
+    """Exact theta-free DSU test: does the induced subgraph G[mask] still carry [c] != 0 in H^1?"""
+    dsu = _WeightedDSU(n_nodes)
+    for u, v, c in zip(eu.tolist(), ev.tolist(), ce.tolist()):
+        if mask[u] and mask[v]:
+            cf = dsu.add(u, v, c)
+            if cf is not None and abs(cf) > 0.5:
+                return True
+    return False
+
+
+def _bic_bimodal_harmonic_core(
+    vals: np.ndarray,
+    biconn: np.ndarray,
+    eu: np.ndarray | None = None,
+    ev: np.ndarray | None = None,
+    ce: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Zero-threshold cycle-core extraction separating a cycle from thick 2-connected exiting
+    branches via Saint-Venant exponential decay of log(harm_speed).
+
+    Step 1: Restrict to strictly positive values inside the cocycle's Tarjan biconnected
+    component (exact Kirchhoff zero on bridges, pendant leaves, and cut-vertex trees).
+    Step 2: Test a deterministic 1-D heteroscedastic 2-component Gaussian mixture against
+    a single Gaussian on y = log(vals / max(vals)) via Schwarz BIC (3 extra parameters:
+    mu_2, var_2, pi_2 -> 3 ln m). Split at the exact interior mixture-density valley iff
+    BIC > 0 and the fitted density f(y) is mathematically bimodal on [mu_lo, mu_hi];
+    otherwise retain the entire biconnected support (pure cycles stay 100% intact).
+    """
+    pos_mask = biconn & (vals > 0.0)
+    idx = np.flatnonzero(pos_mask)
+    m = len(idx)
+    if m < 6:
+        return pos_mask.copy()
+    v = np.asarray(vals[idx], dtype=np.float64)
+    vmax = float(np.max(v))
+    if vmax <= 0.0:
+        return np.zeros_like(biconn)
+    y = np.log(v) - math.log(vmax)
+    ys = np.sort(y)
+    mu0 = float(np.mean(ys))
+    var0 = float(np.mean((ys - mu0) ** 2))
+    if var0 <= 1e-12:
+        return pos_mask.copy()
+    ll1 = -0.5 * m * (math.log(2.0 * math.pi * var0) + 1.0)
+
+    csum = np.cumsum(ys)
+    csum2 = np.cumsum(ys * ys)
+    tot = csum[-1]
+    tot2 = csum2[-1]
+    ks = np.arange(1, m, dtype=np.float64)
+    kr = float(m) - ks
+    sse = (
+        np.maximum(csum2[:-1] - (csum[:-1] ** 2) / ks, 0.0)
+        + np.maximum((tot2 - csum2[:-1]) - ((tot - csum[:-1]) ** 2) / kr, 0.0)
+    )
+    k_init = int(np.argmin(sse)) + 1
+
+    v_floor = max(var0 / float(m), 1e-12)
+    best_ll2 = -np.inf
+    best_params = None
+    for k0 in sorted({k_init, max(2, m // 4), max(2, m // 2), max(2, (3 * m) // 4)}):
+        if k0 <= 1 or k0 >= m - 1:
+            continue
+        mu1 = float(np.mean(ys[:k0]))
+        mu2 = float(np.mean(ys[k0:]))
+        v1 = max(float(np.mean((ys[:k0] - mu1) ** 2)), v_floor)
+        v2 = max(float(np.mean((ys[k0:] - mu2) ** 2)), v_floor)
+        pi1 = k0 / float(m)
+        pi2 = 1.0 - pi1
+        for _ in range(40):
+            lp1 = math.log(max(pi1, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v1) - 0.5 * ((ys - mu1) ** 2) / v1
+            lp2 = math.log(max(pi2, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v2) - 0.5 * ((ys - mu2) ** 2) / v2
+            mx = np.maximum(lp1, lp2)
+            lse = mx + np.log(np.exp(lp1 - mx) + np.exp(lp2 - mx))
+            r2 = np.exp(lp2 - lse)
+            r1 = 1.0 - r2
+            w1 = float(np.sum(r1))
+            w2 = float(np.sum(r2))
+            if w1 < 1.5 or w2 < 1.5:
+                break
+            mu1_n = float(np.sum(r1 * ys)) / w1
+            mu2_n = float(np.sum(r2 * ys)) / w2
+            v1_n = max(float(np.sum(r1 * (ys - mu1_n) ** 2)) / w1, v_floor)
+            v2_n = max(float(np.sum(r2 * (ys - mu2_n) ** 2)) / w2, v_floor)
+            if abs(mu1_n - mu1) + abs(mu2_n - mu2) < 1e-8:
+                mu1, mu2, v1, v2 = mu1_n, mu2_n, v1_n, v2_n
+                pi1, pi2 = w1 / float(m), w2 / float(m)
+                break
+            mu1, mu2, v1, v2 = mu1_n, mu2_n, v1_n, v2_n
+            pi1, pi2 = w1 / float(m), w2 / float(m)
+        lp1 = math.log(max(pi1, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v1) - 0.5 * ((ys - mu1) ** 2) / v1
+        lp2 = math.log(max(pi2, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v2) - 0.5 * ((ys - mu2) ** 2) / v2
+        mx = np.maximum(lp1, lp2)
+        ll2 = float(np.sum(mx + np.log(np.exp(lp1 - mx) + np.exp(lp2 - mx))))
+        if ll2 > best_ll2:
+            best_ll2 = ll2
+            if mu1 > mu2:
+                best_params = (mu2, v2, pi2, mu1, v1, pi1)
+            else:
+                best_params = (mu1, v1, pi1, mu2, v2, pi2)
+
+    dbic = 2.0 * (best_ll2 - ll1) - 3.0 * math.log(float(m))
+    if best_params is not None and dbic > 0.0:
+        mu_lo, v_lo, pi_lo, mu_hi, v_hi, pi_hi = best_params
+        grid = np.linspace(mu_lo, mu_hi, 129)
+        lp_lo = math.log(max(pi_lo, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v_lo) - 0.5 * ((grid - mu_lo) ** 2) / v_lo
+        lp_hi = math.log(max(pi_hi, 1e-300)) - 0.5 * math.log(2.0 * math.pi * v_hi) - 0.5 * ((grid - mu_hi) ** 2) / v_hi
+        log_f_g = np.logaddexp(lp_lo, lp_hi)
+        if float(np.min(log_f_g)) < min(float(log_f_g[0]), float(log_f_g[-1])):
+            y_val = float(grid[int(np.argmin(log_f_g))])
+            out = np.zeros_like(biconn)
+            out[idx[y >= y_val]] = True
+            if eu is None or ev is None or ce is None or _sub_carries_cocycle(len(biconn), eu, ev, ce, out):
+                return out
+    return pos_mask.copy()
 
 
 def weighted_rips_h1(
@@ -815,11 +1128,19 @@ def weighted_rips_h1(
             lv_arr = np.asarray(lv_list, dtype=int)
             lc_arr = np.asarray(lc_list, dtype=np.float64)
             ld_arr = np.asarray(ld_list, dtype=np.float64)
-            theta_full, eta_out, w_out, harm_speed = _solve_harmonic_on_graph(M_c, lu_arr, lv_arr, lc_arr, ld_arr)
             out_sub = np.arange(M_c, dtype=int)
             out_eu, out_ev = lu_arr, lv_arr
+            rank_h = _canonical_metric_node_rank(D_c)
+            theta_full, eta_out, w_out, harm_speed = _solve_harmonic_on_graph(
+                M_c, lu_arr, lv_arr, lc_arr, ld_arr, pin_rank=rank_h,
+            )
         else:
-            theta_sub, eta_out, w_out, harm_speed_sub = _solve_harmonic_on_graph(Ms, edges_u, edges_v, c_e, d_e)
+            out_sub = sub_idx
+            out_eu, out_ev = edges_u, edges_v
+            rank_h = _canonical_metric_node_rank(Ds)
+            theta_sub, eta_out, w_out, harm_speed_sub = _solve_harmonic_on_graph(
+                Ms, edges_u, edges_v, c_e, d_e, pin_rank=rank_h,
+            )
             if Ms < M_c:
                 D_lift = D_c[:, sub_idx]
                 W_lift = np.exp(-(D_lift ** 2) / (4.0 * max(eps_obs, float(np.median(eps_c)))))
@@ -829,13 +1150,18 @@ def weighted_rips_h1(
             else:
                 theta_full = theta_sub
                 harm_speed = harm_speed_sub
-            out_sub = sub_idx
-            out_eu, out_ev = edges_u, edges_v
 
-        hs_max = float(np.max(harm_speed)) if len(harm_speed) > 0 else 0.0
-        pos_hs = harm_speed[harm_speed > 1e-6 * hs_max] if hs_max > 0.0 else harm_speed[:0]
-        hs_med = float(np.median(pos_hs)) if len(pos_hs) > 0 else 1.0
-        core_mask = (harm_speed > 0.10 * hs_med) if hs_max > 0.0 else np.zeros(M_c, dtype=bool)
+        out_ce = lc_arr if (has_motion and len(lu_list) >= 3) else c_e
+        m_bic_g = _biconnected_cocycle_mask(len(out_sub), out_eu, out_ev, out_ce)
+        obs_g = harm_speed if len(out_sub) == M_c else harm_speed_sub
+        core_g = _bic_bimodal_harmonic_core(obs_g, m_bic_g, eu=out_eu, ev=out_ev, ce=out_ce)
+        core_mask = core_g if len(out_sub) == M_c else core_g[np.argmin(D_c[:, out_sub], axis=1)]
+
+        eta_out, theta_full, _harm_sgn = _canonicalize_harmonic_sign(
+            rank_h, out_eu, out_ev, eta_out, theta_full, core_mask_sub=core_g,
+        )
+        if _harm_sgn < 0.0:
+            c_e = -c_e
 
         X_obs = np.asarray(X_c, dtype=np.float64) if X_c is not None else Z_c
         if not _is_closed_cycle_supported(
