@@ -13,6 +13,29 @@ from .geometry import nystrom_lift_streaming
 _OBS_TOTAL_COUNT_KEYS = ("total_counts", "n_counts", "nCount_RNA", "n_umi", "total_umis")
 
 
+def _obs_to_float64(col) -> np.ndarray:
+    """Convert an AnnData.obs column (including pandas nullable/object columns with pd.NA) to float64."""
+    try:
+        return np.asarray(col.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64)
+    except TypeError:
+        return np.asarray(col.to_numpy(dtype=np.float64), dtype=np.float64)
+
+
+def _is_numeric_obs_column(col) -> bool:
+    """Return True for numpy or pandas nullable numeric obs columns, excluding booleans."""
+    dtype = getattr(col, "dtype", None)
+    if dtype is not None:
+        try:
+            import pandas as pd
+            return bool(pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype))
+        except ImportError:
+            pass
+        if isinstance(dtype, np.dtype):
+            return bool(np.issubdtype(dtype, np.number) and not np.issubdtype(dtype, np.bool_))
+    arr = np.asarray(col.to_numpy())
+    return bool(np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.bool_))
+
+
 def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray:
     """
     Project Rheon's mesoscopic directed transition operator P_dir cleanly onto any 2D/3D
@@ -101,16 +124,33 @@ def embed_anndata(
         X = np.asarray(ad_tmp.obsm["X_pca"])
         ad.obsm[use_rep] = X
 
-    time_labels = ad.obs[time_key].to_numpy(dtype=np.float64) if time_key is not None else None
-    potency_prior = ad.obs[potency_key].to_numpy(dtype=np.float64) if potency_key is not None else None
+    time_labels = _obs_to_float64(ad.obs[time_key]) if time_key is not None else None
+    potency_prior = _obs_to_float64(ad.obs[potency_key]) if potency_key is not None else None
     velocity_prior = np.asarray(ad.obsm[velocity_key], dtype=np.float64) if velocity_key is not None else None
 
     root_arg = root
-    if isinstance(root, str):
-        if root_cluster_key is not None and root_cluster_key in ad.obs:
-            root_arg = (ad.obs[root_cluster_key].astype(str).to_numpy() == root)
-        elif root in ad.obs_names:
-            root_arg = int(ad.obs_names.get_loc(root))
+    if root is not None and root_cluster_key is not None:
+        if root_cluster_key not in ad.obs:
+            raise ValueError(f"root_cluster_key={root_cluster_key!r} not found in adata.obs.")
+        if isinstance(root, (bool, np.bool_)) or not isinstance(root, (str, int, np.integer)):
+            raise ValueError("root must be a cluster label (str or int) when root_cluster_key is provided.")
+        col = ad.obs[root_cluster_key]
+        eq = col == root
+        mask = np.asarray(eq.fillna(False).to_numpy() if hasattr(eq, "fillna") else eq, dtype=bool)
+        if not np.any(mask) and isinstance(root, str):
+            mask = np.asarray(col.astype(str).to_numpy() == root, dtype=bool)
+            if hasattr(col, "notna"):
+                mask &= np.asarray(col.notna().to_numpy(), dtype=bool)
+        if not np.any(mask):
+            raise ValueError(f"root={root!r} matched 0 cells in adata.obs[{root_cluster_key!r}].")
+        root_arg = mask
+    elif isinstance(root, str):
+        if root in ad.obs_names:
+            loc = ad.obs_names.get_loc(root)
+            if isinstance(loc, (int, np.integer)) and not isinstance(loc, (bool, np.bool_)):
+                root_arg = int(loc)
+            else:
+                root_arg = np.asarray(ad.obs_names == root, dtype=bool)
         else:
             raise ValueError(f"root={root!r} not found in obs_names and root_cluster_key not provided.")
 
@@ -132,9 +172,9 @@ def embed_anndata(
     else:
         for _ck in _OBS_TOTAL_COUNT_KEYS:
             if _ck in ad.obs:
-                _vals = ad.obs[_ck].to_numpy()
-                if np.issubdtype(_vals.dtype, np.number):
-                    counts = _DeclaredTotalCounts(ad.X, np.asarray(_vals, dtype=np.float64), key=_ck)
+                _col = ad.obs[_ck]
+                if _is_numeric_obs_column(_col):
+                    counts = _DeclaredTotalCounts(ad.X, _obs_to_float64(_col), key=_ck)
                     counts_source = f"X+obs[{_ck!r}]"
                     break
 
@@ -162,7 +202,7 @@ def embed_anndata(
     ad.obsm["rheon_velocity"] = model.velocity_
 
     if embedding_key is not None and embedding_key in ad.obsm:
-        emb_suffix = embedding_key.replace("X_", "")
+        emb_suffix = embedding_key.removeprefix("X_")
         ad.obsm[f"rheon_velocity_{emb_suffix}"] = project_velocity_to_embedding(model, ad.obsm[embedding_key])
 
     ad.uns["rheon"] = {
