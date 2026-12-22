@@ -41,8 +41,8 @@ def _benjamini_hochberg(pvals: np.ndarray) -> np.ndarray:
 
 
 def _ensure_row_sliceable_sparse(mat):
-    """Convert non-row-sliceable sparse formats (e.g. COO, DIA, BSR) to CSR once; keep CSR/CSC/LIL/DOK/backed untouched."""
-    if sp.issparse(mat) and getattr(mat, "format", None) not in ("csr", "csc", "lil", "dok"):
+    """Convert non-CSR/CSC 2D sparse formats (COO, DIA, BSR, LIL, DOK) to CSR once; keep CSR/CSC/backed untouched."""
+    if sp.issparse(mat) and getattr(mat, "ndim", 2) == 2 and getattr(mat, "format", None) not in ("csr", "csc"):
         return mat.tocsr()
     return mat
 

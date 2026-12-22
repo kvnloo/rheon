@@ -239,6 +239,8 @@ class Rheon:
         """Fit Rheon on an (N, D) biological manifold embedding (dense, scipy.sparse, or backed h5py)."""
         if not _is_lazy_matrix(X):
             X = np.asarray(X)
+        else:
+            X = _ensure_row_sliceable_sparse(X)
         N, D = _validate_matrix_streaming(X, name="X", min_rows=4, min_cols=0)
 
         if root is not None:
@@ -264,6 +266,8 @@ class Rheon:
         if velocity_prior is not None:
             if not _is_lazy_matrix(velocity_prior):
                 velocity_prior = np.asarray(velocity_prior, dtype=np.float64)
+            else:
+                velocity_prior = _ensure_row_sliceable_sparse(velocity_prior)
             _validate_matrix_streaming(velocity_prior, name="velocity_prior", expected_cols=D, min_rows=N, min_cols=0)
             if velocity_prior.shape[0] != N:
                 raise ValueError(f"velocity_prior must have shape ({N}, {D}) with finite values.")
@@ -1060,6 +1064,8 @@ class Rheon:
             raise RuntimeError("Call fit() before transform().")
         if not _is_lazy_matrix(X_new):
             X_new = np.asarray(X_new)
+        else:
+            X_new = _ensure_row_sliceable_sparse(X_new)
         D_fit = int(self.sub_["D"])
         N_new, _ = _validate_matrix_streaming(X_new, name="X_new", expected_cols=D_fit, min_rows=1, min_cols=0)
         has_root_dist = getattr(self, "root_dist_lm_", None) is not None
