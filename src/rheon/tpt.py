@@ -270,6 +270,9 @@ def diffusion_tensor_origin(
     (matching the heat-kernel tip-isolation scale) and smoothed by P1 @ (P1 @ d_eff).
     Averaging across dyadic diffusion scales rejects microscopic noise-tube fluctuations
     while isolating multipotent branch hubs and high-dimensional progenitor states.
+
+    Retained as a standalone backward-compatible utility; ``Rheon.fit()`` uses
+    ``rayleigh_diffusion_origin`` for unrooted origin selection.
     """
     Mc = P1.shape[0]
     r = Z_c.shape[1]

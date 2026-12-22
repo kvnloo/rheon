@@ -38,7 +38,9 @@ from .tpt import (
     compute_cyclic_velocity,
 )
 from .drivers import (
+    _DeclaredTotalCounts,
     _ResolvedCounts,
+    _ensure_row_sliceable_sparse,
     resolve_counts_matrix,
     shannon_transcriptional_entropy,
     score_switch_genes,
@@ -270,6 +272,12 @@ class Rheon:
                 counts = np.asarray(counts)
             if len(getattr(counts, "shape", ())) != 2 or counts.shape[0] != N:
                 raise ValueError(f"counts must be a 2D matrix with N={N} rows.")
+            if isinstance(counts, _DeclaredTotalCounts):
+                mat_rs = _ensure_row_sliceable_sparse(counts.matrix)
+                if mat_rs is not counts.matrix:
+                    counts = _DeclaredTotalCounts(mat_rs, counts.total_counts, key=counts.key)
+            else:
+                counts = _ensure_row_sliceable_sparse(counts)
 
         if D == 0:
             rd_note = " root_distance_ is set to NaN." if root is not None else ""
@@ -318,6 +326,7 @@ class Rheon:
             self.vel_lm_orig_ = np.zeros((0, 0), dtype=np.float64)
             self.growth_lm_ = np.zeros(0, dtype=np.float64)
             self.static_lm_ = np.zeros(0, dtype=bool)
+            self.comp_lm_ = np.zeros(0, dtype=np.int64)
             self.branch_lm_ = np.zeros(0, dtype=int)
             self.P_dir_lm_ = np.zeros((0, 0), dtype=np.float64)
             self.fate_lm_ = np.zeros((0, 0), dtype=np.float64)
@@ -380,7 +389,7 @@ class Rheon:
         M = sub["M"]
         Z = sub["Z"]
         gd = sub["gd"]
-        self.rank_branch_ = str(gd.get("rank_branch", "pass1_gd"))
+        self.rank_branch_ = str(gd.get("rank_branch", "pass1"))
         d_emb = Z.shape[1]
 
         self.phi_lm_ = np.full(M, np.nan, dtype=np.float64)
@@ -488,17 +497,30 @@ class Rheon:
                         "mass_c": mu_c, "d_c": float(np.median([m_c["d_c"] for m_c in members])),
                         "K_c": Ku, "adj_local_c": None,
                         "op_one": {"P": P_sym_u, "pi": pi_sym_u, "evals": ev_u, "psi": psi_u, "mu": mu_u},
-                        "mu1": mu1_u, "force_mp_static": False,
+                        "mu1": mu1_u,
                     })
                 comp_list = merged
+
+        # Build final post-WFR component labels for all M landmarks and mark unvisited zero-cell landmarks static
+        comp_lm_final = np.full(M, -1, dtype=np.int64)
+        for new_cid, comp in enumerate(comp_list):
+            comp_lm_final[comp["lm_idx"]] = new_cid
+        unvisited_lm = comp_lm_final < 0
+        if np.any(unvisited_lm):
+            self.static_lm_[unvisited_lm] = True
+            orig_comp = np.asarray(sub["comp_lm"], dtype=np.int64)
+            _, inv_unv = np.unique(orig_comp[unvisited_lm], return_inverse=True)
+            comp_lm_final[unvisited_lm] = len(comp_list) + inv_unv
+        self.comp_lm_ = comp_lm_final
+        sub["comp_lm"] = self.comp_lm_
+        sub["comp_cell"] = self.comp_lm_[sub["argmax_lm"]]
 
         n_comps_tot = max(1, len(comp_list))
         n_comps_h1 = max(
             1,
             sum(
                 1 for c in comp_list
-                if (not c["force_mp_static"])
-                and c["op_one"] is not None
+                if c["op_one"] is not None
                 and c["M_c"] >= 12
                 and c["D2_c"].size > 0
                 and float(np.max(c["D2_c"])) > 0.0
@@ -523,15 +545,14 @@ class Rheon:
             D_geo_c = None
             precomp_varadhan_c: Optional[np.ndarray] = None
             if explicit_root_lms is not None and self.root_dist_lm_ is not None:
-                if is_zero_diam or comp["force_mp_static"] or comp["op_one"] is None:
-                    if is_zero_diam or Mc <= 1 or float(gd.get("rms_scale", 0.0)) <= 0.0:
-                        self.root_dist_lm_[lm_c] = 0.0
-                    else:
-                        d_euc_r = np.min(Dc[explicit_root_lms], axis=0)
-                        d_max_r = float(np.max(d_euc_r))
-                        self.root_dist_lm_[lm_c] = d_euc_r / d_max_r if d_max_r > 1e-12 else 0.0
-                elif Mc <= 1:
+                if is_zero_diam or Mc <= 1:
                     self.root_dist_lm_[lm_c] = 0.0
+                elif comp["op_one"] is None:
+                    d_euc_r = np.min(Dc[:, explicit_root_lms], axis=1)
+                    d_max_r = float(np.max(d_euc_r))
+                    self.root_dist_lm_[lm_c] = (
+                        d_euc_r / d_max_r if d_max_r > 1e-12 else np.zeros(Mc, dtype=np.float64)
+                    )
                 else:
                     edge_mask_c, edge_len_c, D_geo_c = sparse_local_graph(
                         Dc, comp["K_c"], adj_local=comp.get("adj_local_c"),
@@ -547,23 +568,18 @@ class Rheon:
                         (d_lm_r - d_min_r) / d_span_r if d_span_r > 1e-12 else np.zeros(Mc, dtype=np.float64)
                     )
 
-            if is_zero_diam or comp["force_mp_static"] or comp["op_one"] is None:
+            if is_zero_diam or comp["op_one"] is None:
                 if has_explicit_root_c:
                     rooted_comp_abstained = True
                 self.static_lm_[lm_c] = True
-                pre_exit = (
-                    "zero_diameter" if is_zero_diam
-                    else ("force_mp_static" if comp["force_mp_static"] else "no_operator")
-                )
-                comp_info = {
+                exit_lbl = "zero_diameter" if is_zero_diam else "mp_isotropic_noise"
+                self.components_.append({
                     "cid": comp["cid"], "regime": "static", "is_static": True,
-                    "static_exit": pre_exit,
+                    "static_exit": exit_lbl,
+                    "static_reason": exit_lbl,
                     "n_cycles": 0, "n_roots": 0, "n_terminals": 0,
                     "orientation_identifiable": False,
-                }
-                if is_zero_diam:
-                    comp_info["static_reason"] = "zero_diameter"
-                self.components_.append(comp_info)
+                })
                 continue
 
             if len(cell_c) > 16384:
@@ -956,6 +972,8 @@ class Rheon:
             },
             theta_lm=self.theta_lm_ if self.n_cycles_ > 0 else None,
             device=sub["device"],
+            lm_comp=self.comp_lm_,
+            owner_lm=sub["argmax_lm"],
         )
 
         self.is_static_ = lifted["is_static_prob"] > 0.5
@@ -1080,6 +1098,7 @@ class Rheon:
             theta_lm=self.theta_lm_ if self.n_cycles_ > 0 else None,
             device=self.sub_["device"],
             out2_dtype=fit_out2_dtype,
+            lm_comp=getattr(self, "comp_lm_", None),
         )
         z_ref = self.sub_["z_sorted"]
         z_new = lifted["z_cell"]

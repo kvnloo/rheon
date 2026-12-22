@@ -23,13 +23,17 @@ def _benjamini_hochberg(pvals: np.ndarray) -> np.ndarray:
     p = np.asarray(pvals, dtype=np.float64)
     q = np.ones_like(p)
     if p.ndim == 1:
-        m = len(p)
+        fin = np.isfinite(p)
+        m = int(np.sum(fin))
         if m == 0:
             return q
-        order = np.argsort(p)
-        ranked = p[order] * (float(m) / np.arange(1, m + 1, dtype=np.float64))
+        pf = p[fin]
+        order = np.argsort(pf)
+        ranked = pf[order] * (float(m) / np.arange(1, m + 1, dtype=np.float64))
         q_ord = np.minimum.accumulate(ranked[::-1])[::-1]
-        q[order] = np.clip(q_ord, 0.0, 1.0)
+        qf = np.empty(m, dtype=np.float64)
+        qf[order] = np.clip(q_ord, 0.0, 1.0)
+        q[fin] = qf
         return q
     for k in range(p.shape[1]):
         q[:, k] = _benjamini_hochberg(p[:, k])
@@ -102,6 +106,10 @@ def score_switch_genes(
         return (z, np.ones_like(z), np.ones_like(z)) if return_stats else z
 
     Gv = G_lm[valid]
+    bad_g = ~np.all(np.isfinite(Gv), axis=0)
+    if np.any(bad_g):
+        Gv = Gv.copy()
+        Gv[:, bad_g] = 0.0
     Gv = (Gv - Gv.mean(axis=0, keepdims=True)) / (np.std(Gv, axis=0, keepdims=True) + 1e-8)
     phi = pseudotime_lm[valid]
     qv = fate_probs_lm[valid]
@@ -146,7 +154,13 @@ def score_switch_genes(
                 pvals[:, k] = np.clip(2.0 * student_t.sf(t_stat, df=df), 0.0, 1.0)
 
     if return_stats:
-        return scores, pvals, _benjamini_hochberg(pvals)
+        if np.any(bad_g):
+            p_bh = pvals.copy()
+            p_bh[bad_g, :] = np.nan
+            qvals = _benjamini_hochberg(p_bh)
+        else:
+            qvals = _benjamini_hochberg(pvals)
+        return scores, pvals, qvals
     return scores
 
 
@@ -160,8 +174,10 @@ def rank_driver_genes(
     names = [str(g) for g in gene_names] if gene_names is not None else [f"gene_{i}" for i in range(G)]
     ranked = {}
     for k in range(K):
-        order = np.argsort(scores[:, k])[::-1][:top_n]
-        ranked[k] = [(names[int(i)], float(scores[i, k])) for i in order]
+        col = np.asarray(scores[:, k], dtype=np.float64)
+        pos = np.flatnonzero(np.isfinite(col) & (col > 0.0))
+        order = pos[np.argsort(-col[pos], kind="stable")][:top_n]
+        ranked[k] = [(names[int(i)], float(col[i])) for i in order]
     return ranked
 
 
@@ -646,7 +662,8 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
         n_rows, n_cols = int(counts.shape[0]), int(counts.shape[1])
         if n_rows == 0 or n_cols == 0:
             return _ResolvedCounts("empty", None, False, "", n_rows, n_cols)
-        base = resolve_counts_matrix(counts.matrix, chunk_size=chunk_size, warn=False)
+        mat = _ensure_row_sliceable_sparse(counts.matrix)
+        base = resolve_counts_matrix(mat, chunk_size=chunk_size, warn=False)
         if base.mode == "empty":
             return base
         if base.mode == "raw_int":
@@ -654,7 +671,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
             # (otherwise e.g. integer-valued S * C / L_i must be reconstructed via total_counts).
             L_decl = np.asarray(counts.total_counts, dtype=np.float64)
             sums_match = True
-            for is_sp, s0, s1, a, _, c in _iter_count_chunks(counts.matrix, chunk_size):
+            for is_sp, s0, s1, a, _, c in _iter_count_chunks(mat, chunk_size):
                 if is_sp:
                     rsums = np.zeros(s1 - s0, dtype=np.float64)
                     counts_per_row = np.diff(a)
@@ -669,7 +686,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
             if sums_match:
                 return base
         for is_log in (True, False):
-            rec = _resolve_with_obs_totals(counts.matrix, counts.total_counts, is_log=is_log, chunk_size=chunk_size)
+            rec = _resolve_with_obs_totals(mat, counts.total_counts, is_log=is_log, chunk_size=chunk_size)
             if rec is not None:
                 view, _ = rec
                 return _ResolvedCounts("inverted_obs_total", view, True, "", n_rows, n_cols)
@@ -681,6 +698,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
     n_rows, n_cols = int(counts.shape[0]), int(counts.shape[1])
     if n_rows == 0 or n_cols == 0:
         return _ResolvedCounts("empty", None, False, "", n_rows, n_cols)
+    counts = _ensure_row_sliceable_sparse(counts)
 
     orig_dtype = getattr(counts, "dtype", None)
     if orig_dtype is not None:

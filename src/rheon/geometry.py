@@ -1440,6 +1440,8 @@ def nystrom_lift_streaming(
     device: str = "cpu",
     batch_size: int = 16384,
     out2_dtype=None,
+    lm_comp: np.ndarray | None = None,
+    owner_lm: np.ndarray | None = None,
 ) -> dict:
     """Streaming O(N * M) Nystrom partition-of-unity lifting (CPU or CUDA); uses float32 for 2D outputs at N > 50k."""
     N = X_den.shape[0]
@@ -1457,6 +1459,24 @@ def nystrom_lift_streaming(
         out["cyclic_phase"] = np.full(N, np.nan, dtype=np.float64)
     z_cell = np.empty(N, dtype=np.float64)
     argmax_lm = np.empty(N, dtype=np.int32)
+
+    use_comp_mask = False
+    lm_comp_arr: np.ndarray | None = None
+    owner_arr: np.ndarray | None = None
+    if lm_comp is not None:
+        lm_comp_arr = np.asarray(lm_comp, dtype=np.int64)
+        if lm_comp_arr.ndim != 1 or lm_comp_arr.shape[0] != Z.shape[0]:
+            raise ValueError(
+                f"lm_comp must be 1D of length M={Z.shape[0]}, got shape {lm_comp_arr.shape}."
+            )
+        if lm_comp_arr.size > 0 and int(lm_comp_arr.min()) != int(lm_comp_arr.max()):
+            use_comp_mask = True
+            if owner_lm is not None:
+                owner_arr = np.asarray(owner_lm, dtype=np.int64)
+                if owner_arr.ndim != 1 or owner_arr.shape[0] != N:
+                    raise ValueError(
+                        f"owner_lm must be 1D of length N={N}, got shape {owner_arr.shape}."
+                    )
 
     fin_1d = {k: np.isfinite(v) for k, v in fields_1d.items()}
     val_1d = {k: np.where(fin_1d[k], v, 0.0) for k, v in fields_1d.items()}
@@ -1478,6 +1498,13 @@ def nystrom_lift_streaming(
                 sth_t = torch.as_tensor(sin_th, dtype=t_dtype, device="cuda")
                 cth_t = torch.as_tensor(cos_th, dtype=t_dtype, device="cuda")
                 fth_t = torch.as_tensor(fin_th, dtype=t_dtype, device="cuda")
+            lm_comp_t = (
+                torch.as_tensor(lm_comp_arr, dtype=torch.int64, device="cuda")
+                if use_comp_mask
+                else None
+            )
+            zero_t = torch.zeros((), dtype=t_dtype, device="cuda") if use_comp_mask else None
+            neg_inf_t = torch.tensor(float("-inf"), dtype=t_dtype, device="cuda") if use_comp_mask else None
 
             bs = max(batch_size, 32768) if N > 50000 else batch_size
             for s0 in range(0, N, bs):
@@ -1486,11 +1513,30 @@ def nystrom_lift_streaming(
                 xb_n2 = (Xb * Xb).sum(dim=1)
                 D2 = torch.clamp(xb_n2[:, None] + z_norm2[None, :] - 2.0 * (Xb @ Z_t.T), min=0.0)
                 A = -D2 * inv_t[None, :]
-                argmax_lm[s0:s1] = torch.argmax(A, dim=1).cpu().numpy().astype(np.int32)
+                am_t = torch.argmax(A, dim=1)
+                am_np = am_t.cpu().numpy().astype(np.int32)
+                argmax_lm[s0:s1] = am_np
                 K = torch.exp(A)
                 z_cell[s0:s1] = K.sum(dim=1).cpu().numpy().astype(np.float64)
-                A_shift = A - A.max(dim=1, keepdim=True).values
-                W = torch.exp(A_shift)
+                if use_comp_mask:
+                    if owner_arr is not None:
+                        own_comp_np = lm_comp_arr[owner_arr[s0:s1]]
+                        own_comp_t = torch.as_tensor(own_comp_np, dtype=torch.int64, device="cuda")
+                        same_c = lm_comp_t[None, :] == own_comp_t[:, None]
+                        if np.array_equal(own_comp_np, lm_comp_arr[am_np]):
+                            A_shift = A - A.max(dim=1, keepdim=True).values
+                            W = torch.where(same_c, torch.exp(A_shift), zero_t)
+                        else:
+                            A_m = torch.where(same_c, A, neg_inf_t)
+                            A_shift = A_m - A_m.max(dim=1, keepdim=True).values
+                            W = torch.where(same_c, torch.exp(A_shift), zero_t)
+                    else:
+                        same_c = lm_comp_t[None, :] == lm_comp_t[am_t][:, None]
+                        A_shift = A - A.max(dim=1, keepdim=True).values
+                        W = torch.where(same_c, torch.exp(A_shift), zero_t)
+                else:
+                    A_shift = A - A.max(dim=1, keepdim=True).values
+                    W = torch.exp(A_shift)
                 W = W / (W.sum(dim=1, keepdim=True) + 1e-30)
                 for k in fields_1d:
                     wf_t = W @ f1_fin_t[k]
@@ -1507,7 +1553,7 @@ def nystrom_lift_streaming(
                     ang = np.arctan2(s_v, c_v) % (2.0 * np.pi)
                     ang[wft < 0.5] = np.nan
                     out["cyclic_phase"][s0:s1] = ang
-            del Z_t, z_norm2, inv_t
+            del Z_t, z_norm2, inv_t, lm_comp_t, zero_t, neg_inf_t
             torch.cuda.empty_cache()
     else:
         Z_w = np.ascontiguousarray(Z, dtype=np.float64)
@@ -1516,6 +1562,7 @@ def nystrom_lift_streaming(
         bs = min(batch_size, N)
         W_buf = np.empty((bs, M_z), dtype=np.float64)
         G_buf = np.empty((bs, M_z), dtype=np.float64)
+        same_buf = np.empty((bs, M_z), dtype=bool) if use_comp_mask else None
         fin_f = {k: fin_1d[k].astype(np.float64) for k in fields_1d}
         fin_groups: dict[bytes, list[str]] = {}
         for k in fields_1d:
@@ -1535,11 +1582,32 @@ def nystrom_lift_streaming(
             np.maximum(W, 0.0, out=W)
             np.negative(W, out=W)
             W *= inv_4eps[None, :]
-            argmax_lm[s0:s1] = np.argmax(W, axis=1).astype(np.int32)
+            am_b = np.argmax(W, axis=1).astype(np.int32)
+            argmax_lm[s0:s1] = am_b
             np.exp(W, out=G)
             z_cell[s0:s1] = G.sum(axis=1)
-            W -= np.max(W, axis=1, keepdims=True)
-            np.exp(W, out=W)
+            if use_comp_mask:
+                same_c = same_buf[:b]
+                if owner_arr is not None:
+                    own_comp = lm_comp_arr[owner_arr[s0:s1]]
+                    np.equal(lm_comp_arr[None, :], own_comp[:, None], out=same_c)
+                    if np.array_equal(own_comp, lm_comp_arr[am_b]):
+                        W -= np.max(W, axis=1, keepdims=True)
+                        np.exp(W, out=W)
+                        W *= same_c
+                    else:
+                        W[~same_c] = -np.inf
+                        W -= np.max(W, axis=1, keepdims=True)
+                        np.exp(W, out=W)
+                else:
+                    own_comp = lm_comp_arr[am_b]
+                    np.equal(lm_comp_arr[None, :], own_comp[:, None], out=same_c)
+                    W -= np.max(W, axis=1, keepdims=True)
+                    np.exp(W, out=W)
+                    W *= same_c
+            else:
+                W -= np.max(W, axis=1, keepdims=True)
+                np.exp(W, out=W)
             W /= (W.sum(axis=1, keepdims=True) + 1e-30)
             for ks in fin_groups.values():
                 wf = W @ fin_f[ks[0]]
@@ -1822,7 +1890,7 @@ def build_mesoscopic_substrate(
                 "cid": 0, "lm_idx": np.arange(M0), "cell_idx": np.arange(N),
                 "M_c": M0, "N_c": N, "Z_c": Z, "D2_c": D2, "eps_c": eps_a, "eps_bar": eps0,
                 "mass_c": st["mass"], "d_c": float(D), "K_c": np.exp(-D2 / (4.0 * eps0)),
-                "op_one": None, "mu1": 1.0, "force_mp_static": True,
+                "op_one": None, "mu1": 1.0,
             }],
         }
 
@@ -1937,7 +2005,7 @@ def build_mesoscopic_substrate(
             "M_c": Mc, "N_c": len(cell_c), "Z_c": Zc, "D2_c": D2c,
             "eps_c": eps_c, "eps_bar": eps_bar_c, "mass_c": mc, "d_c": d_c,
             "K_c": Kc, "adj_local_c": adj_c, "op_one": op_one,
-            "mu1": mu1, "force_mp_static": False,
+            "mu1": mu1,
         })
 
     vel_raw_lm = vel_par_lm = vel_raw_gram = None
@@ -2669,7 +2737,7 @@ def _is_poisson_compositional_null(
         return {"is_null": False, "poisson_mp_ratio": mp_ratio, "counts_coupling_z": z_rv}
 
     st_res = test_component_static_null(
-        Xr, {"M_c": max(n, 16), "force_mp_static": False}, seed=seed,
+        Xr, {"M_c": max(n, 16)}, seed=seed,
     )
     return {
         "is_null": bool(st_res["is_static"]),
@@ -2688,23 +2756,23 @@ def test_component_static_null(
     counts_idx: np.ndarray | None = None,
 ) -> dict:
     """
-    Unified universal static-null abstention test combining:
-      1. Unimodal Gaussian null in the whitened Gavish-Donoho subspace Y in R^{N_c x r}
-         (Schwarz BIC with T_JB + T_R + T_sph4, plus whitened local sphericity for r >= 2
-         to detect rotational symmetries of order >= 5 blind to 4th-order moments).
-      2. Locally isotropic non-Gaussian null in the unwhitened Gavish-Donoho subspace
-         (Gauss-Weierstrass local John sphericity against the exact Kantorovich-orthant
-         supremum 1 / (pi * (pi - 2))), which abstains on uniform convex solids (disks, squares,
-         cubes, balls), heavy-tailed isotropic clouds, and overlapping isotropic cluster
-         mixtures (bimodal and multi-cluster clouds) while retaining 1-D filaments, branching
-         trees, and curved sheets. When r_gd == 1 and a second nonzero axis exists, that axis
-         is paired with the spike (reusing the existing decomposition with zero extra SVD)
-         to compare within-mode spread against transverse noise variance.
+    Minimal unified static-null abstention test with 3 orthogonal statistical exits
+    (plus structural size and zero-variance domain guards):
+
+      1. ``gaussian_null_bic``: affine-invariant unimodal Gaussian null in the whitened
+         Gavish-Donoho subspace ``Y`` (Schwarz BIC on Jarque-Bera + Mahalanobis radial
+         variance + 4th-order spherical-harmonic U-statistic, guarded for ``r >= 2`` by
+         whitened local sphericity ``sph_y <= 1.0`` so symmetric stars and crosses cannot
+         falsely abstain).
+      2. ``locally_isotropic_null``: Gauss-Weierstrass local John sphericity against the exact
+         Kantorovich-orthant supremum ``1 / (pi * (pi - 2))`` in the unwhitened (or Student-t
+         precision-weighted for heavy-tailed inputs) subspace ``U_loc``.
+      3. ``poisson_compositional_null``: count-matrix UMI depth-artifact test
+         (Bandeira-van Handel + TW1 truncated Pearson residual bulk + depth-residualized Haar
+         RV coupling) when ``counts`` are supplied.
     """
     if has_significant_h1 or has_significant_flux:
         return {"is_static": False, "reason": "h1_or_flux", "static_exit": "none", "delta_bic": 100.0}
-    if comp.get("force_mp_static", False):
-        return {"is_static": True, "reason": "mp_isotropic_noise", "static_exit": "force_mp_static", "delta_bic": -10.0}
 
     N_c = X_orig_c.shape[0]
     if N_c < 4 or comp["M_c"] < 3:
@@ -2723,26 +2791,24 @@ def test_component_static_null(
     gd_c = gavish_donoho_denoise(X_sub, max_rows=X_sub.shape[0], seed=seed, device="cpu")
     rb_c = gd_c["rank_branch"]
     r_gd = gd_c.get("r_subspace", gd_c["r_gd"])
-    if r_gd == 0 or gd_c["rms_scale"] <= 0.0:
+    Xc = X_sub - gd_c["mean"]
+    U_sig = Xc @ gd_c["V_r"] if r_gd > 0 else np.empty((X_sub.shape[0], 0), dtype=np.float64)
+    std_sig = np.std(U_sig, axis=0) if U_sig.shape[1] > 0 else np.zeros(0, dtype=np.float64)
+    keep = std_sig > 1e-10 * (float(np.max(std_sig)) + 1e-12) if std_sig.size > 0 else np.zeros(0, dtype=bool)
+    if r_gd == 0 or gd_c["rms_scale"] <= 0.0 or not np.any(keep):
+        exit_lbl = "zero_diameter" if (gd_c["rms_scale"] <= 0.0 or (r_gd > 0 and not np.any(keep))) else "mp_isotropic_noise"
         return {
-            "is_static": True, "reason": "mp_isotropic_noise",
-            "static_exit": "gd_zero_rank", "rank_branch": rb_c, "delta_bic": -10.0,
+            "is_static": True, "reason": exit_lbl,
+            "static_exit": exit_lbl, "rank_branch": rb_c, "delta_bic": -10.0,
         }
 
-    Xc = X_sub - gd_c["mean"]
-    U_sig = Xc @ gd_c["V_r"]
-    std_sig = np.std(U_sig, axis=0)
-    keep = std_sig > 1e-10 * (float(np.max(std_sig)) + 1e-12)
-    if not np.any(keep):
-        return {
-            "is_static": True, "reason": "constant",
-            "static_exit": "constant_subspace", "rank_branch": rb_c, "delta_bic": -10.0,
-        }
     Y_sig = U_sig[:, keep] / std_sig[keep]
     r_eff = Y_sig.shape[1]
     n_obs = float(len(Y_sig))
 
-    # Exact chi^2_{2r} Jarque-Bera + chi^2_1 Mahalanobis radial variance statistic
+    # Exit 1: Affine-invariant unimodal Gaussian null (chi^2_{2r} Jarque-Bera + chi^2_1 radial variance
+    # + 4th-order spherical harmonic degenerate U-statistic on S^{r-1}, guarded for r >= 2 by whitened
+    # local sphericity so symmetric stars/crosses cannot falsely abstain).
     skew = np.mean(Y_sig ** 3, axis=0)
     ex_kurt = np.mean(Y_sig ** 4, axis=0) - 3.0
     t_jb = float(np.sum((n_obs / 6.0) * (skew ** 2 + 0.25 * (ex_kurt ** 2))))
@@ -2752,7 +2818,6 @@ def test_component_static_null(
 
     # Exact rotation-invariant 4th-order spherical harmonic degenerate U-statistic on S^{r-1} (r >= 2):
     # E[(u_1.u_2)^4] = 3 / (r*(r+2)), Var = (2/(n_s*(n_s-1))) * (105/(r*(r+2)*(r+4)*(r+6)) - E^2).
-    # Eliminates degenerate-eigenvalue PCA-rotation blind spots (e.g. symmetric +- crosses) with 1 exact BIC dof.
     t_sph4 = 0.0
     dof_bic = 2 * r_eff + 1
     if r_eff >= 2 and len(Y_sig) >= 16:
@@ -2772,7 +2837,6 @@ def test_component_static_null(
         t_sph4 = float(((g4 - e4) ** 2) / var_g4)
         dof_bic = 2 * r_eff + 2
 
-    # Exact Schwarz BIC with dof_bic degrees of freedom
     delta_bic = (t_jb + t_rad + t_sph4) - float(dof_bic) * float(np.log(max(n_obs, 2.0)))
 
     sph_y: float | None = _local_sphericity_ratio(Y_sig) if (delta_bic <= 0.0 and r_eff >= 2) else None
@@ -2784,31 +2848,35 @@ def test_component_static_null(
             "local_sphericity_ratio": round(float(0.0 if sph_y is None else sph_y), 4),
         }
 
-    # Robustify the unwhitened subspace and local scatter against heavy-tailed spikes via
-    # finite-fourth-moment (nu >= 4) Satterthwaite Student-t ECME; returns None in the Gaussian limit.
-    w_loc: np.ndarray | None = None
+    # Exit 2: Locally isotropic non-Gaussian null (robustified via nu >= 4 Student-t ECME when heavy-tailed).
+    w_kern: np.ndarray | None = None
     t_fit = _fit_student_t_precision_weights(X_sub, gd_c["mean"], gd_c["s"])
     if t_fit is not None:
         mu_t, w_loc = t_fit
         Xc_loc = X_sub - mu_t
         X_wt = Xc_loc * np.sqrt(w_loc / float(np.mean(w_loc)))[:, None]
         gd_loc = gavish_donoho_denoise(X_wt, max_rows=X_wt.shape[0], seed=seed, device="cpu")
-        if gd_loc.get("r_subspace", gd_loc["r_gd"]) == 0 or gd_loc["rms_scale"] <= 0.0:
+        if gd_loc.get("r_subspace", gd_loc["r_gd"]) > 0 and gd_loc["rms_scale"] > 0.0:
+            U_sig_loc = Xc_loc @ gd_loc["V_r"]
+            U_loc = U_sig_loc
+            V_extra = gd_loc.get("V_extra")
+            if V_extra is not None and V_extra.shape[1] > 0:
+                U_loc = np.hstack([U_loc, Xc_loc @ V_extra])
+            std_loc = np.std(U_loc, axis=0)
+            U_loc = U_loc[:, std_loc > 1e-10 * (float(np.max(std_loc)) + 1e-12)]
+            w_kern = np.minimum(w_loc, 1.0)
+        else:
             return {
-                "is_static": True, "reason": "mp_isotropic_noise",
-                "static_exit": "student_t_gd_zero_rank", "rank_branch": rb_c, "delta_bic": -10.0,
+                "is_static": True, "reason": "locally_isotropic_null",
+                "static_exit": "locally_isotropic_null", "rank_branch": rb_c,
+                "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
+                "local_sphericity_ratio": 0.0,
             }
-        U_sig_loc = Xc_loc @ gd_loc["V_r"]
-        U_loc = U_sig_loc
-        V_extra = gd_loc.get("V_extra")
-        if V_extra is not None and V_extra.shape[1] > 0:
-            U_loc = np.hstack([U_loc, Xc_loc @ V_extra])
-        std_loc = np.std(U_loc, axis=0)
-        U_loc = U_loc[:, std_loc > 1e-10 * (float(np.max(std_loc)) + 1e-12)]
     else:
         gd_loc = gd_c
+        U_sig_loc = U_sig[:, keep]
         V_extra = gd_c.get("V_extra")
-        U_loc = U_sig[:, keep]
+        U_loc = U_sig_loc
         if V_extra is not None and V_extra.shape[1] > 0:
             U_loc = np.hstack([U_loc, Xc @ V_extra])
             std_loc = np.std(U_loc, axis=0)
@@ -2823,20 +2891,13 @@ def test_component_static_null(
         if has_mp_tail
         else 0.0
     )
-    # Cap local kernel weights at 1.0: inliers (delta_i <= d_eff) retain unit weight while
-    # heavy-tailed outliers (delta_i > d_eff) receive Student-t precision weight (nu+d)/(nu+delta).
-    w_kern = None if w_loc is None else np.minimum(w_loc, 1.0)
     sph_u = (
         _local_sphericity_ratio(U_loc, sigma_mp_raw2=sig_raw2, sample_weight=w_kern)
         if U_loc.shape[1] >= 2
         else np.inf
     )
     if sph_u <= 1.0:
-        # Retain whitened-subspace local anisotropy (affine-invariant detection of curved/branching
-        # tangent rotation). When Student-t ECME is active (heavy-tailed inputs such as Pearson
-        # residuals), whiten using the precision-weighted robust subspace and sample_weight=w_kern
-        # so heavy-tailed spikes cannot leak through sph_y.
-        if t_fit is not None and w_kern is not None:
+        if w_kern is not None:
             sw_k = max(float(np.sum(w_kern)), 1e-30)
             mu_yl = (w_kern @ U_sig_loc) / sw_k
             d_yl = U_sig_loc - mu_yl
@@ -2862,6 +2923,8 @@ def test_component_static_null(
         sph_rep = max(sph_u, sph_y_eval)
     else:
         sph_rep = sph_u if (sph_y is None or not np.isfinite(sph_u)) else max(sph_u, sph_y)
+
+    # Exit 3: Orthogonal count-matrix Poisson compositional depth-null test.
     if counts is not None:
         p_null = _is_poisson_compositional_null(X_sub, counts, counts_idx=c_sub_idx, seed=seed)
         if p_null.get("is_null", False):
@@ -2872,6 +2935,7 @@ def test_component_static_null(
                 "local_sphericity_ratio": round(float(sph_rep), 4) if np.isfinite(sph_rep) else None,
                 "poisson_mp_ratio": round(float(p_null["poisson_mp_ratio"]), 4),
             }
+
     return {
         "is_static": False, "reason": "structured_manifold",
         "static_exit": "none", "rank_branch": rb_c,

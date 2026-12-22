@@ -28,6 +28,38 @@ def _is_numeric_obs_column(col) -> bool:
     return bool(pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype))
 
 
+def _to_hdf5_safe_uns(obj):
+    """Convert nested metadata (e.g., list[dict] component summaries) to HDF5-native AnnData uns values."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _to_hdf5_safe_uns(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        if any(isinstance(v, (dict, list, tuple, np.ndarray)) for v in obj):
+            return {str(i): _to_hdf5_safe_uns(v) for i, v in enumerate(obj)}
+        items = [_to_hdf5_safe_uns(v) for v in obj]
+        if items and len({type(v) for v in items}) > 1:
+            return {str(i): v for i, v in enumerate(items)}
+        return items
+    return str(obj)
+
+
+def _hdf5_safe_summary(summary: dict) -> dict:
+    """Return an HDF5-serializable copy of model.summary() with component-keyed dict components."""
+    out = _to_hdf5_safe_uns(summary)
+    comps = summary.get("components", [])
+    out["components"] = {str(i): _to_hdf5_safe_uns(c) for i, c in enumerate(comps)}
+    return out
+
+
 def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray:
     """
     Project Rheon's mesoscopic directed transition operator P_dir cleanly onto any 2D/3D
@@ -52,6 +84,8 @@ def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray
         sub["X_den"], sub["Z"], sub["eps_a"],
         fields_1d={}, fields_2d={"v_emb": v_emb_lm},
         device=sub["device"],
+        lm_comp=getattr(model, "comp_lm_", sub.get("comp_lm")),
+        owner_lm=argmax_lm,
     )
     v_emb = lifted["v_emb"]
     v_emb[model.is_static_] = 0.0
@@ -87,7 +121,7 @@ def embed_anndata(
       - `adata.obsm['rheon_fate_probs']`
       - `adata.obsm['rheon_velocity']`
       - `adata.obsm['rheon_velocity_umap']` (if `embedding_key` is in `adata.obsm`)
-      - `adata.uns['rheon']` (topology summary, roots, terminals, branchpoints, branch graph)
+      - `adata.uns['rheon']` (HDF5-serializable topology summary, roots, terminals, branchpoints, branch graph)
     """
     ad = adata.copy() if copy else adata
 
@@ -193,14 +227,14 @@ def embed_anndata(
         ad.obsm[f"rheon_velocity_{emb_suffix}"] = project_velocity_to_embedding(model, ad.obsm[embedding_key])
 
     ad.uns["rheon"] = {
-        "summary": model.summary(),
-        "rank_branch": model.rank_branch_,
+        "summary": _hdf5_safe_summary(model.summary()),
+        "rank_branch": str(model.rank_branch_),
         "static_exit": [str(c.get("static_exit", "none")) for c in model.components_],
         "roots": model.roots_,
         "terminals": model.terminals_,
         "branchpoints": model.branchpoints_,
-        "branch_graph": model.branch_graph_,
-        "count_mode": model.count_mode_,
+        "branch_graph": _to_hdf5_safe_uns(model.branch_graph_),
+        "count_mode": str(model.count_mode_),
         "counts_source": counts_source,
     }
     return ad, model
