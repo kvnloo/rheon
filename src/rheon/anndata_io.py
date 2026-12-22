@@ -235,7 +235,7 @@ def embed_anndata(
         "branchpoints": model.branchpoints_,
         "branch_graph": _to_hdf5_safe_uns(model.branch_graph_),
         "count_mode": str(model.count_mode_),
-        "counts_source": counts_source,
+        "counts_source": str(counts_source) if counts_source is not None else "none",
     }
     return ad, model
 

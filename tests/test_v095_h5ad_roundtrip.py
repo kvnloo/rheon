@@ -132,7 +132,7 @@ def test_embed_anndata_h5ad_roundtrip_all_regimes(tmp_path):
     ad_null, m_null = embed_anndata(ad_null, use_rep="X_pca", embedding_key=None, device="cpu", random_state=0)
     assert m_null.abstained_ is True
     assert ad_null.obsm["rheon_fate_probs"].shape == (300, 0)
-    assert ad_null.uns["rheon"]["counts_source"] is None
+    assert ad_null.uns["rheon"]["counts_source"] == "none"
 
     ad_zero = anndata.AnnData(X=np.ones((40, 8), dtype=np.float32))
     ad_zero.obsm["X_pca"] = np.ones((40, 8), dtype=np.float64)

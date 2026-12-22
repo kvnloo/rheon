@@ -354,4 +354,4 @@ def test_anndata_declared_count_provenance_precedence():
     ad7 = anndata.AnnData(X=C.copy())
     ad7.obsm["X_pca"] = X_pca
     _, m7 = embed_anndata(ad7, embedding_key=None, device="cpu", random_state=0)
-    assert m7.count_mode_ == "none" and ad7.uns["rheon"]["counts_source"] is None
+    assert m7.count_mode_ == "none" and ad7.uns["rheon"]["counts_source"] == "none"

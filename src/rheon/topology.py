@@ -23,7 +23,7 @@ from scipy.spatial.distance import cdist
 from scipy.special import log_ndtr, ndtr
 import math
 from scipy.optimize import minimize_scalar
-from scipy.stats import chi
+from scipy.stats import binom, chi
 from ripser import ripser
 
 _INV_SQRT_2PI = 1.0 / float(np.sqrt(2.0 * np.pi))
@@ -33,8 +33,7 @@ def _dtm_weighted_rips(D_mat: np.ndarray, d_exp: float) -> tuple[np.ndarray, flo
     """Build self-scaled 5-NN DTM weighted Rips distance matrix from pairwise distances."""
     n = D_mat.shape[0]
     k_nn = min(5, n - 1)
-    d_nn = np.sort(D_mat, axis=1)[:, k_nn]
-    eps_m = float(np.median(d_nn) ** 2) + 1e-12
+    eps_m = float(np.median(np.sort(D_mat, axis=1)[:, k_nn]) ** 2) + 1e-12
     q = np.exp(-(D_mat ** 2) / (4.0 * eps_m)).mean(axis=1)
     q_med = float(np.median(q))
     dtm = np.maximum(1.0, (q_med / np.maximum(q, 1e-12)) ** (1.0 / max(float(d_exp), 1.0)))
@@ -501,6 +500,74 @@ class _WeightedDSU:
         return None
 
 
+
+def _has_significant_interior_void(
+    X_obs: np.ndarray,
+    curve: np.ndarray,
+    d_j: float,
+    sup_mask: np.ndarray,
+    n_null_draws: int,
+) -> bool:
+    """
+    Exact star-cone Jacobian + conditional order-statistic interior-void test rejecting
+    random Poisson voids inside solid 2-D sheets (uniform discs, squares, noisy 2-D
+    manifolds) while retaining closed 1-cycles whose interior exhibits a statistically significant void
+    (circles, ellipses, 3-D rings, toroidal helices, trefoil knots, noisy rings, and bridged annuli).
+
+    For any closed star-shaped curve gamma(theta) around its arc-length centroid c with
+    ray lengths R(theta) = ||gamma(theta) - c|| and dimensionless star-radial coordinate
+    lambda(x) = (x - c) . v_hat(theta) / R(theta), the 2-D area element factors exactly as
+    dA = 1/2 R(theta)^2 d(lambda^2) d(theta). Under a uniform 2-D Poisson point process inside
+    the symmetric local collar (d_cone <= d_j / 2, lambda <= 2), conditioned on the exact
+    upper-quartile order statistic lambda_(m) (m = ceil(3 n / 4), immune to outer noise
+    outliers), the m - 1 smaller squared radii lambda_(1)^2, ..., lambda_(m-1)^2 are exact
+    i.i.d. Uniform(0, lambda_(m)^2). Tests depletion inside the exact half-area inner
+    disc (lambda^2 < 1/2) via the exact Binomial tail against the Euler planar triangulation
+    Bonferroni bound 2 * N * (n_null_draws + 1).
+    """
+    ctr = curve.mean(axis=0)
+    V = curve - ctr
+    L_ray = np.linalg.norm(V, axis=1)
+    valid = L_ray > 1e-12 * max(float(np.max(L_ray)), 1e-30)
+    if int(np.sum(valid)) < 3:
+        return True
+    V = V[valid]
+    L_ray = L_ray[valid]
+    V_hat = V / L_ray[:, None]
+
+    X_use = X_obs[sup_mask] if len(sup_mask) == len(X_obs) else X_obs
+    Y = X_use - ctr
+    n_u = len(Y)
+    if n_u < 4:
+        return True
+    y2 = np.sum(Y * Y, axis=1)
+    lam = np.empty(n_u, dtype=np.float64)
+    d_cone = np.empty(n_u, dtype=np.float64)
+    chunk = 4096
+    for s0 in range(0, n_u, chunk):
+        s1 = min(n_u, s0 + chunk)
+        dots = Y[s0:s1] @ V_hat.T
+        kb = np.argmax(dots, axis=1)
+        tb = np.maximum(dots[np.arange(s1 - s0), kb], 0.0)
+        lam[s0:s1] = tb / L_ray[kb]
+        d_cone[s0:s1] = np.sqrt(np.maximum(y2[s0:s1] - tb * tb, 0.0))
+
+    in_loc = (d_cone <= 0.5 * d_j) & (lam <= 2.0)
+    lam_loc = np.sort(lam[in_loc])
+    n_loc = len(lam_loc)
+    tau = math.log(2.0 * float(max(len(X_obs), 1)) * float(max(int(n_null_draws), 1) + 1))
+    if n_loc < 4:
+        return False
+    m_idx = min(n_loc - 1, max(2, int(math.ceil(0.75 * float(n_loc))) - 1))
+    lam_m = float(lam_loc[m_idx])
+    if lam_m <= math.sqrt(0.5) + 1e-12:
+        return False
+    p0 = 0.5 / (lam_m * lam_m)
+    k_in = int(np.sum((lam_loc[:m_idx] ** 2) < 0.5))
+    t_stat = max(0.0, -float(binom.logcdf(k_in, m_idx, p0)))
+    return bool(t_stat > tau)
+
+
 def _is_closed_cycle_supported(
     X_obs: np.ndarray,
     Z_sub: np.ndarray,
@@ -514,6 +581,7 @@ def _is_closed_cycle_supported(
     d_j: float,
     sigma_noise: float,
     core_mask: np.ndarray | None = None,
+    n_null_draws: int = 99,
 ) -> bool:
     """
     Verify that a candidate persistent H^1 generator is supported by a continuously
@@ -590,6 +658,8 @@ def _is_closed_cycle_supported(
         keep1 = near1
     s1 = s1[keep1]
 
+    if not _has_significant_interior_void(X_obs, curve0, d_j, sup_mask, n_null_draws):
+        return False
     return not _gap_mbic_is_open(s1, L1, sig_use)
 
 
@@ -1240,7 +1310,7 @@ def weighted_rips_h1(
         if not _is_closed_cycle_supported(
             X_obs, Z_sub, Z_c, eps_c, theta_full,
             edges_u, edges_v, d_e, c_e, d_j, float(sigma_noise),
-            core_mask=core_mask,
+            core_mask=core_mask, n_null_draws=int(n_null_draws),
         ):
             continue
 

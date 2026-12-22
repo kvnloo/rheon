@@ -1015,7 +1015,7 @@ def select_rpcholesky_landmarks(
     if N <= 256:
         eps_pilot, d_pil = _berry_harlim_pilot(X_den.astype(np.float64))
         eps_pilot = max(eps_pilot, 0.5 * sigma_mp2 * max(1.0, d_pil), 1e-8)
-        return np.arange(N, dtype=int), eps_pilot
+        return _canonical_cell_order(X_den).astype(int), eps_pilot
 
     order_c = _canonical_cell_order(X_den)
     n_pil = min(N, 4096)
@@ -1034,7 +1034,8 @@ def select_rpcholesky_landmarks(
             X_ord, inv_4eps, noise_k_floor, max_add=cap,
             existing_Z=None, device=device, use_float32=False, check_step=32,
         )
-        return np.sort(order_c[loc_chosen]).astype(int), eps_pilot
+        lm_sel = order_c[loc_chosen].astype(int)
+        return lm_sel[_canonical_cell_order(X_den[lm_sel])], eps_pilot
 
     # Large-N path (N > 50,000): bounded canonical pool + streaming full-N residual enrichment.
     pool_size = min(N, 16384)
@@ -1100,7 +1101,8 @@ def select_rpcholesky_landmarks(
                 if len(loc2) > 0:
                     chosen_all = sorted(set(chosen_all).union(pool2_idx[loc2].astype(int).tolist()))
 
-    return np.array(sorted(set(chosen_all)), dtype=int), eps_pilot
+    lm_sel = np.unique(np.asarray(chosen_all, dtype=int))
+    return lm_sel[_canonical_cell_order(X_den[lm_sel])], eps_pilot
 
 
 def _plateau_window_1d(
@@ -1420,8 +1422,10 @@ def nystrom_stream_stats(
     if vel_num is not None:
         out["velocity_lm"] = vel_num / mass_safe[:, None]
     if t_mass is not None and uniq_t is not None:
-        rhos = t_mass / np.maximum(t_mass.sum(axis=1, keepdims=True), 1e-12)
+        t_slice_mass = t_mass.sum(axis=1)
+        rhos = t_mass / np.maximum(t_slice_mass[:, None], 1e-12)
         out["rhos"] = rhos
+        out["t_slice_mass"] = t_slice_mass
         out["uniq_t"] = uniq_t
         out["tl_binned"] = tl_binned
         out["time_cell_cnt"] = time_cell_cnt
@@ -1674,6 +1678,34 @@ def _witness_merge_components(
     return merged, int(merged.max()) + 1
 
 
+def _canonical_component_order(
+    comp_lm: np.ndarray,
+    argmax_lm: np.ndarray,
+    n_comp: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Canonicalize component IDs into a row-permutation- and orthogonal-rotation-invariant
+    order: largest cell count first, then largest landmark count, then smallest canonical
+    landmark index (assuming canonically ordered landmarks).
+    """
+    if n_comp <= 1:
+        return comp_lm, comp_lm[argmax_lm]
+    M = len(comp_lm)
+    n_cells = np.bincount(comp_lm[argmax_lm], minlength=n_comp)
+    n_lms = np.bincount(comp_lm, minlength=n_comp)
+    min_lm = np.full(n_comp, M, dtype=np.int64)
+    for c in range(n_comp):
+        idx_c = np.flatnonzero(comp_lm == c)
+        if len(idx_c) > 0:
+            min_lm[c] = int(idx_c[0])
+    order = sorted(range(n_comp), key=lambda c: (-int(n_cells[c]), -int(n_lms[c]), int(min_lm[c])))
+    remap = np.empty(n_comp, dtype=comp_lm.dtype)
+    for new_c, old_c in enumerate(order):
+        remap[old_c] = new_c
+    comp_lm_new = remap[comp_lm]
+    return comp_lm_new, comp_lm_new[argmax_lm]
+
+
 def _build_tangent_graph_components(
     D2: np.ndarray,
     eps_a: np.ndarray,
@@ -1695,7 +1727,7 @@ def _build_tangent_graph_components(
     _, comp_lm = connected_components(sp.csr_matrix(adj_local.astype(int)), directed=False)
     _, comp_lm = np.unique(comp_lm, return_inverse=True)
     comp_lm, n_comp = _witness_merge_components(r2_a, D2, comp_lm, adj_local)
-    comp_cell = comp_lm[argmax_lm]
+    comp_lm, comp_cell = _canonical_component_order(comp_lm, argmax_lm, n_comp)
     return r2_a, r2_mat, K_sym, adj_local, comp_lm, n_comp, comp_cell
 
 
@@ -1864,7 +1896,7 @@ def build_mesoscopic_substrate(
     if gd["r_gd"] == 0:
         M0 = min(N, 256)
         order_c = _canonical_cell_order(X_den)
-        lm_idx = np.sort(order_c[np.linspace(0, N - 1, num=M0, dtype=np.int64)]).astype(int)
+        lm_idx = order_c[np.linspace(0, N - 1, num=M0, dtype=np.int64)].astype(int)
         Z = X_den[lm_idx].astype(np.float64)
         D2 = cdist(Z, Z, metric="sqeuclidean")
         off = D2[D2 > 1e-12]
@@ -1881,7 +1913,7 @@ def build_mesoscopic_substrate(
             "potency_lm": st.get("potency_lm"), "pot_cell_cnt": st.get("pot_cell_cnt"),
             "pot_cell_sum": st.get("pot_cell_sum"), "pot_cell_sq": st.get("pot_cell_sq"),
             "velocity_lm": st.get("velocity_lm"),
-            "rhos": st.get("rhos"), "uniq_t": st.get("uniq_t"), "tl_binned": st.get("tl_binned"),
+            "rhos": st.get("rhos"), "t_slice_mass": st.get("t_slice_mass"), "uniq_t": st.get("uniq_t"), "tl_binned": st.get("tl_binned"),
             "time_cell_cnt": st.get("time_cell_cnt"), "time_cell_sum": st.get("time_cell_sum"),
             "time_cell_sq": st.get("time_cell_sq"),
             "comp_lm": np.zeros(M0, dtype=int), "comp_cell": np.zeros(N, dtype=int),
@@ -1932,7 +1964,8 @@ def build_mesoscopic_substrate(
                 target_r = min(len(cell_r), 12)
                 ord_r = _canonical_cell_order(X_den[cell_r])
                 add_r = cell_r[ord_r[np.linspace(0, len(cell_r) - 1, num=target_r, dtype=np.int64)]]
-                merged_r = np.array(sorted(set(lm_idx[lm_r].tolist()).union(add_r.astype(int).tolist())), dtype=int)
+                u_r = np.unique(np.concatenate([lm_idx[lm_r], add_r.astype(int)])).astype(int)
+                merged_r = u_r[_canonical_cell_order(X_den[u_r])]
                 new_lm_list.append(merged_r)
                 new_comp_lm.append(np.full(len(merged_r), cid_r, dtype=int))
             else:
@@ -1955,6 +1988,11 @@ def build_mesoscopic_substrate(
                     )
                     eps_a[idx_r] = er
                     d_loc_a[idx_r] = dr
+            ord_ref = _canonical_cell_order(Z)
+            lm_idx = lm_idx[ord_ref]
+            Z = Z[ord_ref]
+            eps_a = eps_a[ord_ref]
+            d_loc_a = d_loc_a[ord_ref]
             D2 = cdist(Z, Z, metric="sqeuclidean")
             st = nystrom_stream_stats(
                 X_den, Z, eps_a, time_labels=time_labels, potency=potency_prior, velocity_den=vel_den, device=dev,
@@ -1971,15 +2009,6 @@ def build_mesoscopic_substrate(
     z_ref = st["z_cell"].copy()
     z_ref[lm_idx] = np.maximum(z_ref[lm_idx] - 1.0, 0.0)
     z_sorted = np.sort(z_ref)
-
-    # Number components largest-first, breaking size ties by first appearance in canonical
-    # landmark order: `cid` seeds cycle null draws and orders fate columns, so it must not
-    # follow input row order or reshuffle when a single cell changes landmark count M.
-    if n_comp >= 2:
-        _, first = np.unique(comp_lm[_canonical_cell_order(Z)], return_index=True)
-        size = np.bincount(comp_cell, minlength=n_comp)
-        rank = np.argsort(np.lexsort((first, -size)))
-        comp_lm, comp_cell = rank[comp_lm], rank[comp_cell]
 
     components = []
     for cid in range(n_comp):
@@ -2031,7 +2060,7 @@ def build_mesoscopic_substrate(
         "pot_cell_sum": st.get("pot_cell_sum"), "pot_cell_sq": st.get("pot_cell_sq"),
         "velocity_lm": st.get("velocity_lm"),
         "vel_raw_lm": vel_raw_lm, "vel_par_lm": vel_par_lm, "vel_raw_gram": vel_raw_gram,
-        "rhos": st.get("rhos"), "uniq_t": st.get("uniq_t"), "tl_binned": st.get("tl_binned"),
+        "rhos": st.get("rhos"), "t_slice_mass": st.get("t_slice_mass"), "uniq_t": st.get("uniq_t"), "tl_binned": st.get("tl_binned"),
         "time_cell_cnt": st.get("time_cell_cnt"), "time_cell_sum": st.get("time_cell_sum"),
         "time_cell_sq": st.get("time_cell_sq"),
         "comp_lm": comp_lm, "comp_cell": comp_cell, "n_components": len(components),
@@ -2602,6 +2631,103 @@ def _read_rows_sparse_or_dense(X, idx: np.ndarray):
     return np.asarray(blk)[u_inv]
 
 
+def _fit_bernoulli_cloglog_rank1(B, max_iter: int = 50, tol: float = 1e-6) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Exact O(nnz) maximum-likelihood fit of the rank-1 Bernoulli-saturation (complementary log-log)
+    compositional null ``B_ig ~ Bernoulli(1 - exp(-alpha_i * beta_g))`` via alternating exact
+    block-coordinate Newton ascent with monotone log-likelihood backtracking (zero tuning constants;
+    strictly row- and column-permutation invariant).
+    """
+    n, g = int(B.shape[0]), int(B.shape[1])
+    if sp.issparse(B):
+        coo = B.tocoo()
+        rows = coo.row.astype(np.int64, copy=False)
+        cols = coo.col.astype(np.int64, copy=False)
+    else:
+        rows, cols = np.nonzero(B)
+        rows = rows.astype(np.int64, copy=False)
+        cols = cols.astype(np.int64, copy=False)
+    rsum = np.bincount(rows, minlength=n).astype(np.float64)
+    csum = np.bincount(cols, minlength=g).astype(np.float64)
+    f_row = np.clip(rsum / float(g), 1.0 / float(g + 1), 1.0 - 1.0 / float(g + 1))
+    f_col = np.clip(csum / float(n), 1.0 / float(n + 1), 1.0 - 1.0 / float(n + 1))
+    u = np.log(np.maximum(-np.log1p(-f_row), 1e-12))
+    v = np.log(np.maximum(-np.log1p(-f_col), 1e-12))
+    cg = float(np.mean(u))
+    u -= cg
+    v += cg
+    eta_sat = 40.0
+    log_cap = 0.25 * float(np.log(np.finfo(np.float64).max))
+
+    def _loglik(u_vec: np.ndarray, v_vec: np.ndarray) -> float:
+        a_v = np.exp(np.clip(u_vec, -log_cap, log_cap))
+        b_v = np.exp(np.clip(v_vec, -log_cap, log_cap))
+        en = a_v[rows] * b_v[cols]
+        # Exact cancellation: log(1 - exp(-en)) = 0 in float64 for en > 40, keeping en uncapped
+        ll_nz = float(np.sum(en + np.where(en > eta_sat, 0.0, np.log(np.maximum(-np.expm1(-np.minimum(en, eta_sat)), 1e-300)))))
+        return ll_nz - float(np.sum(a_v)) * float(np.sum(b_v))
+
+    ll_cur = _loglik(u, v)
+    for _ in range(max_iter):
+        alpha = np.exp(np.clip(u, -log_cap, log_cap))
+        beta = np.exp(np.clip(v, -log_cap, log_cap))
+        sum_b = float(np.sum(beta))
+        en = alpha[rows] * beta[cols]
+        en_s = np.minimum(en, eta_sat)
+        ex = np.where(en > eta_sat, 0.0, np.exp(-en_s))
+        p = -np.expm1(-en_s)
+        ct = np.where(en > eta_sat, en, np.where(en > 1e-7, en / np.maximum(p, 1e-300), 1.0 + 0.5 * en))
+        s_u = np.bincount(rows, weights=ct, minlength=n) - alpha * sum_b
+        h_u = -s_u + np.bincount(rows, weights=ct * ct * ex, minlength=n)
+        du = np.where(h_u > 1e-12, s_u / np.maximum(h_u, 1e-12), 0.0)
+        step = 1.0
+        u_try = u
+        ll_try = ll_cur
+        while step >= 1e-4:
+            u_cand = np.clip(u + step * du, -log_cap, log_cap)
+            ll_cand = _loglik(u_cand, v)
+            if np.isfinite(ll_cand) and ll_cand >= ll_cur - 1e-12 * abs(ll_cur):
+                u_try = u_cand
+                ll_try = ll_cand
+                break
+            step *= 0.5
+        du_max = float(np.max(np.abs(u_try - u)))
+        u = u_try
+        ll_cur = ll_try
+        cg = float(np.mean(u))
+        u -= cg
+        v = np.clip(v + cg, -log_cap, log_cap)
+
+        alpha = np.exp(np.clip(u, -log_cap, log_cap))
+        beta = np.exp(np.clip(v, -log_cap, log_cap))
+        sum_a = float(np.sum(alpha))
+        en = alpha[rows] * beta[cols]
+        en_s = np.minimum(en, eta_sat)
+        ex = np.where(en > eta_sat, 0.0, np.exp(-en_s))
+        p = -np.expm1(-en_s)
+        ct = np.where(en > eta_sat, en, np.where(en > 1e-7, en / np.maximum(p, 1e-300), 1.0 + 0.5 * en))
+        s_v = np.bincount(cols, weights=ct, minlength=g) - beta * sum_a
+        h_v = -s_v + np.bincount(cols, weights=ct * ct * ex, minlength=g)
+        dv = np.where(h_v > 1e-12, s_v / np.maximum(h_v, 1e-12), 0.0)
+        step = 1.0
+        v_try = v
+        ll_try = ll_cur
+        while step >= 1e-4:
+            v_cand = np.clip(v + step * dv, -log_cap, log_cap)
+            ll_cand = _loglik(u, v_cand)
+            if np.isfinite(ll_cand) and ll_cand >= ll_cur - 1e-12 * abs(ll_cur):
+                v_try = v_cand
+                ll_try = ll_cand
+                break
+            step *= 0.5
+        dv_max = float(np.max(np.abs(v_try - v)))
+        v = v_try
+        ll_cur = ll_try
+        if max(du_max, dv_max) < tol:
+            break
+    return np.exp(np.clip(u, -log_cap, log_cap)), np.exp(np.clip(v, -log_cap, log_cap))
+
+
 def _is_poisson_compositional_null(
     X_sub: np.ndarray,
     counts,
@@ -2644,78 +2770,179 @@ def _is_poisson_compositional_null(
         Xs = np.asarray(X_sub, dtype=np.float64)
         c_idx = row_idx
 
+    is_binary = False
     if isinstance(counts, _ResolvedCounts):
-        if not counts.is_usable:
+        if counts.is_usable:
+            Cs = _read_rows_sparse_or_dense(counts.counts, c_idx)
+        elif counts.mode == "binary_01" and counts.binary_counts is not None:
+            is_binary = True
+            Cs = _read_rows_sparse_or_dense(counts.binary_counts, c_idx)
+        else:
             return {"is_null": False, "count_mode": counts.mode}
-        Cs = _read_rows_sparse_or_dense(counts.counts, c_idx)
     else:
         Cs_raw = _read_rows_sparse_or_dense(counts, c_idx)
         res_c = resolve_counts_matrix(Cs_raw, warn=True)
-        if not res_c.is_usable:
+        if res_c.is_usable:
+            Cs = (
+                res_c.counts.read_rows(slice(None))
+                if hasattr(res_c.counts, "read_rows")
+                else res_c.counts
+            )
+        elif res_c.mode == "binary_01" and res_c.binary_counts is not None:
+            is_binary = True
+            Cs = (
+                res_c.binary_counts.read_rows(slice(None))
+                if hasattr(res_c.binary_counts, "read_rows")
+                else res_c.binary_counts
+            )
+        else:
             return {"is_null": False, "count_mode": res_c.mode}
-        Cs = (
-            res_c.counts.read_rows(slice(None))
-            if hasattr(res_c.counts, "read_rows")
-            else res_c.counts
-        )
+
     is_sp = sp.issparse(Cs)
     if is_sp:
         Cs.sum_duplicates()
-    vals = None if is_sp else np.asarray(Cs, dtype=np.float64)
-    L = np.asarray(Cs.astype(np.float64, copy=False).sum(axis=1)).ravel() if is_sp else vals.sum(axis=1)
-    keep_r = L > 0.0
-    if int(np.count_nonzero(keep_r)) < 16:
-        return {"is_null": False}
-    if not np.all(keep_r):
-        Cs = Cs[keep_r] if is_sp else vals[keep_r]
-        Xs = Xs[keep_r]
-        L = L[keep_r]
-    elif not is_sp:
-        Cs = vals
-    gsum = np.asarray(_sparse_col_sum_f64(Cs, Cs.shape[1])).ravel() if is_sp else Cs.sum(axis=0)
-    nz_cols = np.where(gsum > 0.0)[0]
-    if nz_cols.size < 4:
-        return {"is_null": False}
-    Cs = Cs[:, nz_cols].tocsc() if is_sp else Cs[:, nz_cols]
-    gsum = gsum[nz_cols]
+    if is_binary:
+        if is_sp:
+            Cs = Cs.tocsr(copy=True)
+            Cs.data = (Cs.data > 0.0).astype(np.float64)
+            Cs.eliminate_zeros()
+        else:
+            Cs = (np.asarray(Cs, dtype=np.float64) > 0.0).astype(np.float64)
+        while True:
+            rsum = np.asarray(Cs.sum(axis=1)).ravel() if is_sp else Cs.sum(axis=1)
+            keep_r = (rsum > 0.0) & (rsum < float(Cs.shape[1]))
+            if int(np.count_nonzero(keep_r)) < 16:
+                return {"is_null": False, "count_mode": "binary_01"}
+            changed = False
+            if not np.all(keep_r):
+                Cs = Cs[keep_r]
+                Xs = Xs[keep_r]
+                changed = True
+            gsum = np.asarray(_sparse_col_sum_f64(Cs, Cs.shape[1])).ravel() if is_sp else Cs.sum(axis=0)
+            keep_c = (gsum > 0.0) & (gsum < float(Cs.shape[0]))
+            if int(np.count_nonzero(keep_c)) < 4:
+                return {"is_null": False, "count_mode": "binary_01"}
+            if not np.all(keep_c):
+                Cs = Cs[:, np.where(keep_c)[0]]
+                changed = True
+            if not changed:
+                break
+        if is_sp:
+            Cs = Cs.tocsc()
+        n, g_nz = int(Cs.shape[0]), int(Cs.shape[1])
 
-    n = int(len(L))
-    g_nz = int(len(gsum))
-    tot = float(np.sum(L))
-    if tot <= 0.0:
-        return {"is_null": False}
+        alpha, beta = _fit_bernoulli_cloglog_rank1(Cs)
+        eta_cap = -float(np.log(np.finfo(np.float64).eps))
+        max_v = 0.0
+        for j0 in range(0, g_nz, col_chunk):
+            j1 = min(g_nz, j0 + col_chunk)
+            eta_b = np.minimum(np.outer(alpha, beta[j0:j1]), eta_cap)
+            vb = (-np.expm1(-eta_b)) * np.exp(-eta_b)
+            mv = float(np.max(vb))
+            if mv > max_v:
+                max_v = mv
+        if max_v <= 1e-30:
+            return {"is_null": False, "count_mode": "binary_01"}
+        inv_sd = 1.0 / float(np.sqrt(max_v))
 
-    K_R = np.zeros((n, n), dtype=np.float64)
-    row_vsum = np.zeros(n, dtype=np.float64)
-    col_vmax = 0.0
-    for j0 in range(0, g_nz, col_chunk):
-        j1 = min(g_nz, j0 + col_chunk)
-        mu_b = np.outer(L, gsum[j0:j1]) / tot
-        vb = np.minimum(mu_b, 1.0)
-        row_vsum += vb.sum(axis=1)
-        cm = float(np.max(vb.sum(axis=0)))
-        if cm > col_vmax:
-            col_vmax = cm
-        cb = Cs[:, j0:j1].toarray().astype(np.float64, copy=False) if is_sp else np.asarray(Cs[:, j0:j1], dtype=np.float64)
-        rb = (cb - mu_b) / np.sqrt(np.maximum(mu_b, 1.0))
-        K_R += rb @ rb.T
-    K_R = 0.5 * (K_R + K_R.T)
+        K_R = np.zeros((n, n), dtype=np.float64)
+        K_P = np.zeros((n, n), dtype=np.float64)
+        row_vsum = np.zeros(n, dtype=np.float64)
+        col_vmax = 0.0
+        for j0 in range(0, g_nz, col_chunk):
+            j1 = min(g_nz, j0 + col_chunk)
+            eta_b = np.minimum(np.outer(alpha, beta[j0:j1]), eta_cap)
+            pb = -np.expm1(-eta_b)
+            pb_c = pb - pb.mean(axis=0, keepdims=True)
+            K_P += pb_c @ pb_c.T
+            vb = (pb * np.exp(-eta_b)) / max_v
+            row_vsum += vb.sum(axis=1)
+            cm = float(np.max(vb.sum(axis=0)))
+            if cm > col_vmax:
+                col_vmax = cm
+            cb = Cs[:, j0:j1].toarray().astype(np.float64, copy=False) if is_sp else Cs[:, j0:j1]
+            rb = (cb - pb) * inv_sd
+            K_R += rb @ rb.T
+        K_R = 0.5 * (K_R + K_R.T)
+        K_P = 0.5 * (K_P + K_P.T)
 
-    sv1 = float(np.sqrt(max(float(eigh(K_R, eigvals_only=True)[-1]), 0.0)))
-    sr = float(np.sqrt(max(float(np.max(row_vsum)), 1e-12)))
-    sc = float(np.sqrt(max(col_vmax, 1e-12)))
-    mp_var = sr + sc
-    sig_tw = mp_var * ((1.0 / sr + 1.0 / sc) ** (1.0 / 3.0))
-    mp_hi = float(np.sqrt(mp_var * mp_var + 2.0234 * sig_tw))
-    mp_ratio = sv1 / max(mp_hi, 1e-12)
-    if sv1 > mp_hi:
-        return {"is_null": False, "poisson_mp_ratio": mp_ratio}
+        sv1 = float(np.sqrt(max(float(eigh(K_R, eigvals_only=True)[-1]), 0.0)))
+        sr = float(np.sqrt(max(float(np.max(row_vsum)), 1e-12)))
+        sc = float(np.sqrt(max(col_vmax, 1e-12)))
+        mp_var = sr + sc
+        sig_tw = mp_var * ((1.0 / sr + 1.0 / sc) ** (1.0 / 3.0))
+        mp_hi = float(np.sqrt(mp_var * mp_var + 2.0234 * sig_tw))
+        mp_ratio = sv1 / max(mp_hi, 1e-12)
+        if sv1 > mp_hi:
+            return {"is_null": False, "poisson_mp_ratio": mp_ratio, "count_mode": "binary_01"}
 
-    log_l = np.log(L)
+        log_l = np.log(np.maximum(alpha, 1e-300))
+    else:
+        vals = None if is_sp else np.asarray(Cs, dtype=np.float64)
+        L = np.asarray(Cs.astype(np.float64, copy=False).sum(axis=1)).ravel() if is_sp else vals.sum(axis=1)
+        keep_r = L > 0.0
+        if int(np.count_nonzero(keep_r)) < 16:
+            return {"is_null": False}
+        if not np.all(keep_r):
+            Cs = Cs[keep_r] if is_sp else vals[keep_r]
+            Xs = Xs[keep_r]
+            L = L[keep_r]
+        elif not is_sp:
+            Cs = vals
+        gsum = np.asarray(_sparse_col_sum_f64(Cs, Cs.shape[1])).ravel() if is_sp else Cs.sum(axis=0)
+        nz_cols = np.where(gsum > 0.0)[0]
+        if nz_cols.size < 4:
+            return {"is_null": False}
+        Cs = Cs[:, nz_cols].tocsc() if is_sp else Cs[:, nz_cols]
+        gsum = gsum[nz_cols]
+
+        n = int(len(L))
+        g_nz = int(len(gsum))
+        tot = float(np.sum(L))
+        if tot <= 0.0:
+            return {"is_null": False}
+
+        K_R = np.zeros((n, n), dtype=np.float64)
+        row_vsum = np.zeros(n, dtype=np.float64)
+        col_vmax = 0.0
+        for j0 in range(0, g_nz, col_chunk):
+            j1 = min(g_nz, j0 + col_chunk)
+            mu_b = np.outer(L, gsum[j0:j1]) / tot
+            vb = np.minimum(mu_b, 1.0)
+            row_vsum += vb.sum(axis=1)
+            cm = float(np.max(vb.sum(axis=0)))
+            if cm > col_vmax:
+                col_vmax = cm
+            cb = Cs[:, j0:j1].toarray().astype(np.float64, copy=False) if is_sp else np.asarray(Cs[:, j0:j1], dtype=np.float64)
+            rb = (cb - mu_b) / np.sqrt(np.maximum(mu_b, 1.0))
+            K_R += rb @ rb.T
+        K_R = 0.5 * (K_R + K_R.T)
+
+        sv1 = float(np.sqrt(max(float(eigh(K_R, eigvals_only=True)[-1]), 0.0)))
+        sr = float(np.sqrt(max(float(np.max(row_vsum)), 1e-12)))
+        sc = float(np.sqrt(max(col_vmax, 1e-12)))
+        mp_var = sr + sc
+        sig_tw = mp_var * ((1.0 / sr + 1.0 / sc) ** (1.0 / 3.0))
+        mp_hi = float(np.sqrt(mp_var * mp_var + 2.0234 * sig_tw))
+        mp_ratio = sv1 / max(mp_hi, 1e-12)
+        if sv1 > mp_hi:
+            return {"is_null": False, "poisson_mp_ratio": mp_ratio}
+
+        log_l = np.log(L)
     std_l = float(np.std(log_l))
     if std_l > 1e-12:
         lz = (log_l - float(np.mean(log_l))) / std_l
-        basis = np.column_stack([np.ones(n, dtype=np.float64), lz, lz * lz, lz * lz * lz])
+        if is_binary:
+            # Exact column space of the fitted Bernoulli-saturation mean matrix E[B | alpha]
+            evals_p, evecs_p = eigh(K_P)
+            tr_p = float(np.sum(np.maximum(evals_p, 0.0)))
+            keep_p = evals_p > (1e-6 * max(tr_p, 1e-30))
+            cols_b = [np.ones(n, dtype=np.float64), lz]
+            if np.any(keep_p):
+                cols_b.append(evecs_p[:, keep_p][:, ::-1])
+            basis = np.column_stack(cols_b)
+        else:
+            basis = np.column_stack([np.ones(n, dtype=np.float64), lz, lz * lz, lz * lz * lz])
         q_b, r_b = np.linalg.qr(basis, mode="reduced")
         diag_r = np.abs(np.diag(r_b))
         q_b = q_b[:, diag_r > 1e-10 * max(float(diag_r[0]), 1e-30)]
@@ -2745,6 +2972,8 @@ def _is_poisson_compositional_null(
     if z_rv <= float(norm.isf(0.001)):
         return {"is_null": False, "poisson_mp_ratio": mp_ratio, "counts_coupling_z": z_rv}
 
+    if is_binary:
+        Xr = Xr / np.sqrt(np.maximum(row_vsum, 1e-12))[:, None]
     st_res = test_component_static_null(
         Xr, {"M_c": max(n, 16)}, seed=seed,
     )
@@ -2805,7 +3034,7 @@ def test_component_static_null(
     std_sig = np.std(U_sig, axis=0) if U_sig.shape[1] > 0 else np.zeros(0, dtype=np.float64)
     keep = std_sig > 1e-10 * (float(np.max(std_sig)) + 1e-12) if std_sig.size > 0 else np.zeros(0, dtype=bool)
     if r_gd == 0 or gd_c["rms_scale"] <= 0.0 or not np.any(keep):
-        exit_lbl = "zero_diameter" if (gd_c["rms_scale"] <= 0.0 or (r_gd > 0 and not np.any(keep))) else "mp_isotropic_noise"
+        exit_lbl = "zero_diameter"
         return {
             "is_static": True, "reason": exit_lbl,
             "static_exit": exit_lbl, "rank_branch": rb_c, "delta_bic": -10.0,

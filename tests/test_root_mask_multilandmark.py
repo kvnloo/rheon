@@ -177,7 +177,7 @@ def test_multilandmark_mask_small_n_row_permutation_invariance(monkeypatch):
     p_sub = copy.deepcopy(sub0)
     p_sub["gd"]["X_den"] = sub0["gd"]["X_den"][perm]
     p_sub["X_den"] = sub0["X_den"][perm]
-    p_sub["lm_idx"] = np.arange(len(X), dtype=int)
+    p_sub["lm_idx"] = inv[sub0["lm_idx"][perm]]
     p_sub["Z"] = sub0["Z"][perm]
     p_sub["D2"] = sub0["D2"][np.ix_(perm, perm)]
     p_sub["eps_a"] = sub0["eps_a"][perm]

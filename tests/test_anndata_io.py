@@ -145,7 +145,7 @@ def test_embed_anndata_nullable_and_categorical_obs_columns():
     ad_no_obs = anndata.AnnData(X=X_nl.copy())
     ad_no_obs.obsm["X_pca"] = X_pca_null
     _, m_no_obs = embed_anndata(ad_no_obs, embedding_key=None, device="cpu", random_state=0)
-    assert ad_na_only.uns["rheon"]["counts_source"] is None
+    assert ad_na_only.uns["rheon"]["counts_source"] == "none"
     assert m_na_only.count_mode_ == "none"
     assert np.allclose(m_na_only.pseudotime_, m_no_obs.pseudotime_, equal_nan=True)
     assert np.all(np.isfinite(m_na_only.velocity_))

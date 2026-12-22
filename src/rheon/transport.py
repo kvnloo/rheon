@@ -368,16 +368,23 @@ def find_timecourse_roots_and_sinks(
     adj_local: Optional[np.ndarray] = None,
     D_geo: Optional[np.ndarray] = None,
     P_smooth: Optional[np.ndarray] = None,
+    slice_weights: Optional[np.ndarray] = None,
 ) -> tuple[list[int], list[int]]:
     """
     Spectral-scale 0-D Morse superlevel mode discovery at t_0 (roots) and t_{T-1} (sinks).
     Uses the component's canonical tangent graph and Coifman-Lafon diffusion smoother when
     supplied (falling back to a lazy self-looped local Gaussian kernel so degree-0 isolated
     landmarks are preserved) and the mesh-invariant length scale delta_* for mode separation.
+    Candidate peaks are filtered against the dataset's empirical background cross-slice
+    leakage floor via an exact Kish effective-sample-size two-sample log-likelihood ratio
+    (Schwarz BIC) and opposite-endpoint dominance: time-reversal symmetric, invariant to
+    slice-size imbalance, resistant to uniform or proportional label noise, and preserving
+    living early-maturing terminal fates without hardcoded prominence cutoffs.
     """
     from .tpt import morse_superlevel_peaks
 
     M = D_ZZ.shape[0]
+    T = rhos.shape[0]
     eye_m = np.eye(M, dtype=bool)
     if adj_local is None or P_smooth is None:
         eps_geom = np.sqrt(np.outer(eps_a, eps_a))
@@ -403,27 +410,98 @@ def find_timecourse_roots_and_sinks(
             directed=False,
         )
 
-    def _find_modes(rho_vec: np.ndarray) -> list[int]:
-        rho_sm = rho_vec.copy()
-        for _ in range(n_smooth):
-            rho_sm = P_sm @ rho_sm
+    R_sm_T = np.asarray(rhos, dtype=np.float64).T.copy()
+    for _ in range(n_smooth):
+        R_sm_T = P_sm @ R_sm_T
+    R_sm = R_sm_T.T
+
+    if slice_weights is not None and len(slice_weights) == T and float(np.sum(slice_weights)) > 0.0:
+        w = np.maximum(np.asarray(slice_weights, dtype=np.float64), 0.0)
+    else:
+        w = np.full(T, float(max(M, T)) / float(T), dtype=np.float64)
+    N_tot = float(np.sum(w))
+
+    m_t = w[:, None] * rhos
+    m_all = np.sum(m_t, axis=0)
+    m_sm = w[:, None] * R_sm
+    m_all_sm = np.sum(m_sm, axis=0)
+    max_r = np.max(R_sm, axis=0, keepdims=True)
+    is_uniq = np.sum(R_sm == max_r, axis=0) == 1
+    dom_slice = np.where(is_uniq, np.argmax(R_sm, axis=0), -1)
+
+    def _kl_bernoulli(p: float, q: float) -> float:
+        out = 0.0
+        if p > 1e-15:
+            out += p * float(np.log(p / max(q, 1e-15)))
+        if p < 1.0 - 1e-15:
+            out += (1.0 - p) * float(np.log((1.0 - p) / max(1.0 - q, 1e-15)))
+        return out
+
+    def _g2_excess(xa: float, na: float, xb: float, nb: float) -> float:
+        if na <= 0.0 or nb <= 0.0:
+            return 0.0
+        pa = min(max(xa / na, 0.0), 1.0)
+        pb = min(max(xb / nb, 0.0), 1.0)
+        if pa <= pb:
+            return 0.0
+        p_pool = (xa + xb) / (na + nb)
+        return max(2.0 * (na * _kl_bernoulli(pa, p_pool) + nb * _kl_bernoulli(pb, p_pool)), 0.0)
+
+    def _kish_neff(a: int) -> float:
+        u = P_sm[a].copy()
+        for _ in range(n_smooth - 1):
+            u = u @ P_sm
+        num = float(np.dot(u, m_all))
+        den = float(np.dot(u * u, m_all))
+        return (num * num) / max(den, 1e-30)
+
+    def _bg_leakage(k_idx: int) -> tuple[float, float]:
+        best_key: Optional[tuple[float, float]] = None
+        best_pair = (0.0, max(N_tot, 1.0))
+        for l_idx in range(T):
+            if l_idx == k_idx:
+                continue
+            mask = dom_slice == l_idx
+            if not np.any(mask):
+                continue
+            nl = float(np.sum(m_all[mask]))
+            if nl <= 0.0:
+                continue
+            xl = float(np.sum(m_t[k_idx, mask]))
+            # Uniform Beta(1, 1) Laplace posterior mean favors clean, well-populated slices
+            key = ((xl + 1.0) / (nl + 2.0), -nl)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_pair = (xl, nl)
+        return best_pair
+
+    def _find_modes(k_idx: int, opp_idx: int) -> list[int]:
+        rho_sm = R_sm[k_idx]
+        opp_sm = R_sm[opp_idx]
+        xb, nb = _bg_leakage(k_idx)
         # Anscombe variance-stabilizing sqrt transform makes homoscedastic Nyquist peak testing
-        # exact on unbalanced non-negative time-course densities, then maps prominence back to rho.
+        # exact on unbalanced non-negative time-course densities.
         rho_sq = np.sqrt(np.maximum(rho_sm, 0.0))
-        cand_peaks, prom_sq, _ = morse_superlevel_peaks(rho_sq, adj_t)
-        prom_r = prom_sq * np.maximum(2.0 * rho_sq - prom_sq, 0.0)
-        rho_max = float(np.max(rho_sm)) + 1e-30
+        cand_peaks, _, _ = morse_superlevel_peaks(rho_sq, adj_t)
+        mult_pen = 2.0 * float(np.log(max(len(cand_peaks) * max(T - 1, 1), 1)))
         modes = []
         for a in cand_peaks:
-            if prom_r[a] < 0.05 * rho_max:
+            if rho_sm[a] <= opp_sm[a]:
+                continue
+            na = _kish_neff(a)
+            pa = float(m_sm[k_idx, a] / max(m_all_sm[a], 1e-30))
+            if _g2_excess(na * pa, na, xb, nb) <= float(np.log(max(na + nb, np.e))) + mult_pen:
                 continue
             if any(D_loc_graph[a, b] < max(sep_spec, 3.0 * np.sqrt(eps_a[a] + eps_a[b])) for b in modes):
                 continue
             modes.append(a)
         return modes if modes else [int(np.argmax(rho_sm))]
 
-    roots = _find_modes(rhos[0])
-    sinks = [s for s in _find_modes(rhos[-1]) if all(D_loc_graph[s, r] >= max(sep_spec, 3.0 * np.sqrt(eps_a[s] + eps_a[r])) for r in roots)]
+    roots = _find_modes(0, T - 1)
+    sinks = [
+        s for s in _find_modes(T - 1, 0)
+        if all(D_loc_graph[s, r] >= max(sep_spec, 3.0 * np.sqrt(eps_a[s] + eps_a[r])) for r in roots)
+    ]
     if not sinks:
         sinks = [int(np.argmax(np.min(D_ZZ[:, roots], axis=1) * rhos[-1]))]
     return roots, sinks
@@ -753,12 +831,15 @@ def calibrate_velocity_prior(
     omega_vel = 0.5 * (omega_vel - omega_vel.T)
 
     if omega_time is not None:
-        mask = (Kc > 1e-4) & (~np.eye(Mc, dtype=bool))
-        a = np.asarray(omega_vel[mask], dtype=np.float64)
-        b = np.asarray(omega_time[mask], dtype=np.float64)
+        off = ~np.eye(Mc, dtype=bool)
+        a = np.asarray(omega_vel[off], dtype=np.float64)
+        b = np.asarray(omega_time[off], dtype=np.float64)
         if a.size == 0 or not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
             return zeros, 0.0
-        ew = np.asarray(edge_weight[mask], dtype=np.float64) if edge_weight is not None else np.ones_like(a)
+        if edge_weight is not None:
+            ew = np.asarray(edge_weight[off], dtype=np.float64)
+        else:
+            ew = np.maximum(np.asarray(Kc[off], dtype=np.float64), 0.0)
         max_w = float(np.max(ew)) if np.all(np.isfinite(ew)) else 0.0
         max_a = float(np.max(np.abs(a)))
         max_b = float(np.max(np.abs(b)))
@@ -772,7 +853,7 @@ def calibrate_velocity_prior(
         if na2 <= 0.0 or nb2 <= 0.0:
             return zeros, 0.0
         cos_agree = float(np.clip(np.sum(w_s * a_s * b_s) / np.sqrt(na2 * nb2), -1.0, 1.0))
-        w = w_base * (max(0.0, cos_agree) ** 2)
+        w = w_base * (max(0.0, cos_agree))
         return w * omega_vel, float(w)
 
     return w_base * omega_vel, float(w_base)

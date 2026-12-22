@@ -428,7 +428,7 @@ class Rheon:
             self.converged_["sinkhorn"] = bool(wfr.get("converged", True))
 
         # Unite disconnected components linked by active WFR transport across time slices
-        comp_list = list(sub["components"])
+        comp_list = [dict(c) for c in sub["components"]]
         if has_time and wfr is not None and len(comp_list) > 1:
             from scipy.sparse.csgraph import connected_components as _cc
             n_cl = len(comp_list)
@@ -501,9 +501,19 @@ class Rheon:
                     })
                 comp_list = merged
 
+        # Canonicalize final post-WFR component ordering and IDs (invariant to row permutation & rotation)
+        comp_list.sort(
+            key=lambda c: (
+                -int(c["N_c"]),
+                -int(c["M_c"]),
+                int(np.min(c["lm_idx"])) if len(c["lm_idx"]) > 0 else M,
+            )
+        )
+
         # Build final post-WFR component labels for all M landmarks and mark unvisited zero-cell landmarks static
         comp_lm_final = np.full(M, -1, dtype=np.int64)
         for new_cid, comp in enumerate(comp_list):
+            comp["cid"] = new_cid
             comp_lm_final[comp["lm_idx"]] = new_cid
         unvisited_lm = comp_lm_final < 0
         if np.any(unvisited_lm):
@@ -545,14 +555,8 @@ class Rheon:
             D_geo_c = None
             precomp_varadhan_c: Optional[np.ndarray] = None
             if explicit_root_lms is not None and self.root_dist_lm_ is not None:
-                if is_zero_diam or Mc <= 1:
+                if is_zero_diam or Mc <= 1 or comp["op_one"] is None:
                     self.root_dist_lm_[lm_c] = 0.0
-                elif comp["op_one"] is None:
-                    d_euc_r = np.min(Dc[:, explicit_root_lms], axis=1)
-                    d_max_r = float(np.max(d_euc_r))
-                    self.root_dist_lm_[lm_c] = (
-                        d_euc_r / d_max_r if d_max_r > 1e-12 else np.zeros(Mc, dtype=np.float64)
-                    )
                 else:
                     edge_mask_c, edge_len_c, D_geo_c = sparse_local_graph(
                         Dc, comp["K_c"], adj_local=comp.get("adj_local_c"),
@@ -572,11 +576,10 @@ class Rheon:
                 if has_explicit_root_c:
                     rooted_comp_abstained = True
                 self.static_lm_[lm_c] = True
-                exit_lbl = "zero_diameter" if is_zero_diam else "mp_isotropic_noise"
                 self.components_.append({
                     "cid": comp["cid"], "regime": "static", "is_static": True,
-                    "static_exit": exit_lbl,
-                    "static_reason": exit_lbl,
+                    "static_exit": "zero_diameter",
+                    "static_reason": "zero_diameter",
                     "n_cycles": 0, "n_roots": 0, "n_terminals": 0,
                     "orientation_identifiable": False,
                 })
@@ -666,7 +669,7 @@ class Rheon:
                 has_significant_h1=(h1["n_cycles"] > 0),
                 has_significant_flux=comp_has_flux,
                 seed=self.random_state + comp["cid"],
-                counts=(resolved_counts if resolved_counts.is_usable else None),
+                counts=(resolved_counts if (resolved_counts.is_usable or (resolved_counts.mode == 'binary_01' and resolved_counts.binary_counts is not None)) else None),
                 counts_idx=_sub_st,
             )
             if st["is_static"]:
@@ -691,6 +694,7 @@ class Rheon:
 
             Pi_list_c = None
             rhos_c_use = None
+            slice_weights_c = None
             J_c_hodge = None
             phi_vel_c = None
             delta_lms_wfr_c = None
@@ -705,12 +709,17 @@ class Rheon:
                 rhos_c_raw = wfr["rhos"][np.ix_(active_t_mask, lm_c)]
                 row_sums_c = rhos_c_raw.sum(axis=1, keepdims=True)
                 valid_rows = row_sums_c[:, 0] > 1e-12
+                t_sw_all = sub.get("t_slice_mass")
                 if int(np.sum(valid_rows)) >= 2:
                     rhos_c_use = rhos_c_raw[valid_rows] / row_sums_c[valid_rows]
                     uniq_t_c = uniq_t_all[active_t_mask][valid_rows]
+                    if t_sw_all is not None and len(t_sw_all) == len(uniq_t_all):
+                        slice_weights_c = np.asarray(t_sw_all, dtype=np.float64)[active_t_mask][valid_rows] * row_sums_c[valid_rows, 0]
                 else:
                     rhos_c_use = rhos_c_raw / np.maximum(row_sums_c, 1e-15)
                     uniq_t_c = uniq_t_all[active_t_mask]
+                    if t_sw_all is not None and len(t_sw_all) == len(uniq_t_all):
+                        slice_weights_c = np.asarray(t_sw_all, dtype=np.float64)[active_t_mask] * row_sums_c[:, 0]
                 is_staggered = len(uniq_t_c) < len(uniq_t_all)
                 use_vel_tilt = (w_cal_c > 0.0 and w_vel_c is not None and Mc >= 3)
                 if use_vel_tilt or is_staggered or len(comp_list) > 1:
@@ -852,6 +861,7 @@ class Rheon:
                 roots, sinks = find_timecourse_roots_and_sinks(
                     rhos_c_use, Dc, comp["eps_c"], delta_lms=delta_lms_c,
                     adj_local=edge_mask_c, D_geo=D_geo_c, P_smooth=op_one["P"],
+                    slice_weights=slice_weights_c,
                 )
                 orient_ok = True
             elif has_h1 or explicit_pot_lm is not None or shannon_pot_lm is not None or omega_c is not None:

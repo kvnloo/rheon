@@ -193,6 +193,11 @@ _SKIP_SUFFIX = (
     "and depth-unbiased UMI potency calibration are skipped. "
     "Pass raw integer UMI counts (or exact unsubsetted normalize_total + log1p counts) for depth protection."
 )
+_BINARY_SKIP_SUFFIX = (
+    "so molecule depth is unrecoverable; depth-unbiased UMI potency calibration is skipped "
+    "(Bernoulli-saturation depth-null abstention remains active). "
+    "Pass raw integer UMI counts (or exact unsubsetted normalize_total + log1p counts) for UMI potency calibration."
+)
 
 
 class _DeclaredTotalCounts:
@@ -277,6 +282,7 @@ class _ResolvedCounts:
     warning_msg: str
     n_rows: int
     n_cols: int
+    binary_counts: object = None
 
 
 def _iter_count_chunks(counts, chunk_size: int):
@@ -693,7 +699,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
         if base.is_usable:
             return base
         msg = f"{base.warning_msg} (Declared obs[{counts.key!r}] could not verify exact integer count reconstruction.)"
-        return _emit_counts_warning(_ResolvedCounts(base.mode, None, False, msg, n_rows, n_cols), warn)
+        return _emit_counts_warning(_ResolvedCounts(base.mode, None, False, msg, n_rows, n_cols, binary_counts=base.binary_counts), warn)
 
     n_rows, n_cols = int(counts.shape[0]), int(counts.shape[1])
     if n_rows == 0 or n_cols == 0:
@@ -731,8 +737,8 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
         if not has_pos:
             return _ResolvedCounts("empty", None, False, "", n_rows, n_cols)
         if not max_gt1:
-            msg = f"counts contains only binary {{0, 1}} presence/absence values, {_SKIP_SUFFIX}"
-            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, msg, n_rows, n_cols), warn)
+            msg = f"counts contains only binary {{0, 1}} presence/absence values, {_BINARY_SKIP_SUFFIX}"
+            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, msg, n_rows, n_cols, binary_counts=counts), warn)
         return _ResolvedCounts("raw_int", counts, True, "", n_rows, n_cols)
 
     # Floating-point single-pass exact verification
@@ -911,12 +917,12 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
 
     bin_msg = (
         f"counts contains only binary {{0, 1}} presence/absence values "
-        f"(or an exact rescaling/log1p thereof), {_SKIP_SUFFIX}"
+        f"(or an exact rescaling/log1p thereof), {_BINARY_SKIP_SUFFIX}"
     )
     if cand_int:
         if max_val > 1.0:
             return _ResolvedCounts("raw_int", counts, True, "", n_rows, n_cols)
-        return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols), warn)
+        return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols, binary_counts=counts), warn)
 
     eff_eps = _EPS_F32 if (is_f64 and f32_exact) else eps_dt
     tol = _IEEE_ROUND_ULPS * eff_eps
@@ -929,7 +935,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
     ):
         if max_c_l1p > 1.0:
             return _ResolvedCounts("inverted_log1p", _RecoveredCountsView(counts, is_log=True), True, "", n_rows, n_cols)
-        return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols), warn)
+        return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols, binary_counts=_RecoveredCountsView(counts, is_log=True)), warn)
 
     if cand_norm and alpha_norm is not None and sm_norm is not None and se_norm is not None and max_rel_norm <= tol:
         if _frexp_const_check(sm_norm[nz_rows], se_norm[nz_rows], None, tol):
@@ -942,7 +948,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
                     n_rows,
                     n_cols,
                 )
-            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols), warn)
+            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols, binary_counts=_RecoveredCountsView(counts, is_log=False, row_alpha=alpha_norm)), warn)
 
     if cand_nl1p and alpha_nl1p is not None and sm_nl1p is not None and se_nl1p is not None and amp_nl1p is not None and max_rel_nl1p <= tol:
         if _frexp_const_check(sm_nl1p[nz_rows], se_nl1p[nz_rows], amp_nl1p[nz_rows], tol):
@@ -955,7 +961,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
                     n_rows,
                     n_cols,
                 )
-            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols), warn)
+            return _emit_counts_warning(_ResolvedCounts("binary_01", None, False, bin_msg, n_rows, n_cols, binary_counts=_RecoveredCountsView(counts, is_log=True, row_alpha=alpha_nl1p)), warn)
 
     msg = (
         "counts contains non-integer values that are not an exact invertible normalize_total, "
