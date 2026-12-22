@@ -64,3 +64,16 @@ def test_borderline_cycle_verdict_is_row_order_invariant():
     rng = np.random.default_rng(0)
     X = np.vstack([_ring(400, 0.6, rng), _ring(300, 0.6, rng) + _shift(3, 60.0)])
     assert len(_assert_same_fit(X).components_) == 2
+
+
+def test_component_order_stable_on_single_cell_drop():
+    # N <= 256 so M == N; dropping one cell changes _canonical_cell_order shuffle length,
+    # but largest-first numbering keeps component order stable for distinct component sizes.
+    rng = np.random.default_rng(0)
+    X = np.vstack([_fork(120, rng), _ring(80, 0.2, rng) + _shift(3, 60.0)])
+    full = _assert_same_fit(X)
+    dropped = _fit(X[:-1])
+    assert [c["regime"] for c in full.components_] == ["acyclic", "pure_cycle"]
+    assert [c["regime"] for c in dropped.components_] == [c["regime"] for c in full.components_]
+    assert [len(c["cell_idx"]) for c in full.sub_["components"]] == [120, 80]
+    assert [len(c["cell_idx"]) for c in dropped.sub_["components"]] == [120, 79]
