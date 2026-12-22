@@ -282,7 +282,7 @@ def test_sinkhorn_blas_exact_parity_with_log_domain():
     comp = m.sub_["components"][0]
     Dc = np.sqrt(np.maximum(comp["D2_c"], 0.0))
     cell_c = comp["cell_idx"]
-    a_lm = m.sub_["argmax_lm"][cell_c]
+    a_lm = np.searchsorted(comp["lm_idx"], m.sub_["argmax_lm"][cell_c])
     M = comp["M_c"]
     uniq_t = np.sort(np.unique(t_lab))
     rhos = np.zeros((len(uniq_t), M), dtype=np.float64)
