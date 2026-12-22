@@ -1,12 +1,12 @@
 """
-Canonical mesoscopic geometry engine for Rheon v0.7.0.
+Canonical mesoscopic geometry engine for Rheon.
 
 Provides O(N * M) streaming CPU and CUDA primitives with zero tuning knobs:
 - Chunked sparse/backed-safe float64 centering + RMS scale normalization
 - Self-consistent iterative Gavish-Donoho (2014/2017) + exact Marchenko-Pastur lower-edge bulk check
 - Canonical cell ordering for exact row-permutation invariance
 - TWO-NN Pareto MLE intrinsic dimension estimation
-- Two-stage O(1)-RAM streaming tail-residual RPCholesky landmark covering + per-component refinement
+- Two-stage O(1)-RAM streaming tail-residual pivoted-Cholesky landmark covering + per-component refinement
 - Berry-Harlim (2016) local bandwidths, chi^2_d tangent balls, and mutual Cech witness-nerve component merging
 - Lazy Coifman-Lafon (alpha = 1) Laplace-Beltrami operator with enforced spectral tail bound
 - Universal static-null abstention (Schwarz BIC Gaussianity + Gauss-Weierstrass local sphericity)
@@ -25,6 +25,8 @@ from scipy.special import digamma
 from scipy.stats import norm
 
 from .drivers import _ResolvedCounts, resolve_counts_matrix
+
+_DENSE_EIGH_MAX = 400
 
 try:
     import torch
@@ -145,9 +147,9 @@ def _canonical_cell_order(X_proj: np.ndarray) -> np.ndarray:
     keys.extend(np.round(X64[:, j] * 1e4).astype(np.int64) for j in range(k_cols - 1, -1, -1))
     keys.append(np.round(r2 * 1e4).astype(np.int64))
     ord_c = np.lexsort(keys)
-    # Apply a fixed deterministic permutation so the canonical order is spatially uncorrelated
-    # (preventing radial stratification bias in RPCholesky's inverse-CDF while remaining 100%
-    # invariant to arbitrary cell-row permutations and orthogonal rotations!).
+    # Apply a fixed deterministic permutation so the canonical order is spatially uncorrelated,
+    # avoiding radial stratification bias in bounded-pool subsampling while remaining invariant
+    # to arbitrary cell-row permutations and orthogonal rotations.
     return ord_c[np.random.default_rng(137913).permutation(len(ord_c))]
 
 
@@ -201,7 +203,8 @@ def gavish_donoho_denoise(
       Harmony, LSI, or low-PC slices where no Marchenko-Pastur noise tail exists).
     - Canonicalizes column signs of V_r for permutation and numerical stability.
     - Returns dict with ``r_gd`` (retained subspace rank ``V_r.shape[1]``), ``r_mp``
-      (raw Marchenko-Pastur spike count above ``tau_gd``), and ``r_subspace``.
+      (raw Marchenko-Pastur spike count above ``tau_gd``), ``r_subspace``, and ``rank_branch``
+      naming the rank-estimation branch that produced the retained rank.
     """
     N, D = X.shape
     mean = np.zeros((1, D), dtype=np.float64)
@@ -230,7 +233,7 @@ def gavish_donoho_denoise(
             "X_den": np.zeros((N, 1), dtype=np.float64),
             "mean": mean, "rms_scale": 0.0, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
             "s": np.zeros(min(N, D)), "r_gd": 0, "r_mp": 0, "r_subspace": 0,
-            "sigma_mp2": 0.0, "tau_gd": 0.0,
+            "sigma_mp2": 0.0, "tau_gd": 0.0, "rank_branch": "degenerate_zero",
         }
 
     Xs = Xs_raw / rms_scale
@@ -263,10 +266,10 @@ def gavish_donoho_denoise(
             "X_den": np.zeros((N, 1), dtype=np.float64),
             "mean": mean, "rms_scale": rms_scale, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
             "s": s, "r_gd": 0, "r_mp": 0, "r_subspace": 0,
-            "sigma_mp2": 0.0, "tau_gd": 0.0,
+            "sigma_mp2": 0.0, "tau_gd": 0.0, "rank_branch": "degenerate_zero",
         }
 
-    # Restrict to the exact nonzero-variance support subspace first (exact zero-column padding isometry)
+    # Restrict to the nonzero-variance support subspace (zero-column padding isometry)
     nz_mask = s > 1e-12 * s_top
     s_nz = s[nz_mask]
     r_nz = int(len(s_nz))
@@ -275,162 +278,126 @@ def gavish_donoho_denoise(
             "X_den": np.zeros((N, 1), dtype=np.float64),
             "mean": mean, "rms_scale": rms_scale, "V_r": np.eye(D, 1), "shrink": np.zeros(1),
             "s": s, "r_gd": 0, "r_mp": 0, "r_subspace": 0,
-            "sigma_mp2": 0.0, "tau_gd": 0.0,
+            "sigma_mp2": 0.0, "tau_gd": 0.0, "rank_branch": "degenerate_zero",
         }
 
-    # Self-consistent iterative Marchenko-Pastur bulk isolation (Gavish-Donoho / Kritchman-Nadler):
-    # - Recovers exact signal rank even when r_true > D/2 (e.g., PC15/PC20 of rank-12 data).
-    # - Detects pre-truncated all-signal latents (scVI-10, LSI-10, 200-lineage full-rank embeddings)
-    #   where no MP white-noise bulk tail exists (remaining tail < 3 dims, or majority-signal latent
-    #   whose tail lower edge sits strictly below the MP white-noise lower edge), retaining all r_nz
-    #   signal dimensions cleanly with sigma_mp2 = 0.0.
+    # Self-consistent Marchenko-Pastur bulk isolation (Gavish-Donoho / Kritchman-Nadler)
     r_gd = 0
-    has_mp_bulk = False
+    rank_branch = "pass1"
     mp_scale_override = None
     tau_gd = 0.0
     sigma_mp = 0.0
-    sigma_mp2 = 0.0
-    sigma_entry2 = 0.0
-    beta_final = float(min(m, r_nz)) / float(max(m, r_nz))
-    n_big_final = float(max(m, r_nz))
-
     beta0 = float(min(m, r_nz)) / float(max(m, r_nz))
     s_med0 = float(np.median(s_nz))
     omega0 = gavish_donoho_omega(beta0)
     mu0 = marchenko_pastur_median_approx(beta0)
     n_big0 = float(max(m, r_nz))
+    beta_final = beta0
+    n_big_final = n_big0
+    sigma_mp = float(s_med0 / (np.sqrt(n_big0 * mu0) + 1e-12))
     tau_gd = float(omega0 * s_med0)
     r_gd = int(np.sum(s_nz > tau_gd))
     r0_init = r_gd
-    if r0_init > 0 and (r_nz - r0_init) >= 3:
+    if r0_init > 0 and (r_nz - r0_init) >= 2:
         q0_t = r_nz - r0_init
         beta_final = float(min(m, q0_t)) / float(max(m, q0_t))
         n_big_final = float(max(m, q0_t))
-        mu_q0 = marchenko_pastur_median_approx(beta_final)
-        sigma_mp = float(np.median(s_nz[r0_init:]) / (np.sqrt(n_big_final * mu_q0) + 1e-12))
-    else:
-        beta_final = beta0
-        n_big_final = n_big0
-        sigma_mp = float(s_med0 / (np.sqrt(n_big0 * mu0) + 1e-12))
+        mu0_t = marchenko_pastur_median_approx(beta_final)
+        sigma_mp = float(np.median(s_nz[r0_init:]) / (np.sqrt(n_big_final * mu0_t) + 1e-12))
     sigma_mp2 = float(sigma_mp ** 2)
     sigma_entry2 = sigma_mp2
 
-    # Exact analytical Marchenko-Pastur lower bulk edge check (multiplier = 1.0, zero empirical thresholds):
-    # Only when pass-1 discards a tail violating the MP lower edge (e.g. pre-truncated all-signal latents
-    # or full-rank multi-lineage spaces), run self-consistent Kritchman-Nadler iteration on the residual tail.
-    mp_lo0 = max(0.0, (1.0 - np.sqrt(beta0)) / np.sqrt(max(mu0, 1e-12)))
-    if r0_init > 0 and r0_init < r_nz and (float(s_nz[-1] / max(s_med0, 1e-12)) < mp_lo0 or (r_nz - r0_init) < 3):
-        r_it = r0_init
+    # Unconditional inverse truncated Marchenko-Pastur fixed point with exact TW1 lower-edge check.
+    # When fitted ambient width g_hat == r_nz, reduces to untruncated Kritchman-Nadler MP (with m - 1 degrees of freedom).
+    n_dof = float(m - 1)
+    if n_dof >= 2.0 and r_nz >= 2:
+        r_cur = r0_init
+        seen_r: set[int] = set()
         converged_mp = False
-        for _ in range(min(r_nz, 6)):
-            q = r_nz - r_it
-            if q < 3:
+        g_hat = float(r_nz)
+        b_eff = beta_final
+        mu_mid_eff = marchenko_pastur_quantile(beta_final, 0.5)
+        s_med_eff = s_med0
+        tau_eff = tau_gd
+        n_big_eff = max(float(m), float(r_nz))
+        lg_lo = float(np.log(float(r_nz)))
+        lg_hi = float(np.log(max(float(r_nz), n_dof) * 1e4))
+        for _ in range(r_nz + 1):
+            if r_cur in seen_r:
                 break
-            s_tail = s_nz[r_it:]
-            beta_q = float(min(m, q)) / float(max(m, q))
-            s_med = float(np.median(s_tail))
-            omega_q = gavish_donoho_omega(beta_q)
-            mu_q = marchenko_pastur_median_approx(beta_q)
-            n_big_q = float(max(m, q))
-            tau_q = omega_q * s_med
-            r_new = int(np.sum(s_nz > tau_q))
-            if r_new <= r_it:
+            seen_r.add(r_cur)
+            q_t = r_nz - r_cur
+            if q_t < 2:
+                break
+            s_tail_t = s_nz[r_cur:]
+            s_med_eff = float(np.median(s_tail_t))
+            obs_r = float(s_tail_t[-1]) / max(s_med_eff, 1e-12)
+
+            def _pred_ratio(log_g: float) -> float:
+                q_eff = max(float(np.exp(log_g)) - float(r_cur), float(q_t))
+                k_tot = min(n_dof, q_eff)
+                b_loc = k_tot / max(n_dof, q_eff)
+                u_lo = max(1.0 - (float(q_t) - 0.5) / k_tot, 1e-4)
+                u_mid = 1.0 - 0.5 * float(q_t) / k_tot
+                return float(np.sqrt(marchenko_pastur_quantile(b_loc, u_lo) / marchenko_pastur_quantile(b_loc, u_mid)))
+
+            if obs_r <= _pred_ratio(lg_lo):
+                g_hat = float(r_nz)
+            elif obs_r >= _pred_ratio(lg_hi):
+                g_hat = float(np.exp(lg_hi))
+            else:
+                g_hat = float(np.exp(brentq(lambda lg: _pred_ratio(lg) - obs_r, lg_lo, lg_hi, xtol=1e-6)))
+
+            q_eff = max(g_hat - float(r_cur), float(q_t))
+            n_big_eff = max(float(m), q_eff + float(r_cur))
+            k_tot = min(n_dof, q_eff)
+            b_eff = k_tot / max(n_dof, q_eff)
+            mu_mid_eff = marchenko_pastur_quantile(b_eff, 1.0 - 0.5 * float(q_t) / k_tot)
+            tau_eff = float(s_med_eff * _gavish_donoho_y_star(b_eff) / np.sqrt(max(mu_mid_eff, 1e-12)))
+            r_new = int(np.sum(s_nz > tau_eff))
+            if r_new == r_cur:
                 converged_mp = True
-                q_sm = float(min(m, q))
+                break
+            r_cur = r_new
+
+        if converged_mp:
+            q_fin = r_nz - r_cur
+            if g_hat > float(r_nz):
+                r_gd = r_cur
+                tau_gd = tau_eff
+                beta_final = b_eff
+                n_big_final = n_big_eff
+                sigma_mp = float(s_med_eff / np.sqrt(max(float(m) * min(mu_mid_eff, 1.0), 1e-12)))
+                sigma_mp2 = float(sigma_mp ** 2)
+                mp_scale_override = float(s_med_eff / np.sqrt(max(mu_mid_eff, 1e-12)))
+                sigma_entry2 = float((mp_scale_override ** 2) / max(n_big_eff, 1e-12))
+                rank_branch = "truncated_mp"
+            else:
+                n_big_q = float(max(m, q_fin))
+                q_sm = float(min(m, q_fin))
                 if n_big_q > q_sm:
                     sq_n = np.sqrt(max(n_big_q - 1.0, q_sm))
                     sq_q = np.sqrt(q_sm)
                     mu_m = ((sq_n - sq_q) ** 2) / n_big_q
                     sig_m = abs(np.sqrt(n_big_q) - sq_q) * (abs(1.0 / sq_q - 1.0 / np.sqrt(n_big_q)) ** (1.0 / 3.0)) / n_big_q
-                    # 99% Tracy-Widom TW1 lower-edge scaling (Ma, 2012) avoids ~25-50% finite-sample rejection
-                    mp_lo_q = max(0.0, np.sqrt(max(mu_m - 2.0234 * sig_m, 0.0)) / np.sqrt(max(mu_q, 1e-12)))
+                    mp_lo_q = max(0.0, np.sqrt(max(mu_m - 2.0234 * sig_m, 0.0)) / np.sqrt(max(mu_mid_eff, 1e-12)))
                 else:
                     mp_lo_q = 0.0
-                if float(s_tail[-1] / max(s_med, 1e-12)) >= mp_lo_q:
-                    r_gd = r_it
-                    tau_gd = float(tau_q)
-                    beta_final = beta_q
+                if float(s_nz[-1] / max(s_med_eff, 1e-12)) >= mp_lo_q:
+                    r_gd = r_cur
+                    tau_gd = tau_eff
+                    beta_final = b_eff
                     n_big_final = n_big_q
-                    sigma_mp = float(s_med / (np.sqrt(n_big_q * mu_q) + 1e-12))
+                    sigma_mp = float(s_med_eff / (np.sqrt(n_big_q * mu_mid_eff) + 1e-12))
                     sigma_mp2 = float(sigma_mp ** 2)
                     sigma_entry2 = sigma_mp2
-                # Residual tail does not satisfy the MP lower edge (e.g. biological power-law PCA);
-                # retain clean pass-1 Gavish-Donoho rank r0_init without jumping discontinuously to r_nz.
-                break
-            r_it = r_new
-        if not converged_mp:
-            r_gd = r0_init
-    elif (m - 1) >= 8 and (r_nz - r_gd) >= 6:
-        # Exact inverse truncated Marchenko-Pastur check for pre-truncated PCA inputs (top r_nz PCs
-        # of a wider ambient m x G matrix with G > r_nz): when the lower residual bulk is strictly
-        # compressed relative to untruncated G = r_nz, invert the strictly monotone top-q-of-K
-        # MP quantile ratio via brentq to recover the effective ambient width G_hat and aspect ratio
-        # beta_eff without assuming G = r_nz (eliminating small-N signal over-truncation while
-        # preserving exact zero-column padding isometry and untruncated Gauss/FACS calibration).
-        n_dof = float(m - 1)
-        q_chk = r_nz - r_gd
-        tail_chk = s_nz[r_gd:]
-        s_med_chk = float(np.median(tail_chk))
-        b_chk = min(n_dof, float(q_chk)) / max(n_dof, float(q_chk))
-        pr_chk = float(np.sqrt(marchenko_pastur_quantile(b_chk, 0.5 / float(q_chk)) / marchenko_pastur_quantile(b_chk, 0.5)))
-        if float(tail_chk[-1]) / max(s_med_chk, 1e-12) > pr_chk:
-            r_cur = r_gd
-            seen_r = set()
-            b_eff = b_chk
-            mu_mid_eff = marchenko_pastur_quantile(b_chk, 0.5)
-            s_med_eff = s_med_chk
-            tau_eff = tau_gd
-            n_big_eff = max(float(m), float(r_nz))
-            lg_lo = float(np.log(float(r_nz)))
-            lg_hi = float(np.log(max(float(r_nz), n_dof) * 1e4))
-            for _ in range(min(r_nz, 8)):
-                if r_cur in seen_r:
-                    break
-                seen_r.add(r_cur)
-                q_t = r_nz - r_cur
-                if q_t < 6:
-                    break
-                s_tail_t = s_nz[r_cur:]
-                s_med_eff = float(np.median(s_tail_t))
-                obs_r = float(s_tail_t[-1]) / max(s_med_eff, 1e-12)
-
-                def _pred_ratio(log_g: float) -> float:
-                    q_eff = max(float(np.exp(log_g)) - float(r_cur), float(q_t))
-                    k_tot = min(n_dof, q_eff)
-                    b_loc = k_tot / max(n_dof, q_eff)
-                    u_lo = max(1.0 - (float(q_t) - 0.5) / k_tot, 1e-4)
-                    u_mid = 1.0 - 0.5 * float(q_t) / k_tot
-                    return float(np.sqrt(marchenko_pastur_quantile(b_loc, u_lo) / marchenko_pastur_quantile(b_loc, u_mid)))
-
-                if obs_r <= _pred_ratio(lg_lo):
-                    g_hat = float(r_nz)
-                elif obs_r >= _pred_ratio(lg_hi):
-                    g_hat = float(np.exp(lg_hi))
+                    rank_branch = "untruncated_mp_tw1"
                 else:
-                    g_hat = float(np.exp(brentq(lambda lg: _pred_ratio(lg) - obs_r, lg_lo, lg_hi, xtol=1e-6)))
-                q_eff = max(g_hat - float(r_cur), float(q_t))
-                n_big_eff = max(float(m), q_eff + float(r_cur))
-                k_tot = min(n_dof, q_eff)
-                b_eff = k_tot / max(n_dof, q_eff)
-                mu_mid_eff = marchenko_pastur_quantile(b_eff, 1.0 - 0.5 * float(q_t) / k_tot)
-                tau_eff = float(s_med_eff * _gavish_donoho_y_star(b_eff) / np.sqrt(max(mu_mid_eff, 1e-12)))
-                r_new = int(np.sum(s_nz > tau_eff))
-                if r_new == r_cur:
-                    break
-                r_cur = r_new
-            r_gd = r_cur
-            tau_gd = tau_eff
-            beta_final = b_eff
-            # Observed top-q median per-PC noise variance (continuous at mu_mid_eff = 1 with untruncated MP;
-            # never deflated by the upper-tail quantile factor mu_mid_eff > 1 when G_hat > r_nz).
-            sigma_mp = float(s_med_eff / np.sqrt(max(float(m) * min(mu_mid_eff, 1.0), 1e-12)))
-            sigma_mp2 = float(sigma_mp ** 2)
-            # Store exact MP-normalized scale denominator so y = s / mp_scale satisfies MP(beta_final),
-            # and exact entrywise noise variance sigma_entry^2 = s_med_eff^2 / (max(m, G_hat) * mu_mid_eff)
-            # (which equals sigma_mp2 on untruncated matrices and governs projected noise onto signal axes).
-            mp_scale_override = float(s_med_eff / np.sqrt(max(mu_mid_eff, 1e-12)))
-            sigma_entry2 = float((mp_scale_override ** 2) / max(n_big_eff, 1e-12))
-
+                    r_gd = r0_init
+                    rank_branch = "pass1_tw1_fallback"
+        else:
+            r_gd = r0_init
+            rank_branch = "pass1_unconverged"
     if r_gd == 0:
         # Isotropic bulk (r_mp == 0): retain all r_nz support directions unshrunk
         # and let test_component_static_null govern abstention.
@@ -443,6 +410,7 @@ def gavish_donoho_denoise(
             "V_extra": np.empty((D, 0), dtype=np.float64),
             "s": s, "r_gd": r_nz, "r_mp": 0, "r_subspace": r_nz,
             "sigma_mp2": 0.0, "sigma_entry2": 0.0, "tau_gd": float(tau_gd), "sub_idx": sub_idx_gd,
+            "rank_branch": rank_branch,
         }
 
     y_denom = (mp_scale_override if mp_scale_override is not None else (np.sqrt(n_big_final) * sigma_mp)) + 1e-12
@@ -460,6 +428,7 @@ def gavish_donoho_denoise(
         "s": s, "r_gd": r_gd, "r_mp": r_gd, "r_subspace": r_gd,
         "sigma_mp2": sigma_mp2, "sigma_entry2": sigma_entry2,
         "tau_gd": float(tau_gd), "sub_idx": sub_idx_gd,
+        "rank_branch": rank_branch,
     }
 
 
@@ -836,7 +805,6 @@ def _rpcholesky_on_pool(
     X_pool: np.ndarray,
     inv_4eps: float,
     noise_k_floor: float,
-    rng: np.random.Generator,
     max_add: int,
     existing_Z: np.ndarray | None = None,
     device: str = "cpu",
@@ -850,8 +818,7 @@ def _rpcholesky_on_pool(
       updating r <- r - ((n_p / n_ref) * sum_{j in R} f_j) * f in O(n_p) per pivot. At each step,
       selects the pivot maximizing max(r_i, 0) * diag_res_i (zero RNG calls, 0.0 seed variance,
       CPU == CUDA parity, and <= 3e-13 permutation/rotation/scale invariance on float64 N <= 50k;
-      float32 tolerance applies on the N > 50k megascale pool). The unused `rng` parameter is
-      retained for internal call-signature compatibility.
+      float32 tolerance applies on the N > 50k megascale pool).
     """
     n_p = X_pool.shape[0]
     cap_add = min(max_add, n_p)
@@ -1032,21 +999,18 @@ def _rpcholesky_on_pool(
 def select_rpcholesky_landmarks(
     X_den: np.ndarray,
     sigma_mp2: float,
-    seed: int = 0,
     max_landmarks_cap: int = 1200,
     device: str = "cpu",
 ) -> tuple[np.ndarray, float]:
     """
-    Canonical, O(1)-RAM two-stage streaming tail-residual RPCholesky landmark covering:
+    Canonical, O(1)-RAM two-stage streaming tail-residual pivoted-Cholesky landmark covering:
       - Uses deterministic canonical cell ordering for exact row-permutation invariance.
       - Uses canonical 512-point Berry-Harlim pilot + smooth block-32 check cadence.
-      - For N <= 50,000: runs deterministic float64 uncovered-mass pivoted Cholesky on canonical order (exact CPU==CUDA parity).
-      - For N > 50,000 (100k to 100M+ cells): eliminates the N x cap dense F matrix completely via a
-        bounded 16,384-cell canonical pool + chunked streaming full-N exact Nystrom residual enrichment
-        pass (catching rare and separated lineages in O(1) VRAM).
+      - For N <= 50,000: runs deterministic float64 uncovered-mass pivoted Cholesky on canonical order.
+      - For N > 50,000: uses a bounded 16,384-cell canonical pool followed by a chunked streaming
+        full-N Nystrom residual enrichment pass for rare and separated lineages in O(1) memory.
     """
-    N, d_emb = X_den.shape
-    rng = np.random.default_rng(seed)
+    N = X_den.shape[0]
 
     if N <= 256:
         eps_pilot, d_pil = _berry_harlim_pilot(X_den.astype(np.float64))
@@ -1064,28 +1028,26 @@ def select_rpcholesky_landmarks(
     noise_k_floor = float(1.0 - np.exp(-sigma_mp2 / (4.0 * eps_pilot)))
 
     if N <= 50000:
-        # Run on canonically ordered X_den -> exact row-permutation invariance & exact float64 CPU==CUDA parity!
+        # Run on canonically ordered X_den for row-permutation invariance and float64 CPU/CUDA parity.
         X_ord = X_den[order_c]
         loc_chosen = _rpcholesky_on_pool(
-            X_ord, inv_4eps, noise_k_floor, rng, max_add=cap,
+            X_ord, inv_4eps, noise_k_floor, max_add=cap,
             existing_Z=None, device=device, use_float32=False, check_step=32,
         )
         return np.sort(order_c[loc_chosen]).astype(int), eps_pilot
 
-    # Megascale N > 50,000: ZERO N x cap F allocation! Bounded canonical pool + streaming full-N residual enrichment.
+    # Large-N path (N > 50,000): bounded canonical pool + streaming full-N residual enrichment.
     pool_size = min(N, 16384)
     pool_idx = order_c[np.linspace(0, N - 1, num=pool_size, dtype=np.int64)]
     loc1 = _rpcholesky_on_pool(
-        X_den[pool_idx], inv_4eps, noise_k_floor, rng, max_add=min(cap, 768),
+        X_den[pool_idx], inv_4eps, noise_k_floor, max_add=min(cap, 768),
         existing_Z=None, device=device, use_float32=True, check_step=32,
     )
     chosen_all = list(pool_idx[loc1].astype(int))
 
-    # Streaming full-N exact Nystrom residual enrichment pass for uncovered/rare lineages
-    for _round in range(1):
-        rem_budget = max(cap, 2048) - len(chosen_all)
-        if rem_budget <= 16 or len(chosen_all) == 0:
-            break
+    # Streaming full-N Nystrom residual enrichment pass for uncovered/rare lineages
+    rem_budget = max(cap, 2048) - len(chosen_all)
+    if rem_budget > 16 and len(chosen_all) > 0:
         Z_cur = X_den[chosen_all].astype(np.float64)
         D2_zz = cdist(Z_cur, Z_cur, metric="sqeuclidean")
         L_zz = np.linalg.cholesky(np.exp(-D2_zz * inv_4eps) + 1e-6 * np.eye(len(Z_cur))).astype(np.float32)
@@ -1123,25 +1085,20 @@ def select_rpcholesky_landmarks(
                 hi = np.where(res_b > float(1.0 - np.exp(-4.0)))[0]
                 if len(hi) > 0:
                     uncov_chunks.append(hi.astype(np.int64) + s0)
-        if not uncov_chunks:
-            break
-        uncov_all = np.concatenate(uncov_chunks)
-        if len(uncov_all) < max(32, int(0.0005 * N)):
-            break
-        # Order uncovered cells canonically and draw bounded enrichment pool
-        if len(uncov_all) > 16384:
-            u_ord = _canonical_cell_order(X_den[uncov_all])
-            pool2_idx = uncov_all[u_ord[np.linspace(0, len(uncov_all) - 1, num=16384, dtype=np.int64)]]
-        else:
-            u_ord = _canonical_cell_order(X_den[uncov_all])
-            pool2_idx = uncov_all[u_ord]
-        loc2 = _rpcholesky_on_pool(
-            X_den[pool2_idx], inv_4eps, noise_k_floor, rng, max_add=min(rem_budget, 512),
-            existing_Z=Z_cur, device=device, use_float32=True, check_step=32,
-        )
-        if len(loc2) == 0:
-            break
-        chosen_all = sorted(set(chosen_all).union(pool2_idx[loc2].astype(int).tolist()))
+        if uncov_chunks:
+            uncov_all = np.concatenate(uncov_chunks)
+            if len(uncov_all) >= max(32, int(0.0005 * N)):
+                u_ord = _canonical_cell_order(X_den[uncov_all])
+                if len(uncov_all) > 16384:
+                    pool2_idx = uncov_all[u_ord[np.linspace(0, len(uncov_all) - 1, num=16384, dtype=np.int64)]]
+                else:
+                    pool2_idx = uncov_all[u_ord]
+                loc2 = _rpcholesky_on_pool(
+                    X_den[pool2_idx], inv_4eps, noise_k_floor, max_add=min(rem_budget, 512),
+                    existing_Z=Z_cur, device=device, use_float32=True, check_step=32,
+                )
+                if len(loc2) > 0:
+                    chosen_all = sorted(set(chosen_all).union(pool2_idx[loc2].astype(int).tolist()))
 
     return np.array(sorted(set(chosen_all)), dtype=int), eps_pilot
 
@@ -1606,11 +1563,8 @@ def nystrom_lift_streaming(
 
 
 def _witness_merge_components(
-    X_den: np.ndarray,
-    Z: np.ndarray,
     r2_a: np.ndarray,
     D2: np.ndarray,
-    argmax_lm: np.ndarray,
     comp_lm: np.ndarray,
     adj_local: np.ndarray,
 ) -> tuple[np.ndarray, int]:
@@ -1620,7 +1574,6 @@ def _witness_merge_components(
     intersects (||z_a - z_b|| <= r_a + r_b), linking each merged pair by its single
     closest landmark edge in adj_local without adding dense cross-branch edges.
     """
-    del X_den, Z, argmax_lm
     n_comp = int(comp_lm.max()) + 1 if len(comp_lm) > 0 else 0
     if n_comp <= 1:
         return comp_lm, n_comp
@@ -1651,6 +1604,31 @@ def _witness_merge_components(
     merged = new_lbl[comp_lm]
     _, merged = np.unique(merged, return_inverse=True)
     return merged, int(merged.max()) + 1
+
+
+def _build_tangent_graph_components(
+    D2: np.ndarray,
+    eps_a: np.ndarray,
+    d_loc_a: np.ndarray,
+    argmax_lm: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
+    """Build local chi^2_d tangent-ball kernel, adjacency graph, and Cech-merged components."""
+    M = len(eps_a)
+    r2_a = 2.0 * (d_loc_a + np.sqrt(2.0 * d_loc_a)) * eps_a
+    r2_mat = np.sqrt(np.outer(r2_a, r2_a))
+    eps_geom = np.sqrt(np.outer(eps_a, eps_a))
+    K_sym = np.exp(-D2 / (4.0 * eps_geom))
+    adj_local = (D2 <= r2_mat) & (~np.eye(M, dtype=bool))
+    if M > 1:
+        for a_iso in np.where(adj_local.sum(axis=1) == 0)[0]:
+            nb = int(np.argmin(np.where(np.arange(M) == a_iso, np.inf, D2[a_iso])))
+            if D2[a_iso, nb] <= 2.0 * r2_mat[a_iso, nb]:
+                adj_local[a_iso, nb] = adj_local[nb, a_iso] = True
+    _, comp_lm = connected_components(sp.csr_matrix(adj_local.astype(int)), directed=False)
+    _, comp_lm = np.unique(comp_lm, return_inverse=True)
+    comp_lm, n_comp = _witness_merge_components(r2_a, D2, comp_lm, adj_local)
+    comp_cell = comp_lm[argmax_lm]
+    return r2_a, r2_mat, K_sym, adj_local, comp_lm, n_comp, comp_cell
 
 
 def _compute_laplace_beltrami_op(
@@ -1686,7 +1664,7 @@ def _compute_laplace_beltrami_op(
     S = (sp_i[:, None] * P) / (sp_i[None, :] + 1e-30)
     S = 0.5 * (S + S.T)
     k_spec = min(Mc - 2, max(32, int(np.ceil(2.5 * np.sqrt(Mc)))))
-    if Mc > 400 and k_spec < Mc // 2:
+    if Mc > _DENSE_EIGH_MAX and k_spec < Mc // 2:
         S_sp = sp.csr_matrix(S)
         v0_geo = np.ones(Mc, dtype=np.float64) / np.sqrt(float(Mc))
         evals, evecs = None, None
@@ -1849,7 +1827,7 @@ def build_mesoscopic_substrate(
         }
 
     sig_geom2 = float(gd.get("sigma_entry2", gd["sigma_mp2"]))
-    lm_idx, eps_pilot = select_rpcholesky_landmarks(X_den, sig_geom2, seed=seed, device=dev)
+    lm_idx, eps_pilot = select_rpcholesky_landmarks(X_den, sig_geom2, device=dev)
     Z = X_den[lm_idx].astype(np.float64)
     M = len(lm_idx)
 
@@ -1866,21 +1844,9 @@ def build_mesoscopic_substrate(
     mass = st["mass"]
     argmax_lm = st["argmax_lm"]
 
-    # Local tangent ball: chi^2_d mean + 1 std concentration ball
-    r2_a = 2.0 * (d_loc_a + np.sqrt(2.0 * d_loc_a)) * eps_a
-    r2_mat = np.sqrt(np.outer(r2_a, r2_a))
-    eps_geom = np.sqrt(np.outer(eps_a, eps_a))
-    K_sym = np.exp(-D2 / (4.0 * eps_geom))
-    adj_local = (D2 <= r2_mat) & (~np.eye(M, dtype=bool))
-    if M > 1:
-        for a_iso in np.where(adj_local.sum(axis=1) == 0)[0]:
-            nb = int(np.argmin(np.where(np.arange(M) == a_iso, np.inf, D2[a_iso])))
-            if D2[a_iso, nb] <= 2.0 * r2_mat[a_iso, nb]:
-                adj_local[a_iso, nb] = adj_local[nb, a_iso] = True
-    _, comp_lm = connected_components(sp.csr_matrix(adj_local.astype(int)), directed=False)
-    _, comp_lm = np.unique(comp_lm, return_inverse=True)
-    comp_lm, n_comp = _witness_merge_components(X_den, Z, r2_a, D2, argmax_lm, comp_lm, adj_local)
-    comp_cell = comp_lm[argmax_lm]
+    r2_a, r2_mat, K_sym, adj_local, comp_lm, n_comp, comp_cell = _build_tangent_graph_components(
+        D2, eps_a, d_loc_a, argmax_lm,
+    )
 
     # Per-coarse-component recursive landmark refinement:
     # On heterogeneous multi-lineage atlases (e.g. 50-200 lineages), if any coarse component has
@@ -1909,7 +1875,7 @@ def build_mesoscopic_substrate(
             comp_lm_ref = np.concatenate(new_comp_lm).astype(int)
             Z = X_den[lm_idx].astype(np.float64)
             M = len(lm_idx)
-            # Compute local Berry-Harlim bandwidths strictly WITHIN each coarse component (O(sum_c M_c^2) — 200x faster!)
+            # Compute local Berry-Harlim bandwidths within each coarse component in O(sum_c M_c^2).
             eps_a = np.full(M, eps_pilot, dtype=np.float64)
             d_loc_a = np.ones(M, dtype=np.float64)
             st_pil = nystrom_stream_stats(X_den, Z, eps_a, device=dev)
@@ -1927,22 +1893,11 @@ def build_mesoscopic_substrate(
             )
             mass = st["mass"]
             argmax_lm = st["argmax_lm"]
-            r2_a = 2.0 * (d_loc_a + np.sqrt(2.0 * d_loc_a)) * eps_a
-            r2_mat = np.sqrt(np.outer(r2_a, r2_a))
-            eps_geom = np.sqrt(np.outer(eps_a, eps_a))
-            K_sym = np.exp(-D2 / (4.0 * eps_geom))
-            adj_local = (D2 <= r2_mat) & (~np.eye(M, dtype=bool))
-            if M > 1:
-                for a_iso in np.where(adj_local.sum(axis=1) == 0)[0]:
-                    nb = int(np.argmin(np.where(np.arange(M) == a_iso, np.inf, D2[a_iso])))
-                    if D2[a_iso, nb] <= 2.0 * r2_mat[a_iso, nb]:
-                        adj_local[a_iso, nb] = adj_local[nb, a_iso] = True
-            _, comp_lm = connected_components(sp.csr_matrix(adj_local.astype(int)), directed=False)
-            _, comp_lm = np.unique(comp_lm, return_inverse=True)
-            comp_lm, n_comp = _witness_merge_components(X_den, Z, r2_a, D2, argmax_lm, comp_lm, adj_local)
-            comp_cell = comp_lm[argmax_lm]
+            r2_a, r2_mat, K_sym, adj_local, comp_lm, n_comp, comp_cell = _build_tangent_graph_components(
+                D2, eps_a, d_loc_a, argmax_lm,
+            )
 
-    # Exact leave-self-out conformal kernel-density reference z_sorted over all N cells:
+    # Empirical leave-self-kernel-out kernel-density reference z_sorted over all N cells (fitted landmarks & eps_a held fixed):
     # each landmark cell's own self-kernel contribution is exp(0) = 1.0, so subtracting 1.0
     # yields the exact leave-self-out density sum without dropping outermost greedy landmarks.
     z_ref = st["z_cell"].copy()
@@ -2747,13 +2702,13 @@ def test_component_static_null(
          to compare within-mode spread against transverse noise variance.
     """
     if has_significant_h1 or has_significant_flux:
-        return {"is_static": False, "reason": "h1_or_flux", "delta_bic": 100.0}
+        return {"is_static": False, "reason": "h1_or_flux", "static_exit": "none", "delta_bic": 100.0}
     if comp.get("force_mp_static", False):
-        return {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
+        return {"is_static": True, "reason": "mp_isotropic_noise", "static_exit": "force_mp_static", "delta_bic": -10.0}
 
     N_c = X_orig_c.shape[0]
     if N_c < 4 or comp["M_c"] < 3:
-        return {"is_static": True, "reason": "degenerate_size", "delta_bic": -10.0}
+        return {"is_static": True, "reason": "degenerate_size", "static_exit": "degenerate_size", "delta_bic": -10.0}
 
     if N_c > 16384:
         sub_idx = _canonical_norm_subsample(X_orig_c, None, max_rows=16384)
@@ -2766,16 +2721,23 @@ def test_component_static_null(
         c_sub_idx = counts_idx
 
     gd_c = gavish_donoho_denoise(X_sub, max_rows=X_sub.shape[0], seed=seed, device="cpu")
+    rb_c = gd_c["rank_branch"]
     r_gd = gd_c.get("r_subspace", gd_c["r_gd"])
     if r_gd == 0 or gd_c["rms_scale"] <= 0.0:
-        return {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
+        return {
+            "is_static": True, "reason": "mp_isotropic_noise",
+            "static_exit": "gd_zero_rank", "rank_branch": rb_c, "delta_bic": -10.0,
+        }
 
     Xc = X_sub - gd_c["mean"]
     U_sig = Xc @ gd_c["V_r"]
     std_sig = np.std(U_sig, axis=0)
     keep = std_sig > 1e-10 * (float(np.max(std_sig)) + 1e-12)
     if not np.any(keep):
-        return {"is_static": True, "reason": "constant", "delta_bic": -10.0}
+        return {
+            "is_static": True, "reason": "constant",
+            "static_exit": "constant_subspace", "rank_branch": rb_c, "delta_bic": -10.0,
+        }
     Y_sig = U_sig[:, keep] / std_sig[keep]
     r_eff = Y_sig.shape[1]
     n_obs = float(len(Y_sig))
@@ -2817,13 +2779,13 @@ def test_component_static_null(
     if delta_bic <= 0.0 and (sph_y is None or sph_y <= 1.0):
         return {
             "is_static": True, "reason": "gaussian_null_bic",
+            "static_exit": "gaussian_null_bic", "rank_branch": rb_c,
             "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
             "local_sphericity_ratio": round(float(0.0 if sph_y is None else sph_y), 4),
         }
 
-    # Robustify the unwhitened subspace and local scatter against heavy-tailed spikes (e.g.
-    # Pearson residuals) via finite-fourth-moment (nu >= 4) Satterthwaite Student-t ECME.
-    # Returns None (reusing gd_c unchanged with zero extra SVD) in the Gaussian limit nu -> inf.
+    # Robustify the unwhitened subspace and local scatter against heavy-tailed spikes via
+    # finite-fourth-moment (nu >= 4) Satterthwaite Student-t ECME; returns None in the Gaussian limit.
     w_loc: np.ndarray | None = None
     t_fit = _fit_student_t_precision_weights(X_sub, gd_c["mean"], gd_c["s"])
     if t_fit is not None:
@@ -2832,7 +2794,10 @@ def test_component_static_null(
         X_wt = Xc_loc * np.sqrt(w_loc / float(np.mean(w_loc)))[:, None]
         gd_loc = gavish_donoho_denoise(X_wt, max_rows=X_wt.shape[0], seed=seed, device="cpu")
         if gd_loc.get("r_subspace", gd_loc["r_gd"]) == 0 or gd_loc["rms_scale"] <= 0.0:
-            return {"is_static": True, "reason": "mp_isotropic_noise", "delta_bic": -10.0}
+            return {
+                "is_static": True, "reason": "mp_isotropic_noise",
+                "static_exit": "student_t_gd_zero_rank", "rank_branch": rb_c, "delta_bic": -10.0,
+            }
         U_sig_loc = Xc_loc @ gd_loc["V_r"]
         U_loc = U_sig_loc
         V_extra = gd_loc.get("V_extra")
@@ -2858,9 +2823,8 @@ def test_component_static_null(
         if has_mp_tail
         else 0.0
     )
-    # Cap local kernel weights at 1.0 (inliers with delta_i <= d_eff keep exact unit weight so
-    # the local kernel never creates a spurious density spike at mu, e.g. a star hub, while
-    # heavy-tailed outliers with delta_i > d_eff are smoothly downweighted by (nu+d)/(nu+delta)).
+    # Cap local kernel weights at 1.0: inliers (delta_i <= d_eff) retain unit weight while
+    # heavy-tailed outliers (delta_i > d_eff) receive Student-t precision weight (nu+d)/(nu+delta).
     w_kern = None if w_loc is None else np.minimum(w_loc, 1.0)
     sph_u = (
         _local_sphericity_ratio(U_loc, sigma_mp_raw2=sig_raw2, sample_weight=w_kern)
@@ -2891,6 +2855,7 @@ def test_component_static_null(
             sph_low = sph_u if sph_y_eval is None else max(sph_u, sph_y_eval)
             return {
                 "is_static": True, "reason": "locally_isotropic_null",
+                "static_exit": "locally_isotropic_null", "rank_branch": rb_c,
                 "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
                 "local_sphericity_ratio": round(float(sph_low), 4),
             }
@@ -2902,15 +2867,14 @@ def test_component_static_null(
         if p_null.get("is_null", False):
             return {
                 "is_static": True, "reason": "poisson_compositional_null",
+                "static_exit": "poisson_compositional_null", "rank_branch": rb_c,
                 "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
                 "local_sphericity_ratio": round(float(sph_rep), 4) if np.isfinite(sph_rep) else None,
                 "poisson_mp_ratio": round(float(p_null["poisson_mp_ratio"]), 4),
             }
     return {
         "is_static": False, "reason": "structured_manifold",
+        "static_exit": "none", "rank_branch": rb_c,
         "r_gd": r_gd, "delta_bic": round(float(delta_bic), 2),
         "local_sphericity_ratio": round(float(sph_rep), 4) if np.isfinite(sph_rep) else None,
     }
-
-
-nystrom_stream_lift = nystrom_lift_streaming

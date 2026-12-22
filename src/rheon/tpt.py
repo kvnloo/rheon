@@ -2,7 +2,7 @@
 Neumann Heat-Kernel Reflection & 0-D Morse Persistence Tip Discovery,
 Multi-Scale Dyadic Coifman-Lafon Diffusion-Tensor Unrooted Origin,
 Screened Feynman-Kac Robin & Finite-Time TPT Committors,
-and Fermat-2 Crane Hodge Arc-Length Pseudotime for Rheon v0.7.0.
+and Fermat-2 Crane Hodge Arc-Length Pseudotime for Rheon.
 """
 from __future__ import annotations
 from typing import Optional
@@ -12,6 +12,8 @@ from scipy.linalg import eigh as _eigh, eigvalsh as _eigvalsh
 from scipy.sparse.csgraph import shortest_path
 from scipy.sparse.linalg import spsolve, splu, eigsh as _eigsh
 from scipy.stats import norm as _sp_norm, spearmanr as _spearmanr
+
+from .geometry import _DENSE_EIGH_MAX
 
 
 def morse_superlevel_peaks(
@@ -407,8 +409,6 @@ def discover_tips_and_origin(
         h_raw = (psi[:, 1:] ** 2) @ g_weights
         h_refl = P1 @ h_raw
 
-    tensor_origin, d_eff_sm = diffusion_tensor_origin(P1, Z_c, evals=op_one.get("evals"))
-
     if adj_local is not None:
         adj = adj_local.copy()
         np.fill_diagonal(adj, False)
@@ -443,8 +443,7 @@ def discover_tips_and_origin(
 
     return {
         "h_refl": h_refl, "tips": tips, "tip_basin": tip_basin,
-        "prominence": prominence, "tensor_origin": tensor_origin,
-        "d_eff_sm": d_eff_sm, "tip_adj": adj,
+        "prominence": prominence, "tip_adj": adj,
     }
 
 
@@ -464,8 +463,7 @@ def _test_directional_trend_calibrated(
     Calibrated FWER <= 0.05 directional trend test along the unoriented geodesic root-to-sink
     axis s_a = d(a, R) / (d(a, R) + d(a, S)) in [0, 1] across ALL landmarks of the component.
 
-    Replaces the algebraically vacuous `best_sse2 < 0.5 * sse1` check (which was identically
-    True for 100% of 2-tip and 3-tip trajectories even on pure noise):
+    Combines two checks to certify orientation along the root-to-sink axis:
       1. When streamed cell-level moments (cell_cnt, cell_sum, cell_sq) are supplied, computes
          the exact pooled cell-level Welch z-statistic comparing the root half (s < 0.5) vs
          sink half (s >= 0.5) via the law of total variance (Bonferroni one-sided alpha = 0.025/K).
@@ -654,7 +652,7 @@ def _fundamental_spectral_gap(
     sp_i = np.sqrt(np.maximum(w_pi, 1e-30))
     S = (sp_i[:, None] * P_mat) / sp_i[None, :]
     S = 0.5 * (S + S.T)
-    if Mc > 256:
+    if Mc > _DENSE_EIGH_MAX:
         try:
             ev = _eigsh(sp.csr_matrix(S), k=2, which="LA", v0=np.ones(Mc) / np.sqrt(float(Mc)), return_eigenvectors=False)
         except Exception:
@@ -717,7 +715,6 @@ def solve_tpt_and_pseudotime(
     sinks: list[int],
     Zc: np.ndarray,
     t_mean_lm: Optional[np.ndarray] = None,
-    D_cost_geo: Optional[np.ndarray] = None,
     op_local: Optional[dict] = None,
     branch_offset: int = 0,
     Pi_list: Optional[list[np.ndarray]] = None,
@@ -735,8 +732,8 @@ def solve_tpt_and_pseudotime(
         TPT (backward/forward Chapman-Kolmogorov recursion on {Pi_k} with Coifman-Lafon equilibrium
         terminal closure), avoiding sink-trapped stationary distribution collapse at large T.
       - Pseudotime: continuous unit-tangent gradient projection <(X_u + X_v)/2, z_v - z_u>
-        (Crane et al., 2013), replacing discontinuous np.sign targets and tanh weights (falling
-        back to np.sign(d_from_root) only on edges whose midpoint tangent norm is <= 1e-12).
+        (Crane et al., 2013), falling back to np.sign(d_from_root) on edges whose midpoint
+        tangent norm is <= 1e-12.
     """
     Mc = P.shape[0]
     K = len(sinks)

@@ -1,6 +1,6 @@
 """
 Decision-Zone Pseudotime-Orthogonal Bifurcation-Switch Driver Gene Inference and
-Streaming Depth-Unbiased Transcriptional Diversity for Rheon v0.7.0.
+Streaming Depth-Unbiased Transcriptional Diversity for Rheon.
 
 Separates true early fate-biasing switch genes at bifurcation saddles from both:
   1. Generic pan-lineage pseudotime maturation genes (eliminated via exact Silverman-bandwidth
@@ -36,6 +36,13 @@ def _benjamini_hochberg(pvals: np.ndarray) -> np.ndarray:
     return q
 
 
+def _ensure_row_sliceable_sparse(mat):
+    """Convert non-row-sliceable sparse formats (e.g. COO, DIA, BSR) to CSR once; keep CSR/CSC/LIL/DOK/backed untouched."""
+    if sp.issparse(mat) and getattr(mat, "format", None) not in ("csr", "csc", "lil", "dok"):
+        return mat.tocsr()
+    return mat
+
+
 def _aggregate_expr_to_landmarks(
     expr,
     argmax_lm: np.ndarray,
@@ -45,8 +52,9 @@ def _aggregate_expr_to_landmarks(
     """
     Streaming row-chunked O(nnz) aggregation of dense, scipy.sparse, or backed h5py/AnnData
     expression matrix (N, G) onto M landmarks with O(chunk * G_sparse + M * G) peak RAM
-    and int64-safe indexing (eliminating 2.14B nnz int32 overflow and full float64 copies).
+    with int64 indexing to handle matrices exceeding 2^31 nonzeros.
     """
+    expr = _ensure_row_sliceable_sparse(expr)
     N, G = expr.shape
     argmax_lm = np.asarray(argmax_lm, dtype=np.int64)
     counts = np.bincount(argmax_lm, minlength=M).astype(np.float64)
@@ -99,7 +107,6 @@ def score_switch_genes(
     qv = fate_probs_lm[valid]
     mv = mass_lm[valid]
     mv = mv / mv.sum()
-    Mv = len(phi)
 
     q_sorted = np.sort(qv, axis=1)
     margin = np.clip(1.0 - 2.0 * (q_sorted[:, -1] - q_sorted[:, -2]), 0.0, 1.0) ** 2
@@ -221,6 +228,7 @@ class _RecoveredCountsView:
 
     def read_rows(self, idx):
         if isinstance(idx, slice):
+            self._raw = _ensure_row_sliceable_sparse(self._raw)
             blk = self._raw[idx]
             alpha = None if self._row_alpha is None else self._row_alpha[idx]
         else:
@@ -269,6 +277,7 @@ def _iter_count_chunks(counts, chunk_size: int):
                 yield False, s0, s1, counts._invert_dense(a, alpha), None, None
         return
 
+    counts = _ensure_row_sliceable_sparse(counts)
     n_rows = counts.shape[0]
     if sp.issparse(counts) and getattr(counts, "format", None) == "csr":
         has_canon = bool(getattr(counts, "has_canonical_format", True))

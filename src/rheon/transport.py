@@ -1,6 +1,6 @@
 """
 Geodesic Entropic Unbalanced Transport (WFR / Schrodinger Bridge) and
-Velocity Prior Calibration for Rheon v0.7.0.
+Velocity Prior Calibration for Rheon.
 """
 from __future__ import annotations
 from typing import Optional
@@ -12,6 +12,8 @@ from scipy.sparse.csgraph import shortest_path
 from scipy.sparse.linalg import eigsh, spsolve
 from scipy.spatial.distance import squareform
 from scipy.stats import f as _sp_f, gamma as _sp_gamma
+
+from .geometry import _DENSE_EIGH_MAX
 
 
 def _spanning_face_basis(
@@ -229,7 +231,6 @@ def solve_unbalanced_wfr_timecourse(
     mass: np.ndarray,
     eps_a: np.ndarray,
     d_global: float,
-    adj_local: Optional[np.ndarray] = None,
     omega_tilt: Optional[np.ndarray] = None,
 ) -> dict:
     """
@@ -251,7 +252,7 @@ def solve_unbalanced_wfr_timecourse(
     sp1 = np.sqrt(pi1)
     S1 = (sp1[:, None] * P1) / (sp1[None, :] + 1e-30)
     S1 = 0.5 * (S1 + S1.T)
-    if M > 300:
+    if M > _DENSE_EIGH_MAX:
         try:
             v0_tr = np.ones(M, dtype=np.float64) / np.sqrt(float(M))
             ev1 = np.sort(eigsh(S1, k=4, which="LA", v0=v0_tr, maxiter=2000, return_eigenvectors=False))[::-1]
@@ -262,7 +263,7 @@ def solve_unbalanced_wfr_timecourse(
     mu1_glob = max(float((1.0 - ev1[1]) / max(eps_bridge, 1e-12)) if len(ev1) > 1 else 1.0, 1e-6)
     delta_lms = float((1.0 / np.pi) * np.sqrt(2.0 * d_global / mu1_glob))
 
-    # Unified inter-slice manifold-geodesic WFR ground cost C = D_wfr^2 (zero is_disjoint cliff!):
+    # Unified inter-slice manifold-geodesic WFR ground cost C = D_wfr^2:
     # Local manifold edges preserve curved geodesic arms, while direct nearest-neighbor inter-slice
     # links between consecutive timepoints (t_k -> t_{k+1}) connect separated temporal islands symmetrically.
     adj_loc = K_sym >= np.exp(-2.0)
@@ -318,8 +319,8 @@ def solve_unbalanced_wfr_timecourse(
             Pi_k[np.ix_(act_a, act_b)] = Pi_sub
         Pi_list.append(Pi_k)
         Pi_total += Pi_k
-        # Exact symmetric unbalanced WFR log-growth rate across BOTH outgoing t_k and incoming t_{k+1}
-        # marginals (so final-timepoint proliferating/apoptotic arms receive exact WFR growth instead of 0!)
+        # Symmetric unbalanced WFR log-growth rate across outgoing t_k and incoming t_{k+1}
+        # marginals so terminal-timepoint arms inherit pushforward growth.
         m_out = Pi_k.sum(axis=1)
         g_out = np.log((m_out + 1e-12) / (rhos[k] + 1e-12)) / dt
         growth_num += rhos[k] * g_out

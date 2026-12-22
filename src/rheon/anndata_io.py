@@ -194,6 +194,8 @@ def embed_anndata(
 
     ad.uns["rheon"] = {
         "summary": model.summary(),
+        "rank_branch": model.rank_branch_,
+        "static_exit": [str(c.get("static_exit", "none")) for c in model.components_],
         "roots": model.roots_,
         "terminals": model.terminals_,
         "branchpoints": model.branchpoints_,

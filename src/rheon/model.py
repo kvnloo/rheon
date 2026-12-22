@@ -1,6 +1,6 @@
 """
 Main Rheon estimator: unified splicing-free trajectory, cycle, and cell-fate inference
-with zero tuning knobs and exact zero-drift streaming transform() for Rheon v0.7.0.
+with zero tuning knobs and exact zero-drift streaming transform() for Rheon.
 """
 from __future__ import annotations
 from typing import Optional, Union
@@ -10,6 +10,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import lsmr
 
 from .geometry import (
+    _DENSE_EIGH_MAX,
     build_mesoscopic_substrate,
     test_component_static_null,
     nystrom_lift_streaming,
@@ -172,16 +173,6 @@ def _hodge_decompose_cycle(
     return e_harm, e_grad, circ
 
 
-def _hodge_harmonic_vs_gradient(
-    J_net: np.ndarray,
-    coc: dict,
-    M_c: int,
-) -> tuple[float, float]:
-    """Return (e_harm, e_grad) from exact W_e-weighted Hodge decomposition on the cycle core."""
-    e_harm, e_grad, _ = _hodge_decompose_cycle(J_net, coc)
-    return e_harm, e_grad
-
-
 def _resolve_explicit_root_lms(
     root: Optional[Union[int, np.ndarray]],
     cell_c: np.ndarray,
@@ -224,9 +215,9 @@ class Rheon:
     Parameters
     ----------
     device : {"auto", "cpu", "cuda"}, default="auto"
-        Compute backend for streaming O(N * M) RPCholesky and Nystrom operations.
+        Compute backend for streaming O(N * M) pivoted-Cholesky landmark selection and Nystrom operations.
     random_state : int, default=0
-        Deterministic seed for randomized RPCholesky and matched Gaussian null draws.
+        Deterministic seed for matched Gaussian null draws in H^1 persistence testing and large-N subsampling.
     """
 
     def __init__(self, device: str = "auto", random_state: int = 0):
@@ -300,6 +291,7 @@ class Rheon:
                     "s": np.zeros(0, dtype=np.float64),
                     "r_gd": 0, "r_mp": 0, "r_subspace": 0,
                     "sigma_mp2": 0.0, "sigma_entry2": 0.0, "tau_gd": 0.0,
+                    "rank_branch": "empty_latent",
                 },
                 "X_den": np.zeros((N, 0), dtype=np.float64),
                 "vel_den": None,
@@ -329,8 +321,10 @@ class Rheon:
             self.branch_lm_ = np.zeros(0, dtype=int)
             self.P_dir_lm_ = np.zeros((0, 0), dtype=np.float64)
             self.fate_lm_ = np.zeros((0, 0), dtype=np.float64)
+            self.rank_branch_ = "empty_latent"
             self.components_ = [{
                 "cid": 0, "regime": "static", "is_static": True,
+                "static_exit": "empty_latent",
                 "n_cycles": 0, "n_roots": 0, "n_terminals": 0,
             }]
             self.roots_lm_ = []
@@ -386,6 +380,7 @@ class Rheon:
         M = sub["M"]
         Z = sub["Z"]
         gd = sub["gd"]
+        self.rank_branch_ = str(gd.get("rank_branch", "pass1_gd"))
         d_emb = Z.shape[1]
 
         self.phi_lm_ = np.full(M, np.nan, dtype=np.float64)
@@ -473,7 +468,7 @@ class Rheon:
                     from scipy.sparse.linalg import eigsh as _eigsh
                     Mc_u = len(lm_u)
                     k_u = min(Mc_u - 2, max(32, int(np.ceil(2.5 * np.sqrt(Mc_u)))))
-                    if Mc_u > 400 and k_u < Mc_u // 2:
+                    if Mc_u > _DENSE_EIGH_MAX and k_u < Mc_u // 2:
                         try:
                             ev_u, vec_u = _eigsh(sp.csr_matrix(S_u), k=k_u, which="LA", v0=np.ones(Mc_u) / np.sqrt(float(Mc_u)), maxiter=2000)
                         except Exception:
@@ -556,8 +551,13 @@ class Rheon:
                 if has_explicit_root_c:
                     rooted_comp_abstained = True
                 self.static_lm_[lm_c] = True
+                pre_exit = (
+                    "zero_diameter" if is_zero_diam
+                    else ("force_mp_static" if comp["force_mp_static"] else "no_operator")
+                )
                 comp_info = {
                     "cid": comp["cid"], "regime": "static", "is_static": True,
+                    "static_exit": pre_exit,
                     "n_cycles": 0, "n_roots": 0, "n_terminals": 0,
                     "orientation_identifiable": False,
                 }
@@ -659,6 +659,7 @@ class Rheon:
                 self.static_lm_[lm_c] = True
                 self.components_.append({
                     "cid": comp["cid"], "regime": "static", "is_static": True,
+                    "static_exit": st["static_exit"],
                     "n_cycles": 0, "n_roots": 0, "n_terminals": 0,
                     "delta_bic": st["delta_bic"],
                 })
@@ -675,7 +676,6 @@ class Rheon:
             Pi_list_c = None
             rhos_c_use = None
             J_c_hodge = None
-            D_cost_geo_c = None
             phi_vel_c = None
             delta_lms_wfr_c = None
             if has_time and time_has_flux and wfr is not None and time_labels is not None:
@@ -704,7 +704,6 @@ class Rheon:
                     )
                     Pi_list_c = wfr_c["Pi_list"]
                     J_c_hodge = wfr_c["J_wfr"]
-                    D_cost_geo_c = wfr_c["D_geo"]
                     delta_lms_wfr_c = wfr_c["delta_lms"]
                     t_mean_c = wfr_c["t_mean_lm"]
                     self.growth_lm_[lm_c] = wfr_c["growth_lm"]
@@ -712,7 +711,6 @@ class Rheon:
                 else:
                     Pi_list_c = [pk[np.ix_(lm_c, lm_c)] for pk in wfr["Pi_list"]]
                     J_c_hodge = wfr["J_wfr"][np.ix_(lm_c, lm_c)]
-                    D_cost_geo_c = wfr["D_geo"][np.ix_(lm_c, lm_c)]
                     delta_lms_wfr_c = wfr["delta_lms"]
             elif omega_c is not None:
                 P_c = P_c * np.exp(np.clip(0.5 * omega_c, -6.0, 6.0))
@@ -765,6 +763,7 @@ class Rheon:
                 self.P_dir_lm_[np.ix_(lm_c, lm_c)] = P_cyc
                 self.components_.append({
                     "cid": comp["cid"], "regime": "pure_cycle", "is_static": False,
+                    "static_exit": "none",
                     "n_cycles": h1["n_cycles"], "n_roots": 0, "n_terminals": 0,
                     "h1_ratio": round(h1["max_ratio"], 2),
                 })
@@ -870,7 +869,6 @@ class Rheon:
             tpt = solve_tpt_and_pseudotime(
                 P_c, pi_c, D_geo_c, edge_mask_c, edge_len_c, roots, sinks, Zc,
                 t_mean_lm=t_mean_c if (has_time and time_has_flux) else None,
-                D_cost_geo=D_cost_geo_c,
                 op_local=op_one,
                 branch_offset=fate_offset,
                 Pi_list=Pi_list_c,
@@ -917,7 +915,8 @@ class Rheon:
             fate_blocks.append((lm_c, tpt["fate_probs"]))
             self.components_.append({
                 "cid": comp["cid"], "regime": "cycle_to_branch" if has_h1 else "acyclic",
-                "is_static": False, "n_cycles": h1["n_cycles"] if has_h1 else 0,
+                "is_static": False, "static_exit": "none",
+                "n_cycles": h1["n_cycles"] if has_h1 else 0,
                 "n_roots": 1 if has_h1 else len(roots), "n_terminals": len(sinks),
                 "orientation_identifiable": bool(orient_ok),
                 "h1_ratio": round(h1["max_ratio"], 2),
@@ -1019,13 +1018,15 @@ class Rheon:
             "static_fraction": float(np.mean(self.is_static_)),
             "converged": dict(self.converged_),
             "count_mode": str(getattr(self, "count_mode_", "none")),
+            "rank_branch": str(getattr(self, "rank_branch_", "unknown")),
+            "static_exit": [str(c.get("static_exit", "none")) for c in self.components_],
             "components": list(self.components_),
         }
 
     def transform(self, X_new) -> dict:
         """
         Streaming O(N_new * M) out-of-sample Nystrom pushforward (zero refit drift)
-        with leave-self-out finite-sample conformal in-distribution p-value p_id.
+        with empirical leave-self-kernel-out in-distribution density percentile p_id (fitted landmarks and bandwidths held fixed; not a refit finite-sample conformal guarantee).
         """
         if not self.is_fitted_:
             raise RuntimeError("Call fit() before transform().")

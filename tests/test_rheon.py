@@ -927,9 +927,9 @@ def test_v060_finite_time_tpt_dt_scaling_and_velocity_tilt():
 
 
 def test_v060_weighted_hodge_orthogonality():
-    """Cocycle exports w_e satisfying exact W_e-orthogonality B^T W_e eta ~ 0, and _hodge_harmonic_vs_gradient preserves Pythagorean sum."""
+    """Cocycle exports w_e satisfying exact W_e-orthogonality B^T W_e eta ~ 0, and _hodge_decompose_cycle preserves Pythagorean sum."""
     from rheon.topology import weighted_rips_h1
-    from rheon.model import _hodge_harmonic_vs_gradient
+    from rheon.model import _hodge_decompose_cycle
 
     rng = np.random.default_rng(63)
     th = rng.uniform(0.0, 2.0 * np.pi, 120)
@@ -953,6 +953,6 @@ def test_v060_weighted_hodge_orthogonality():
     # Pure gradient flow has e_harm ~ 0 and e_grad > 0
     phi_test = Z[:, 0]
     J_grad = phi_test[None, :] - phi_test[:, None]
-    e_h, e_g = _hodge_harmonic_vs_gradient(J_grad, coc, len(Z))
+    e_h, e_g, _ = _hodge_decompose_cycle(J_grad, coc)
     assert e_g > 10.0 * e_h and e_h / (e_g + 1e-12) < 1e-4
 
