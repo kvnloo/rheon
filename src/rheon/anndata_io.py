@@ -19,13 +19,17 @@ def _obs_to_float64(col) -> np.ndarray:
 
 
 def _is_numeric_obs_column(col) -> bool:
-    """Return True for numeric obs columns (including nullable and numeric Categorical), excluding booleans."""
+    """Return True for real numeric obs columns (including nullable and numeric Categorical), excluding bool/complex."""
     import pandas as pd
 
     dtype = col.dtype
     if isinstance(dtype, pd.CategoricalDtype):
         dtype = dtype.categories.dtype
-    return bool(pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype))
+    return bool(
+        pd.api.types.is_numeric_dtype(dtype)
+        and not pd.api.types.is_bool_dtype(dtype)
+        and not pd.api.types.is_complex_dtype(dtype)
+    )
 
 
 def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray:

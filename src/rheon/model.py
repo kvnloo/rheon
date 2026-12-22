@@ -37,6 +37,7 @@ from .tpt import (
     compute_cyclic_velocity,
 )
 from .drivers import (
+    _ensure_compressed_sparse,
     _ResolvedCounts,
     resolve_counts_matrix,
     shannon_transcriptional_entropy,
@@ -71,6 +72,7 @@ def _validate_matrix_streaming(
     """Chunked shape, real-valued, and finiteness validation supporting dense, scipy.sparse, and backed h5py/AnnData matrices."""
     if not _is_lazy_matrix(X) and (not hasattr(X, "shape") or not hasattr(X, "ndim")):
         X = np.asarray(X)
+    X = _ensure_compressed_sparse(X)
     if len(getattr(X, "shape", ())) != 2 or X.shape[0] < min_rows or X.shape[1] < min_cols:
         if expected_cols is not None:
             raise ValueError(f"Expected {name} of shape (N, {expected_cols}), got {getattr(X, 'shape', None)}.")
@@ -246,6 +248,7 @@ class Rheon:
         """Fit Rheon on an (N, D) biological manifold embedding (dense, scipy.sparse, or backed h5py)."""
         if not _is_lazy_matrix(X):
             X = np.asarray(X)
+        X = _ensure_compressed_sparse(X)
         N, D = _validate_matrix_streaming(X, name="X", min_rows=4, min_cols=0)
 
         if root is not None:
@@ -271,12 +274,14 @@ class Rheon:
         if velocity_prior is not None:
             if not _is_lazy_matrix(velocity_prior):
                 velocity_prior = np.asarray(velocity_prior, dtype=np.float64)
+            velocity_prior = _ensure_compressed_sparse(velocity_prior)
             _validate_matrix_streaming(velocity_prior, name="velocity_prior", expected_cols=D, min_rows=N, min_cols=0)
             if velocity_prior.shape[0] != N:
                 raise ValueError(f"velocity_prior must have shape ({N}, {D}) with finite values.")
         if counts is not None and not isinstance(counts, _ResolvedCounts):
             if not _is_lazy_matrix(counts):
                 counts = np.asarray(counts)
+            counts = _ensure_compressed_sparse(counts)
             if len(getattr(counts, "shape", ())) != 2 or counts.shape[0] != N:
                 raise ValueError(f"counts must be a 2D matrix with N={N} rows.")
 
@@ -1031,6 +1036,7 @@ class Rheon:
             raise RuntimeError("Call fit() before transform().")
         if not _is_lazy_matrix(X_new):
             X_new = np.asarray(X_new)
+        X_new = _ensure_compressed_sparse(X_new)
         D_fit = int(self.sub_["D"])
         N_new, _ = _validate_matrix_streaming(X_new, name="X_new", expected_cols=D_fit, min_rows=1, min_cols=0)
         has_root_dist = getattr(self, "root_dist_lm_", None) is not None

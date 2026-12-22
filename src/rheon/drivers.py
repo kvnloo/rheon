@@ -11,6 +11,7 @@ Separates true early fate-biasing switch genes at bifurcation saddles from both:
 from __future__ import annotations
 from dataclasses import dataclass
 import math
+import numbers
 from typing import Optional, Sequence
 import warnings
 import numpy as np
@@ -36,6 +37,13 @@ def _benjamini_hochberg(pvals: np.ndarray) -> np.ndarray:
     return q
 
 
+def _ensure_compressed_sparse(X):
+    """Convert non-compressed scipy.sparse matrices (coo/lil/dok/dia/bsr) to CSR once."""
+    if sp.issparse(X) and getattr(X, "format", None) not in ("csr", "csc"):
+        return X.tocsr()
+    return X
+
+
 def _aggregate_expr_to_landmarks(
     expr,
     argmax_lm: np.ndarray,
@@ -47,6 +55,7 @@ def _aggregate_expr_to_landmarks(
     expression matrix (N, G) onto M landmarks with O(chunk * G_sparse + M * G) peak RAM
     and int64-safe indexing (eliminating 2.14B nnz int32 overflow and full float64 copies).
     """
+    expr = _ensure_compressed_sparse(expr)
     N, G = expr.shape
     argmax_lm = np.asarray(argmax_lm, dtype=np.int64)
     counts = np.bincount(argmax_lm, minlength=M).astype(np.float64)
@@ -269,6 +278,7 @@ def _iter_count_chunks(counts, chunk_size: int):
                 yield False, s0, s1, counts._invert_dense(a, alpha), None, None
         return
 
+    counts = _ensure_compressed_sparse(counts)
     n_rows = counts.shape[0]
     if sp.issparse(counts) and getattr(counts, "format", None) == "csr":
         has_canon = bool(getattr(counts, "has_canonical_format", True))
@@ -637,7 +647,8 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
         n_rows, n_cols = int(counts.shape[0]), int(counts.shape[1])
         if n_rows == 0 or n_cols == 0:
             return _ResolvedCounts("empty", None, False, "", n_rows, n_cols)
-        base = resolve_counts_matrix(counts.matrix, chunk_size=chunk_size, warn=False)
+        matrix = _ensure_compressed_sparse(counts.matrix)
+        base = resolve_counts_matrix(matrix, chunk_size=chunk_size, warn=False)
         if base.mode == "empty":
             return base
         if base.mode == "raw_int":
@@ -645,7 +656,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
             # (otherwise e.g. integer-valued S * C / L_i must be reconstructed via total_counts).
             L_decl = np.asarray(counts.total_counts, dtype=np.float64)
             sums_match = True
-            for is_sp, s0, s1, a, _, c in _iter_count_chunks(counts.matrix, chunk_size):
+            for is_sp, s0, s1, a, _, c in _iter_count_chunks(matrix, chunk_size):
                 if is_sp:
                     rsums = np.zeros(s1 - s0, dtype=np.float64)
                     counts_per_row = np.diff(a)
@@ -660,7 +671,7 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
             if sums_match:
                 return base
         for is_log in (True, False):
-            rec = _resolve_with_obs_totals(counts.matrix, counts.total_counts, is_log=is_log, chunk_size=chunk_size)
+            rec = _resolve_with_obs_totals(matrix, counts.total_counts, is_log=is_log, chunk_size=chunk_size)
             if rec is not None:
                 view, _ = rec
                 return _ResolvedCounts("inverted_obs_total", view, True, "", n_rows, n_cols)
@@ -679,6 +690,10 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
     if orig_dtype is not None and np.issubdtype(orig_dtype, np.complexfloating):
         msg = f"counts has complex dtype {orig_dtype}, {_SKIP_SUFFIX}"
         return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+    if orig_dtype is not None and orig_dtype.kind not in ("i", "u", "f", "b", "O"):
+        msg = f"counts has non-numeric dtype {orig_dtype}, {_SKIP_SUFFIX}"
+        return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+    counts = _ensure_compressed_sparse(counts)
 
     # Fast path for integer and boolean dtypes (no floating-point inversion possible)
     if orig_dtype is not None and (np.issubdtype(orig_dtype, np.integer) or orig_dtype == np.bool_):
@@ -753,6 +768,17 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
         if np.iscomplexobj(raw_vals):
             msg = f"counts has complex values, {_SKIP_SUFFIX}"
             return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+        if raw_vals.dtype.kind not in ("i", "u", "f", "b", "O"):
+            msg = f"counts has non-numeric dtype {raw_vals.dtype}, {_SKIP_SUFFIX}"
+            return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+        if raw_vals.dtype.kind == "O":
+            elem_types = set(map(type, raw_vals.ravel()))
+            if any(issubclass(t, numbers.Complex) and not issubclass(t, numbers.Real) for t in elem_types):
+                msg = f"counts has complex values, {_SKIP_SUFFIX}"
+                return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
+            if not all(issubclass(t, numbers.Real) for t in elem_types):
+                msg = f"counts has non-numeric values, {_SKIP_SUFFIX}"
+                return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
         if orig_dtype is None:
             orig_dtype = np.dtype(raw_vals.dtype)
             if np.issubdtype(orig_dtype, np.floating):
@@ -763,7 +789,11 @@ def resolve_counts_matrix(counts, chunk_size: int = 16384, warn: bool = True) ->
             else:
                 cand_log1p = cand_nl1p = cand_norm = False
 
-        vf = np.asarray(raw_vals, dtype=np.float64)
+        try:
+            vf = np.asarray(raw_vals, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            msg = f"counts has non-numeric values, {_SKIP_SUFFIX}"
+            return _emit_counts_warning(_ResolvedCounts("unrecoverable", None, False, msg, n_rows, n_cols), warn)
         if not np.all(np.isfinite(vf)):
             has_nonfinite = True
             cand_int = cand_log1p = cand_nl1p = cand_norm = False

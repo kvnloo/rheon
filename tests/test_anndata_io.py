@@ -193,3 +193,83 @@ def test_embed_anndata_nullable_and_categorical_obs_columns():
     p_ref = np.asarray(pot_vals, dtype=np.float64)
     m_ref = Rheon(device="cpu", random_state=0).fit(x_pca, time_labels=t_ref, potency_prior=p_ref)
     assert np.allclose(m_tp.pseudotime_, m_ref.pseudotime_, equal_nan=True)
+
+
+def test_noncompressed_sparse_inputs_and_non_numeric_depth_guards():
+    """Non-compressed sparse matrices match CSR parity; non-numeric counts/complex obs degrade cleanly."""
+    import warnings
+    import scipy.sparse as sp
+    anndata = pytest.importorskip("anndata")
+    pd = pytest.importorskip("pandas")
+    from rheon import score_switch_genes
+    from rheon.drivers import resolve_counts_matrix, shannon_transcriptional_entropy
+
+    rng = np.random.default_rng(77)
+    s, _, X_pca = _make_trajectory_pca()
+    n_cells = X_pca.shape[0]
+    X_dense = np.abs(X_pca).astype(np.float32)
+    V_dense = np.zeros_like(X_dense)
+    V_dense[:, 0] = 0.2
+    C_dense = rng.poisson(3.0, size=(n_cells, 12)).astype(np.int32)
+    C_dense[:, 0] += 2
+
+    X_csr = sp.csr_matrix(X_dense)
+    V_csr = sp.csr_matrix(V_dense)
+    C_csr = sp.csr_matrix(C_dense)
+    m_ref = Rheon(device="cpu", random_state=0).fit(X_csr, velocity_prior=V_csr, counts=C_csr)
+    tr_ref = m_ref.transform(X_csr)
+    ent_ref = shannon_transcriptional_entropy(C_csr, chunk_size=24)
+    lm = m_ref.sub_["argmax_lm"]
+    fp = np.column_stack([np.linspace(0.0, 1.0, len(m_ref.phi_lm_)), np.linspace(1.0, 0.0, len(m_ref.phi_lm_))])
+    sw_ref = score_switch_genes(C_csr, lm, m_ref.phi_lm_, fp)
+
+    for sp_cls in (sp.coo_matrix, sp.lil_matrix, sp.dok_matrix, sp.dia_matrix, sp.bsr_matrix):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", sp.SparseEfficiencyWarning)
+            X_sp, V_sp, C_sp = sp_cls(X_dense), sp_cls(V_dense), sp_cls(C_dense)
+        m_sp = Rheon(device="cpu", random_state=0).fit(X_sp, velocity_prior=V_sp, counts=C_sp)
+        assert np.allclose(m_sp.pseudotime_, m_ref.pseudotime_, equal_nan=True)
+        tr_sp = m_sp.transform(X_sp)
+        assert np.allclose(tr_sp["pseudotime"], tr_ref["pseudotime"], equal_nan=True)
+        assert np.allclose(shannon_transcriptional_entropy(C_sp, chunk_size=24), ent_ref)
+        assert np.allclose(score_switch_genes(C_sp, lm, m_ref.phi_lm_, fp), sw_ref)
+
+    complex_warn = getattr(getattr(np, "exceptions", np), "ComplexWarning", Warning)
+    for bad_counts, expected_substr in (
+        (np.full((n_cells, 8), "abc", dtype="U4"), "non-numeric dtype"),
+        (np.full((n_cells, 8), b"abc", dtype="S4"), "non-numeric dtype"),
+        (np.full((n_cells, 8), "abc", dtype=object), "non-numeric values"),
+        (np.full((n_cells, 8), np.complex128(2.0 + 1j), dtype=object), "complex values"),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = resolve_counts_matrix(bad_counts)
+        assert res.mode == "unrecoverable" and not res.is_usable
+        assert not any(issubclass(w.category, complex_warn) for w in caught)
+        assert any(issubclass(w.category, UserWarning) and expected_substr in str(w.message) for w in caught)
+
+    totals = C_dense.sum(axis=1).astype(np.float64)
+    X_nl = np.log1p(1e4 * C_dense.astype(np.float64) / totals[:, None]).astype(np.float32)
+    for bad_obs in (
+        np.asarray(totals + 1.0j, dtype=np.complex128),
+        pd.Categorical(np.asarray(totals + 1.0j, dtype=np.complex128)),
+    ):
+        ad_cplx = anndata.AnnData(X=X_nl.copy())
+        ad_cplx.obsm["X_pca"] = X_pca.copy()
+        ad_cplx.obs["total_counts"] = bad_obs
+        ad_cplx.obs["n_counts"] = totals
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _, m_c = embed_anndata(ad_cplx, embedding_key=None, device="cpu", random_state=0)
+        assert not any(issubclass(w.category, complex_warn) for w in caught)
+        assert ad_cplx.uns["rheon"]["counts_source"] == "X+obs['n_counts']"
+        assert m_c.count_mode_ == "inverted_obs_total"
+
+    ad_str = anndata.AnnData(X=X_nl.copy(), layers={"counts": np.full((n_cells, 12), "abc", dtype="U4")})
+    ad_str.obsm["X_pca"] = X_pca.copy()
+    assert ad_str.layers["counts"].dtype.kind == "U"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, m_str = embed_anndata(ad_str, embedding_key=None, device="cpu", random_state=0)
+    assert m_str.count_mode_ == "unrecoverable"
+    assert any(issubclass(w.category, UserWarning) and "non-numeric dtype" in str(w.message) for w in caught)
