@@ -1972,6 +1972,15 @@ def build_mesoscopic_substrate(
     z_ref[lm_idx] = np.maximum(z_ref[lm_idx] - 1.0, 0.0)
     z_sorted = np.sort(z_ref)
 
+    # Number components largest-first, breaking size ties by first appearance in canonical
+    # landmark order: `cid` seeds cycle null draws and orders fate columns, so it must not
+    # follow input row order or reshuffle when a single cell changes landmark count M.
+    if n_comp >= 2:
+        _, first = np.unique(comp_lm[_canonical_cell_order(Z)], return_index=True)
+        size = np.bincount(comp_cell, minlength=n_comp)
+        rank = np.argsort(np.lexsort((first, -size)))
+        comp_lm, comp_cell = rank[comp_lm], rank[comp_cell]
+
     components = []
     for cid in range(n_comp):
         lm_c = np.where(comp_lm == cid)[0]
