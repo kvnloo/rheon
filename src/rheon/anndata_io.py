@@ -152,7 +152,12 @@ def embed_anndata(
 
     time_labels = _obs_to_float64(ad.obs[time_key]) if time_key is not None else None
     potency_prior = _obs_to_float64(ad.obs[potency_key]) if potency_key is not None else None
-    velocity_prior = np.asarray(ad.obsm[velocity_key], dtype=np.float64) if velocity_key is not None else None
+    if velocity_key is not None:
+        velocity_prior = ad.obsm[velocity_key]
+        if not _is_lazy_matrix(velocity_prior):
+            velocity_prior = np.asarray(velocity_prior, dtype=np.float64)
+    else:
+        velocity_prior = None
 
     root_arg = root
     if isinstance(root, str):
