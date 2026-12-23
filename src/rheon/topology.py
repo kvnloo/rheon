@@ -552,12 +552,21 @@ def _has_significant_interior_void(
     if n_loc < 4 or float(a_loc[-1]) <= 1e-12:
         return False
 
-    xs = np.empty(n_loc + 1, dtype=np.float64)
+    a_tol = 1e-12 * min(float(a_loc[-1]), 1.0)
+    r0 = int(np.searchsorted(a_loc, a_tol, side="right"))
+    m = n_loc - 1
+    if r0 >= m:
+        return False
+
+    # Collapse any origin atom (a <= a_tol, permitted under a concave CDF) into the
+    # initial hull knot (0.0, r0 / n_loc) so xs[hull] is strictly increasing.
+    n_pos = n_loc - r0
+    xs = np.empty(n_pos + 1, dtype=np.float64)
     xs[0] = 0.0
-    xs[1:] = a_loc
-    ys = np.arange(n_loc + 1, dtype=np.float64) / float(n_loc)
+    xs[1:] = a_loc[r0:]
+    ys = np.arange(r0, n_loc + 1, dtype=np.float64) / float(n_loc)
     hull = [0]
-    for i in range(1, n_loc + 1):
+    for i in range(1, n_pos + 1):
         xi = float(xs[i])
         yi = float(ys[i])
         while len(hull) >= 2:
@@ -567,14 +576,10 @@ def _has_significant_interior_void(
             else:
                 break
         hull.append(i)
-    f_hat = np.interp(xs[1:], xs[hull], ys[hull])
+    f_hat = np.interp(a_loc[r0:m], xs[hull], ys[hull])
 
-    m = n_loc - 1
-    mask = (a_loc[:m] < a_loc[-1]) & (f_hat[:m] < 1.0 - 1e-12)
-    if not np.any(mask):
-        return False
-    ks = np.arange(m, dtype=np.float64)[mask]
-    fh = np.clip(f_hat[:m][mask], 1e-12, 1.0 - 1e-12)
+    ks = np.arange(r0, m, dtype=np.float64)
+    fh = np.clip(f_hat, 1e-12, min(float(m) / float(n_loc), 1.0 - 1e-12))
     t_raw = float(np.max(-binom.logcdf(ks, m, fh)))
     t_stat = max(0.0, t_raw - math.log(float(n_loc) * float(n_loc)))
     return bool(t_stat > tau)
