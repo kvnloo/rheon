@@ -435,12 +435,12 @@ def discover_tips_and_origin(
     cand_peaks, prom_n, tip_basin = morse_superlevel_peaks(h_norm, adj, P=P1, pi=op_one.get("pi"))
     prominence = prom_n * np.maximum(2.0 * h_norm - prom_n, 0.0)
 
-    # Filter out peaks inside an active cyclic core and merge peaks within 3 local diffusion lengths
+    # Filter out peaks inside an active cyclic core and merge peaks within 1 combined heat-kernel SD sqrt(2*(eps_a + eps_b))
     tips = []
     for a in cand_peaks:
         if has_cycle and cycle_core_mask[a]:
             continue
-        if any(D_geo[a, prev_a] < 3.0 * np.sqrt(eps_c[a] + eps_c[prev_a]) for prev_a in tips):
+        if any(D_geo[a, prev_a] < np.sqrt(2.0 * (eps_c[a] + eps_c[prev_a])) for prev_a in tips):
             continue
         tips.append(a)
 
@@ -602,7 +602,7 @@ def partition_tips_by_prior(
                 cp, pr, _ = morse_superlevel_peaks(f_v, adj_v)
                 kept = []
                 for a in cp:
-                    min_d = (lambda b: 3.0 * np.sqrt(eps_c[a] + eps_c[b])) if eps_c is not None else (lambda b: 0.0)
+                    min_d = (lambda b: np.sqrt(2.0 * (eps_c[a] + eps_c[b]))) if eps_c is not None else (lambda b: 0.0)
                     if pr[a] >= 0.05 * span_v and all(D_geo[a, b] >= min_d(b) for b in kept):
                         kept.append(a)
                 return kept if kept else [int(np.argmax(f_v))]

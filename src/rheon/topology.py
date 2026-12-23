@@ -508,22 +508,14 @@ def _has_significant_interior_void(
     sup_mask: np.ndarray,
     n_null_draws: int,
 ) -> bool:
-    """
-    Exact star-cone Jacobian + conditional order-statistic interior-void test rejecting
-    random Poisson voids inside solid 2-D sheets (uniform discs, squares, noisy 2-D
-    manifolds) while retaining closed 1-cycles whose interior exhibits a statistically significant void
-    (circles, ellipses, 3-D rings, toroidal helices, trefoil knots, noisy rings, and bridged annuli).
+    """Star-cone Grenander LCM interior-void test for candidate closed 1-cycles.
 
-    For any closed star-shaped curve gamma(theta) around its arc-length centroid c with
-    ray lengths R(theta) = ||gamma(theta) - c|| and dimensionless star-radial coordinate
-    lambda(x) = (x - c) . v_hat(theta) / R(theta), the 2-D area element factors exactly as
-    dA = 1/2 R(theta)^2 d(lambda^2) d(theta). Under a uniform 2-D Poisson point process inside
-    the symmetric local collar (d_cone <= d_j / 2, lambda <= 2), conditioned on the exact
-    upper-quartile order statistic lambda_(m) (m = ceil(3 n / 4), immune to outer noise
-    outliers), the m - 1 smaller squared radii lambda_(1)^2, ..., lambda_(m-1)^2 are exact
-    i.i.d. Uniform(0, lambda_(m)^2). Tests depletion inside the exact half-area inner
-    disc (lambda^2 < 1/2) via the exact Binomial tail against the Euler planar triangulation
-    Bonferroni bound 2 * N * (n_null_draws + 1).
+    Under any uniform 2-D Poisson point process on a convex region around centroid c,
+    the star-cone area Jacobian dA = 0.5 * R(theta)^2 d(lambda^2) d(theta) implies a
+    non-increasing density in a = lambda^2 and a concave CDF F(a). Testing interior
+    order statistics against the empirical least concave majorant (Grenander CDF) with
+    a conservative n^2 multiplicity penalty against the Euler planar triangulation
+    Bonferroni bound rejects spurious uniform-disc voids while retaining genuine loops.
     """
     ctr = curve.mean(axis=0)
     V = curve - ctr
@@ -552,21 +544,40 @@ def _has_significant_interior_void(
         lam[s0:s1] = tb / L_ray[kb]
         d_cone[s0:s1] = np.sqrt(np.maximum(y2[s0:s1] - tb * tb, 0.0))
 
-    in_loc = (d_cone <= 0.5 * d_j) & (lam <= 2.0)
-    lam_loc = np.sort(lam[in_loc])
-    n_loc = len(lam_loc)
+    in_loc = d_cone <= 0.5 * d_j
+    a_loc = np.sort(lam[in_loc] ** 2)
+    a_loc = a_loc[np.isfinite(a_loc)]
+    n_loc = len(a_loc)
     tau = math.log(2.0 * float(max(len(X_obs), 1)) * float(max(int(n_null_draws), 1) + 1))
-    if n_loc < 4:
+    if n_loc < 4 or float(a_loc[-1]) <= 1e-12:
         return False
-    m_idx = min(n_loc - 1, max(2, int(math.ceil(0.75 * float(n_loc))) - 1))
-    lam_m = float(lam_loc[m_idx])
-    if lam_m <= math.sqrt(0.5) + 1e-12:
-        return False
-    p0 = 0.5 / (lam_m * lam_m)
-    k_in = int(np.sum((lam_loc[:m_idx] ** 2) < 0.5))
-    t_stat = max(0.0, -float(binom.logcdf(k_in, m_idx, p0)))
-    return bool(t_stat > tau)
 
+    xs = np.empty(n_loc + 1, dtype=np.float64)
+    xs[0] = 0.0
+    xs[1:] = a_loc
+    ys = np.arange(n_loc + 1, dtype=np.float64) / float(n_loc)
+    hull = [0]
+    for i in range(1, n_loc + 1):
+        xi = float(xs[i])
+        yi = float(ys[i])
+        while len(hull) >= 2:
+            i1, i2 = hull[-2], hull[-1]
+            if (float(xs[i2]) - float(xs[i1])) * (yi - float(ys[i1])) >= (float(ys[i2]) - float(ys[i1])) * (xi - float(xs[i1])):
+                hull.pop()
+            else:
+                break
+        hull.append(i)
+    f_hat = np.interp(xs[1:], xs[hull], ys[hull])
+
+    m = n_loc - 1
+    mask = (a_loc[:m] < a_loc[-1]) & (f_hat[:m] < 1.0 - 1e-12)
+    if not np.any(mask):
+        return False
+    ks = np.arange(m, dtype=np.float64)[mask]
+    fh = np.clip(f_hat[:m][mask], 1e-12, 1.0 - 1e-12)
+    t_raw = float(np.max(-binom.logcdf(ks, m, fh)))
+    t_stat = max(0.0, t_raw - math.log(float(n_loc) * float(n_loc)))
+    return bool(t_stat > tau)
 
 def _is_closed_cycle_supported(
     X_obs: np.ndarray,

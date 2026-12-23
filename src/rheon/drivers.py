@@ -189,14 +189,13 @@ _F32_MAX = float(np.finfo(np.float32).max)
 _F32_TINY = float(np.finfo(np.float32).tiny)
 _LOG_F64_MAX = float(np.log(np.finfo(np.float64).max))
 _SKIP_SUFFIX = (
-    "so molecule depth is unrecoverable; Poisson compositional depth-null abstention "
-    "and depth-unbiased UMI potency calibration are skipped. "
+    "so molecule depth is unrecoverable; Poisson compositional depth-null abstention is skipped. "
     "Pass raw integer UMI counts (or exact unsubsetted normalize_total + log1p counts) for depth protection."
 )
 _BINARY_SKIP_SUFFIX = (
-    "so molecule depth is unrecoverable; depth-unbiased UMI potency calibration is skipped "
-    "(Bernoulli-saturation depth-null abstention remains active). "
-    "Pass raw integer UMI counts (or exact unsubsetted normalize_total + log1p counts) for UMI potency calibration."
+    "so molecule depth is unrecoverable for Poisson depth testing; "
+    "Bernoulli-saturation depth-null abstention remains active. "
+    "Pass raw integer UMI counts (or exact unsubsetted normalize_total + log1p counts) for Poisson depth protection."
 )
 
 

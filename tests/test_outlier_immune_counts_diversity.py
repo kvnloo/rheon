@@ -34,7 +34,7 @@ def test_multi_gene_outlier_spike_immunity_end_to_end(n_spike: int, a0: float, a
         for j in range(n_spike):
             p_sp[:, j] = alpha / n_spike
         counts = sp.csr_matrix(rng.poisson(lib[:, None] * p_sp).astype(np.float32))
-        model = Rheon(device="cpu", random_state=0).fit(x_emb, counts=counts)
+        model = Rheon(device="cpu", random_state=0).fit(x_emb, counts=counts, potency_prior=shannon_transcriptional_entropy(counts))
         rho = float(spearmanr(s, model.pseudotime_)[0])
         ok += int(bool(model.components_[0].get("orientation_identifiable", False)) and rho > 0.90)
     assert ok == 3, f"n_spike={n_spike} ({a0}->{a1}) passed only {ok}/3 seeds"
@@ -67,7 +67,7 @@ def test_high_breadth_three_gene_spike_and_constant_breadth_spike_null():
         p_null *= (1.0 - al_n[:, None])
         p_null[:, 0] = al_n
         c_null = sp.csr_matrix(rg.poisson(lib_n[:, None] * p_null).astype(np.float32))
-        m = Rheon(device="cpu", random_state=0).fit(x_emb, counts=c_null)
+        m = Rheon(device="cpu", random_state=0).fit(x_emb, counts=c_null, potency_prior=shannon_transcriptional_entropy(c_null))
         fp += int(bool(m.components_[0].get("orientation_identifiable", False)))
     assert fp == 0, f"Constant-breadth varying-spike null certified {fp}/5 false orientations"
 

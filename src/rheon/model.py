@@ -42,7 +42,6 @@ from .drivers import (
     _ResolvedCounts,
     _ensure_row_sliceable_sparse,
     resolve_counts_matrix,
-    shannon_transcriptional_entropy,
     score_switch_genes,
     rank_driver_genes,
 )
@@ -371,19 +370,16 @@ class Rheon:
         if resolved_counts.mode == "empty":
             warnings.warn(
                 "counts contains no positive entries, so molecule depth is unavailable; "
-                "Poisson compositional depth-null abstention and depth-unbiased UMI potency calibration are skipped.",
+                "Poisson compositional depth-null abstention is skipped.",
                 UserWarning,
                 stacklevel=2,
             )
         self.count_mode_ = resolved_counts.mode
-        shannon_pot = None
-        if potency_prior is None and resolved_counts.is_usable and time_labels is None and root is None:
-            shannon_pot = shannon_transcriptional_entropy(resolved_counts)
 
         sub = build_mesoscopic_substrate(
             X,
             time_labels=time_labels,
-            potency_prior=potency_prior if potency_prior is not None else shannon_pot,
+            potency_prior=potency_prior,
             velocity_prior=velocity_prior,
             seed=self.random_state,
             device=self.device,
@@ -415,7 +411,6 @@ class Rheon:
 
         has_time = (sub["rhos"] is not None) and (len(sub["uniq_t"]) >= 2)
         explicit_pot_lm = sub["potency_lm"] if potency_prior is not None else None
-        shannon_pot_lm = sub["potency_lm"] if (potency_prior is None and shannon_pot is not None) else None
 
         # Unified multi-timepoint unbalanced transport on MST-augmented geodesic graph
         wfr = None
@@ -840,7 +835,7 @@ class Rheon:
                 kept = [
                     t for t in tips_c
                     if t not in root_set and t not in excluded_owners
-                    and bool(np.all(D_geo_c[t, r_arr] >= 3.0 * np.sqrt(eps_c[t] + eps_c[r_arr])))
+                    and bool(np.all(D_geo_c[t, r_arr] >= np.sqrt(2.0 * (eps_c[t] + eps_c[r_arr]))))
                 ]
                 if kept:
                     return kept
@@ -868,10 +863,8 @@ class Rheon:
                     slice_weights=slice_weights_c,
                 )
                 orient_ok = True
-            elif has_h1 or explicit_pot_lm is not None or shannon_pot_lm is not None or omega_c is not None:
-                pot_use = explicit_pot_lm[lm_c] if explicit_pot_lm is not None else (
-                    None if shannon_pot_lm is None else shannon_pot_lm[lm_c]
-                )
+            elif has_h1 or explicit_pot_lm is not None or omega_c is not None:
+                pot_use = None if explicit_pot_lm is None else explicit_pot_lm[lm_c]
                 p_cnt = sub["pot_cell_cnt"][lm_c] if sub.get("pot_cell_cnt") is not None else None
                 p_sum = sub["pot_cell_sum"][lm_c] if sub.get("pot_cell_sum") is not None else None
                 p_sq = sub["pot_cell_sq"][lm_c] if sub.get("pot_cell_sq") is not None else None

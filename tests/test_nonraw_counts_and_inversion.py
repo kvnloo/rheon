@@ -270,8 +270,9 @@ def test_rising_depth_null_and_active_arc_end_to_end():
     p_b *= (1.0 - al[:, None])
     p_b[:, 0] = al
     C_arc = sp.csr_matrix(rng.poisson(np.exp(rng.normal(np.log(2500.0), 0.5, N))[:, None] * p_b).astype(np.float32))
-    ma_raw = Rheon(device="cpu", random_state=0).fit(X_arc, counts=C_arc)
-    ma_nl = Rheon(device="cpu", random_state=0).fit(X_arc, counts=_sc_norm_log1p(C_arc, 1e4, np.float32))
+    C_arc_nl = _sc_norm_log1p(C_arc, 1e4, np.float32)
+    ma_raw = Rheon(device="cpu", random_state=0).fit(X_arc, counts=C_arc, potency_prior=shannon_transcriptional_entropy(C_arc))
+    ma_nl = Rheon(device="cpu", random_state=0).fit(X_arc, counts=C_arc_nl, potency_prior=shannon_transcriptional_entropy(C_arc_nl))
     assert ma_nl.components_[0]["orientation_identifiable"] is True
     assert float(spearmanr(t, ma_nl.pseudotime_)[0]) > 0.90
     assert float(np.max(np.abs(ma_raw.pseudotime_ - ma_nl.pseudotime_))) < 1e-12

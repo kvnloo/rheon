@@ -241,7 +241,7 @@ def solve_unbalanced_wfr_timecourse(
     T, M = rhos.shape
     eps_bar = float(np.average(eps_a, weights=mass))
     mst_face, mst_max, mst_link = _spanning_face_basis(D_ZZ)
-    eps_bridge = max(eps_bar, (mst_max ** 2) / (2.0 * (d_global + np.sqrt(2.0 * max(d_global, 1e-6)))))
+    eps_bridge = max(eps_bar, (mst_max ** 2) / (2.0 * max(float(d_global), 1e-6)))
     K_br = np.exp(-(D_ZZ ** 2) / (4.0 * eps_bridge))
     q_br = np.maximum(K_br @ mass, 1e-30)
     K1 = K_br / np.outer(q_br, q_br)
@@ -492,7 +492,7 @@ def find_timecourse_roots_and_sinks(
             pa = float(m_sm[k_idx, a] / max(m_all_sm[a], 1e-30))
             if _g2_excess(na * pa, na, xb, nb) <= float(np.log(max(na + nb, np.e))) + mult_pen:
                 continue
-            if any(D_loc_graph[a, b] < max(sep_spec, 3.0 * np.sqrt(eps_a[a] + eps_a[b])) for b in modes):
+            if any(D_loc_graph[a, b] < max(sep_spec, np.sqrt(2.0 * (eps_a[a] + eps_a[b]))) for b in modes):
                 continue
             modes.append(a)
         return modes if modes else [int(np.argmax(rho_sm))]
@@ -500,7 +500,7 @@ def find_timecourse_roots_and_sinks(
     roots = _find_modes(0, T - 1)
     sinks = [
         s for s in _find_modes(T - 1, 0)
-        if all(D_loc_graph[s, r] >= max(sep_spec, 3.0 * np.sqrt(eps_a[s] + eps_a[r])) for r in roots)
+        if all(D_loc_graph[s, r] >= max(sep_spec, np.sqrt(2.0 * (eps_a[s] + eps_a[r]))) for r in roots)
     ]
     if not sinks:
         sinks = [int(np.argmax(np.min(D_ZZ[:, roots], axis=1) * rhos[-1]))]

@@ -198,7 +198,7 @@ def test_rayleigh_diffusion_origin_direct_invariances_and_edge_cases():
 
 
 def test_supervised_and_cycle_paths_do_not_call_unrooted_origin(monkeypatch):
-    """Rooted, timecourse, potency, velocity, counts, and cycle paths never invoke rayleigh_diffusion_origin."""
+    """Rooted, timecourse, potency, velocity, and cycle paths never invoke rayleigh_diffusion_origin."""
     import rheon.model as rmod
 
     def _boom(*args, **kwargs):
@@ -220,7 +220,7 @@ def test_supervised_and_cycle_paths_do_not_call_unrooted_origin(monkeypatch):
     Rheon(device="cpu", random_state=0).fit(X, time_labels=tl)
     Rheon(device="cpu", random_state=0).fit(X, potency_prior=pot)
     Rheon(device="cpu", random_state=0).fit(X, velocity_prior=V)
-    Rheon(device="cpu", random_state=0).fit(X, counts=cts)
+    Rheon(device="cpu", random_state=0).fit(X, counts=cts, potency_prior=pot)
 
     th = rg.uniform(0.0, 2.0 * np.pi, 600)
     Xc = np.column_stack([2.0 * np.cos(th), 2.0 * np.sin(th)]) @ Q.T + rg.normal(0.0, 0.03, (600, 12))
