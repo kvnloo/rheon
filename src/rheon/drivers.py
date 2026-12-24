@@ -5,8 +5,9 @@ Streaming Depth-Unbiased Transcriptional Diversity for Rheon.
 Separates true early fate-biasing switch genes at bifurcation saddles from both:
   1. Generic pan-lineage pseudotime maturation genes (eliminated via exact Silverman-bandwidth
      Nadaraya-Watson conditional expectation subtraction E[g | Phi]), and
-  2. Late post-commitment terminal markers (eliminated via the quadratic decision-zone envelope
-     (4 * q_k^+ * (1 - q_k^+))^2, which vanishes on committed terminal arms).
+  2. Late post-commitment terminal markers (eliminated via the exact Bernoulli Fisher-information
+     / TPT reactive-density weighting q_k (1 - q_k), which peaks at the bifurcation saddle and
+     vanishes smoothly on committed terminal arms with zero tuning constants).
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -101,7 +102,7 @@ def score_switch_genes(
 
     G_lm, mass_lm = _aggregate_expr_to_landmarks(expr, argmax_lm, M)
     valid = np.isfinite(pseudotime_lm) & (mass_lm > 0)
-    if valid.sum() < 10:
+    if valid.sum() < 3:
         z = np.zeros((G, K), dtype=np.float64)
         return (z, np.ones_like(z), np.ones_like(z)) if return_stats else z
 
@@ -112,41 +113,64 @@ def score_switch_genes(
         Gv[:, bad_g] = 0.0
     Gv = (Gv - Gv.mean(axis=0, keepdims=True)) / (np.std(Gv, axis=0, keepdims=True) + 1e-8)
     phi = pseudotime_lm[valid]
-    qv = fate_probs_lm[valid]
+    qv = np.clip(fate_probs_lm[valid], 0.0, 1.0)
     mv = mass_lm[valid]
     mv = mv / mv.sum()
 
-    q_sorted = np.sort(qv, axis=1)
-    margin = np.clip(1.0 - 2.0 * (q_sorted[:, -1] - q_sorted[:, -2]), 0.0, 1.0) ** 2
-    dz = ((4.0 * qv * (1.0 - qv)) ** 2) * margin[:, None]
+    # Exact Bernoulli Fisher-information / TPT reactive-density weighting q_k (1 - q_k), zero constants.
+    dz = qv * (1.0 - qv)
     w_dz = mv[:, None] * dz
-    w_dz /= np.maximum(w_dz.sum(axis=0, keepdims=True), 1e-12)
+    w_sums = w_dz.sum(axis=0, keepdims=True)
+    w_dz = np.divide(w_dz, w_sums, out=np.zeros_like(w_dz), where=w_sums > 1e-12)
 
-    phi_diff2 = (phi[:, None] - phi[None, :]) ** 2
+    m_val = len(phi)
+    # Block-wise O(m_val) memory cap (~4 MB per in-place kernel tile) avoiding O(m_val^2) dense allocation.
+    blk = min(m_val, max(1, (4 * 1024 * 1024) // (8 * max(m_val, 1))))
     scores = np.zeros((G, K), dtype=np.float64)
     pvals = np.ones((G, K), dtype=np.float64)
     for k in range(K):
         wk = w_dz[:, k]
+        if float(wk.sum()) <= 0.0:
+            continue
         n_eff = float((np.sum(wk) ** 2) / max(float(np.sum(wk ** 2)), 1e-12))
         phi_mu_k = float(np.sum(wk * phi))
         phi_std_k = np.sqrt(max(float(np.sum(wk * ((phi - phi_mu_k) ** 2))), 0.0))
         # Per-fate decision-zone-conditioned Silverman Nadaraya-Watson smoother E[. | Phi, dz_k]
         # prevents unrelated already-committed lineages at the same Phi from contaminating late forks.
         h_phi_k = max(1.06 * phi_std_k * (max(n_eff, 1.0) ** (-0.2)), 1e-6)
-        K_k = np.exp(-0.5 * phi_diff2 / (h_phi_k ** 2)) * wk[None, :]
-        K_k /= np.maximum(K_k.sum(axis=1, keepdims=True), 1e-30)
-        G_perp_k = Gv - (K_k @ Gv)
-        q_perp_k = qv[:, k] - (K_k @ qv[:, k])
-        gp_k = G_perp_k - np.sum(wk[:, None] * G_perp_k, axis=0, keepdims=True)
+        inv_2h2 = -0.5 / (h_phi_k * h_phi_k)
+        qk = qv[:, k]
+        gp_k = np.empty_like(Gv)
+        q_sm = np.empty(m_val, dtype=np.float64)
+        diag_k = np.empty(m_val, dtype=np.float64) if return_stats else None
+        row_sq = np.empty(m_val, dtype=np.float64) if return_stats else None
+        for i0 in range(0, m_val, blk):
+            i1 = min(i0 + blk, m_val)
+            K_blk = phi[i0:i1, None] - phi[None, :]
+            K_blk *= K_blk
+            K_blk *= inv_2h2
+            np.exp(K_blk, out=K_blk)
+            K_blk *= wk[None, :]
+            K_blk /= np.maximum(K_blk.sum(axis=1, keepdims=True), 1e-30)
+            np.subtract(Gv[i0:i1], K_blk @ Gv, out=gp_k[i0:i1])
+            q_sm[i0:i1] = K_blk @ qk
+            if return_stats:
+                diag_k[i0:i1] = K_blk[np.arange(i1 - i0), np.arange(i0, i1)]
+                row_sq[i0:i1] = np.einsum("ij,ij->i", K_blk, K_blk)
+        q_perp_k = qk - q_sm
+        gp_k -= np.sum(wk[:, None] * gp_k, axis=0, keepdims=True)
         qp_k = q_perp_k - float(np.sum(wk * q_perp_k))
+        q_var = float(np.sum(wk * (qp_k ** 2)))
+        if q_var <= 1e-12:
+            continue
         cov_k = (wk * qp_k) @ gp_k
-        q_std = np.sqrt(float(np.sum(wk * (qp_k ** 2))) + 1e-12)
+        q_std = np.sqrt(q_var + 1e-12)
         scores[:, k] = cov_k / q_std
         if return_stats:
             g_var = np.sum(wk[:, None] * (gp_k ** 2), axis=0)
             r_k = np.clip(cov_k / (q_std * np.sqrt(g_var + 1e-12)), -1.0 + 1e-12, 1.0 - 1e-12)
             # Subtract weighted Hastie-Tibshirani smoother degrees of freedom tr(2K - KK^T)
-            dof_sm = float(np.sum(wk * (2.0 * np.diag(K_k) - np.sum(K_k ** 2, axis=1))) * n_eff)
+            dof_sm = float(np.sum(wk * (2.0 * diag_k - row_sq)) * n_eff)
             dof_sm = max(1.0, dof_sm)
             df = n_eff - dof_sm - 1.0
             if df >= 1.0:

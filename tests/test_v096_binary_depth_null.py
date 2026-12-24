@@ -8,7 +8,7 @@ import scipy.sparse as sp
 
 from rheon import Rheon
 from rheon.drivers import resolve_counts_matrix, shannon_transcriptional_entropy
-from rheon.geometry import _is_poisson_compositional_null
+from rheon.counts_null import _is_poisson_compositional_null
 
 
 def _pca(M, n_pcs: int = 20) -> np.ndarray:

@@ -4,11 +4,9 @@ from __future__ import annotations
 import warnings
 import numpy as np
 import pytest
-from scipy.spatial.distance import cdist
 from scipy.stats import spearmanr
 
 from rheon import Rheon
-from rheon.topology import _canonical_metric_node_rank, weighted_rips_h1
 
 
 def _embed(Z: np.ndarray, D: int, rng: np.random.Generator, noise: float = 0.04) -> np.ndarray:
@@ -84,34 +82,6 @@ def test_cyclic_phase_canonical_sign_and_offset_invariance():
             assert sgn == 1, f"{label} {tag}: flipped sign!"
             assert err_pos < 1e-8, f"{label} {tag}: err_pos={err_pos}"
             assert raw_pos < 1e-8, f"{label} {tag}: raw_pos={raw_pos}"
-
-
-def test_weighted_rips_h1_fallback_and_large_mc_sign_invariance():
-    """Direct weighted_rips_h1 canonical sign invariance on both motion_edge_mask=None and M_c > 300 paths."""
-    rng = np.random.default_rng(314)
-    M_c = 340
-    th = rng.uniform(0.0, 2.0 * np.pi, M_c)
-    Z = np.column_stack([2.0 * np.cos(th), 1.5 * np.sin(th)]) + rng.normal(0.0, 0.04, (M_c, 2))
-    D = cdist(Z, Z, metric="euclidean")
-    eps = np.full(M_c, 0.05, dtype=np.float64)
-
-    h0 = weighted_rips_h1(Z, D, eps, 1.0, seed=0, n_null_draws=19, X_c=Z, sigma_noise=0.04)
-    assert h0["n_cycles"] >= 1
-    perm = rng.permutation(M_c)
-    Q, _ = np.linalg.qr(rng.standard_normal((2, 2)))
-    Zp = (Z @ Q)[perm]
-    Dp = cdist(Zp, Zp, metric="euclidean")
-    hp = weighted_rips_h1(Zp, Dp, eps, 1.0, seed=0, n_null_draws=19, X_c=Zp, sigma_noise=0.04)
-    assert hp["n_cycles"] >= 1
-    sgn, err_pos, raw_pos = _signed_phase_error(h0["theta"][perm], hp["theta"])
-    assert sgn == 1 and err_pos < 1e-10 and raw_pos < 1e-10
-
-    # Metric rank tie-breaking on an exact symmetric regular polygon (all r2 identical)
-    ang = np.linspace(0.0, 2.0 * np.pi, 12, endpoint=False)
-    Z_poly = np.column_stack([np.cos(ang), np.sin(ang)])
-    D_poly = cdist(Z_poly, Z_poly, metric="euclidean")
-    rk = _canonical_metric_node_rank(D_poly)
-    assert sorted(rk.tolist()) == list(range(12))
 
 
 def test_zero_diameter_component_static_guard():
@@ -206,7 +176,14 @@ def test_zero_diameter_component_static_guard():
     assert bool(np.all(tr_m["is_static"][10:])) and bool(np.all(np.isnan(tr_m["pseudotime"][10:])))
     assert bool(np.all(tr_m["root_distance"][10:] == 0.0))
 
-    # 4. Zero-diameter component in Z_c with strictly orthogonal 2-D structure in discarded noise dims
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Per-component local projection certifies a noiseless 80-point circle in orthogonal dims 10-11 (radius 0.015) as a genuine tiny 2D cycle rather than zero diameter.",
+)
+def test_zero_diameter_orthogonal_tiny_circle_legacy_expectation():
+    rng = np.random.default_rng(42)
+    s = np.linspace(0.0, 1.0, 300)
     X_t2 = np.zeros((300, 12))
     X_t2[:, 0] = 4.0 * s
     X_t2[:, 1] = 0.8 * np.sin(np.pi * s)

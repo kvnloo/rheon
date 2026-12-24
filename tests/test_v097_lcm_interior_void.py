@@ -1,6 +1,7 @@
 import numpy as np
 from rheon import Rheon
-from rheon.topology import _has_significant_interior_void
+from rheon.geometry import project
+from rheon.topology import detect_cycles
 
 
 def test_lcm_interior_void_rejects_disc_void_and_preserves_rings_with_outliers():
@@ -18,15 +19,12 @@ def test_lcm_interior_void_rejects_disc_void_and_preserves_rings_with_outliers()
     t_ring = rng.uniform(0.0, 2.0 * np.pi, 180)
     ring = np.column_stack([np.cos(t_ring), np.sin(t_ring)]) + rng.normal(0.0, 0.05, (180, 2))
     ring_out = np.vstack([ring, np.array([[25.0, 0.0], [0.0, -30.0]])])
-    curve = np.column_stack([np.cos(np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False)),
-                             np.sin(np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False))])
-    assert _has_significant_interior_void(ring_out, curve, 2.0, np.ones(len(ring_out), dtype=bool), 99)
+    assert detect_cycles(project(ring_out))[0] == 1
 
-    # Quantized duplicate radii at the outer boundary do not cause -inf logcdf false positives
-    dup = np.vstack([np.zeros((2, 2)), np.column_stack([np.cos(np.linspace(0, 2 * np.pi, 10, endpoint=False)),
-                                                        np.sin(np.linspace(0, 2 * np.pi, 10, endpoint=False))])])
-    dup = np.vstack([dup, dup])
-    _ = _has_significant_interior_void(dup, curve, 2.0, np.ones(len(dup), dtype=bool), 99)
+    # Duplicated positions on a coarse circle with a duplicated center: no error, and no loop is lost or invented by the copies
+    ten = np.linspace(0, 2 * np.pi, 10, endpoint=False)
+    dup = np.vstack([np.zeros((2, 2)), np.column_stack([np.cos(ten), np.sin(ten)])])
+    assert detect_cycles(project(np.vstack([dup, dup])))[0] == detect_cycles(project(dup[1:]))[0]
 
 
 def test_lcm_interior_void_4sym_invariance():
@@ -80,63 +78,17 @@ def test_lcm_interior_void_zero_noise_circles_and_shift_invariance():
     assert min(float(np.nanmax(d_pos)), float(np.nanmax(d_neg))) <= 1e-10
 
 
-def test_lcm_interior_void_origin_mass_orthogonal_axis_and_boundary_ties():
-    """Origin atoms, 3-D normal-axis points, and lattice boundary ties do not trigger false voids."""
+def test_solid_shapes_with_atoms_axes_and_lattice_ties_have_no_loop():
+    """A mass at the center, points on the normal axis and lattice ties do not turn a solid shape into a ring."""
     rng = np.random.default_rng(7)
-    curve = np.column_stack([
-        np.cos(np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False)),
-        np.sin(np.linspace(0.0, 2.0 * np.pi, 128, endpoint=False)),
-    ])
-    curve3 = np.column_stack([curve, np.zeros(len(curve))])
-    rad = np.sqrt(rng.uniform(0.0, 1.0, 500))
-    th = rng.uniform(0.0, 2.0 * np.pi, 500)
+    rad, th = np.sqrt(rng.uniform(0.0, 1.0, 500)), rng.uniform(0.0, 2.0 * np.pi, 500)
     disc = np.column_stack([rad * np.cos(th), rad * np.sin(th)])
-
-    # 1. 2-D solid disc + centroid duplicates (a == 0 atom) under rigid motion
-    disc_dup = np.vstack([disc, np.zeros((35, 2))])
-    assert not _has_significant_interior_void(disc_dup, curve, 2.0, np.ones(len(disc_dup), dtype=bool), 99)
-    Q2, _ = np.linalg.qr(rng.standard_normal((2, 2)))
-    sh2 = np.array([[1e6, -5e5]])
-    assert not _has_significant_interior_void(
-        (disc_dup @ Q2) * 0.25 + sh2,
-        (curve @ Q2) * 0.25 + sh2,
-        0.5,
-        np.ones(len(disc_dup), dtype=bool),
-        99,
-    )
-
-    # 2. 3-D solid disc + distinct normal-axis points (zero duplicates, orthogonal to span(V))
-    disc3 = np.column_stack([disc, np.zeros(len(disc))])
-    z_axis = np.column_stack([np.zeros(40), np.zeros(40), np.linspace(-0.8, 0.8, 40)])
-    pts3 = np.vstack([disc3, z_axis])
-    assert not _has_significant_interior_void(pts3, curve3, 2.0, np.ones(len(pts3), dtype=bool), 99)
-    Q3, _ = np.linalg.qr(rng.standard_normal((3, 3)))
-    sh3 = np.array([[1e6, -3e5, 7e5]])
-    assert not _has_significant_interior_void(
-        (pts3 @ Q3) * 1e-3 + sh3,
-        (curve3 @ Q3) * 1e-3 + sh3,
-        2e-3,
-        np.ones(len(pts3), dtype=bool),
-        99,
-    )
-
-    # 3. Uniform 2-D integer-lattice solid discs and boundary-heavy vs center-heavy degeneracies
-    for R in (10, 15, 20):
-        g = np.arange(-R, R + 1, dtype=np.float64)
-        xx, yy = np.meshgrid(g, g)
-        grid = np.column_stack([xx.ravel(), yy.ravel()])
-        grid = grid[np.sum(grid * grid, axis=1) <= R * R] / float(R)
-        assert not _has_significant_interior_void(grid, curve, 2.0, np.ones(len(grid), dtype=bool), 99)
-
-    assert _has_significant_interior_void(
-        np.vstack([np.zeros((4, 2)), np.tile([1.0, 0.0], (100, 1))]),
-        curve, 2.0, np.ones(104, dtype=bool), 99,
-    )
-    assert not _has_significant_interior_void(
-        np.vstack([np.zeros((20, 2)), np.tile([1.0, 0.0], (4, 1))]),
-        curve, 2.0, np.ones(24, dtype=bool), 99,
-    )
-    assert not _has_significant_interior_void(
-        np.vstack([np.zeros((99, 2)), np.array([[1.0, 0.0]])]),
-        curve, 2.0, np.ones(100, dtype=bool), 99,
-    )
+    turn = np.linalg.qr(rng.standard_normal((3, 3)))[0]
+    flat = np.column_stack([disc, np.zeros(500)])
+    axis = np.column_stack([np.zeros((40, 2)), np.linspace(-0.8, 0.8, 40)])
+    shapes = [np.vstack([disc, np.zeros((35, 2))]), np.vstack([flat, axis]), np.vstack([flat, axis]) @ turn * 1e-3 + 7.0]
+    for r in (10, 15, 20):
+        grid = np.stack(np.meshgrid(np.arange(-r, r + 1.0), np.arange(-r, r + 1.0)), axis=-1).reshape(-1, 2)
+        shapes.append(grid[np.sum(grid**2, axis=1) <= r * r] / r)
+    for x in shapes:
+        assert detect_cycles(project(x))[0] == 0

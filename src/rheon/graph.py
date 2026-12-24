@@ -1,0 +1,432 @@
+"""Finite-mass local transfer, including exact ties and component interfaces."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse import csgraph
+from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
+
+from .geometry import BLOCK_BYTES, EPS, blocks, squared_norm
+
+
+def tract_size(n: int) -> int:
+    """Balance the number of tracts n/k with the sample mass k per tract."""
+    return min(n - 1, int(np.ceil(np.sqrt(n))))
+
+
+
+def lifetime(n: int) -> float:
+    """A diffusing particle survives a tract of k steps with probability 1/k."""
+    k = tract_size(n)
+    if k <= 1:
+        raise ValueError("At least three observations are required")
+    return float(k / np.log(k))
+
+def _dense_search(x, query, count, leave_out):
+    idx = np.empty((len(query), count), np.int32)
+    d2 = np.empty((len(query), count))
+    for sl in blocks(len(query), len(x), item_bytes=16):
+        cost = cdist(query[sl], x, "sqeuclidean")
+        if leave_out:
+            np.fill_diagonal(cost[:, sl], np.inf)
+        sel = np.argpartition(cost, count - 1, axis=1)[:, :count]
+        values = np.take_along_axis(cost, sel, axis=1)
+        rank = np.argsort(values, axis=1)
+        idx[sl] = np.take_along_axis(sel, rank, axis=1)
+        d2[sl] = np.take_along_axis(values, rank, axis=1)
+    return idx, d2
+
+
+def _tree_search(x, query, count, leave_out):
+    distance, index = cKDTree(x).query(query, k=count + int(leave_out))
+    distance = distance.reshape(len(query), -1)
+    index = index.reshape(len(query), -1)
+    if leave_out:
+        keep = index != np.arange(len(query))[:, None]
+        keep[:, -1] &= keep.sum(axis=1) <= count
+        distance = distance[keep].reshape(len(query), count)
+        index = index[keep].reshape(len(query), count)
+    return index.astype(np.int32), distance**2
+
+
+def _cuda_search(x, query, count, leave_out):
+    import torch
+
+    # The score matrix is tiled; no row is dropped. Recompute the returned
+    # distances directly on the host to avoid cancellation in near matches.
+    device = torch.device("cuda")
+    idx = np.empty((len(query), count), np.int32)
+    d2 = np.empty((len(query), count))
+    with torch.no_grad():
+        ref = torch.as_tensor(x, dtype=torch.float64, device=device)
+        norm = (ref * ref).sum(dim=1)
+        for sl in blocks(len(query), len(x)):
+            q = ref[sl] if leave_out else torch.as_tensor(
+                query[sl], dtype=torch.float64, device=device)
+            costs = torch.addmm(norm[None, :], q, ref.T, alpha=-2)
+            if leave_out:
+                costs[:, sl].diagonal().fill_(torch.inf)
+            top_idx = torch.topk(costs, count, largest=False, dim=1).indices
+            m_sl = q.shape[0]
+            sub_step = max(1, (32 * 1024 * 1024) // max(1, count * x.shape[1] * 8))
+            sq_all = torch.empty((m_sl, count), dtype=torch.float64, device=device)
+            for s0 in range(0, m_sl, sub_step):
+                s1 = min(m_sl, s0 + sub_step)
+                diff = ref[top_idx[s0:s1]] - q[s0:s1, None, :]
+                sq_all[s0:s1] = (diff * diff).sum(dim=2)
+            sq_sorted, order = torch.sort(sq_all, dim=1)
+            idx[sl] = torch.gather(top_idx, 1, order).cpu().numpy()
+            d2[sl] = sq_sorted.cpu().numpy()
+    return idx, d2
+
+
+def nearest(x, k, query=None, *, device="cpu"):
+    """Squared distances in increasing order. With no query leave self out."""
+    leave_out = query is None
+    if leave_out:
+        query = x
+    if not 0 < k <= len(x) - int(leave_out):
+        raise ValueError("Invalid neighborhood size")
+    if device == "cuda":
+        return _cuda_search(x, query, k, leave_out)
+    # The tree has exact pruning; dense blocks are cheaper in many dimensions.
+    if 2 ** min(x.shape[1], len(x).bit_length()) < len(x) and x.shape[1]:
+        return _tree_search(x, query, k, leave_out)
+    return _dense_search(x, query, k, leave_out)
+
+
+def _kernel(d2, a, b):
+    # Independent Gaussian localizations add their variances. The common
+    # scale limit is exp(-distance² / radius²). The exponent of a directed
+    # neighbor is never below -2, including an isolated point near an atom.
+    scale = (a*a + b*b) / 2
+    cost = np.divide(d2, scale, out=np.full_like(d2, np.inf), where=scale > 0)
+    cost[d2 == 0] = 0.0
+    return np.exp(-cost)
+
+
+@dataclass
+class Neighborhood:
+    index: np.ndarray
+    squared: np.ndarray
+    radius: np.ndarray
+    directed: sparse.csr_matrix
+    tied: np.ndarray
+    tie_mass: sparse.csr_matrix | None
+
+    def average(self, field):
+        """Integrate over the empirical tract including every tied neighbor."""
+        n, k = self.index.shape
+        field = np.asarray(field)
+        out = np.empty(field.shape, dtype=float)
+        for sl in blocks(n, k * (field.size // n)):
+            out[sl] = field[self.index[sl]].mean(axis=1)
+        if len(self.tied):
+            out[self.tied] = self.tie_mass @ field
+        return out
+
+
+def neighborhood(x, k, *, device="cpu", mapped_error=0.0) -> Neighborhood:
+    """A fractional last shell gives exactly k observations before weighting."""
+    n, d = x.shape
+    count = min(k + 1, n - 1)
+    idx, d2 = nearest(x, count, device=device)
+    # Projection can map distinct observations to the same point. Before
+    # normalizing by a local radius, collapse distances below the combined
+    # error of the two coordinates (each a length-max(n,d) reduction).
+    err = max(n, d) * EPS * np.sqrt(np.max(squared_norm(x))) + mapped_error
+    zero = (2 * err) ** 2
+    d2[d2 <= zero] = 0.0
+    radius = np.sqrt(d2[:, k - 1])
+    # A squared distance is at most 4 times the largest squared radius.
+    # Compare *two* of them, allowing for subtraction, squaring and the
+    # dimension-d reduction in the usual floating point gamma bound.
+    gamma = (d + 2) * EPS / (1 - (d + 2) * EPS)
+    tol = 2 * 4 * np.max(squared_norm(x)) * gamma
+    ambiguous = (np.flatnonzero(d2[:, k] - d2[:, k - 1] <= tol)
+                 if k < count else np.empty(0, dtype=np.int64))
+    idx, d2 = np.ascontiguousarray(idx[:, :k]), np.ascontiguousarray(d2[:, :k])
+    wt = np.empty((n, k), dtype=np.float64)
+    for sl in blocks(n, k):
+        wt[sl] = _kernel(d2[sl], radius[sl, None], radius[idx[sl]])
+    wt[ambiguous] = 0.0
+    idx_csr = idx.astype(np.int32, copy=True) if n < (1 << 31) else idx.copy()
+    indptr = np.arange(0, n * k + 1, k, dtype=np.int64 if n * k >= (1 << 31) else np.int32)
+    edges = sparse.csr_matrix((wt.ravel(), idx_csr.ravel(), indptr), shape=(n, n))
+    del wt
+    ties = None
+    if len(ambiguous):
+        ii, jj, data, shell_mass = [], [], [], []
+        for row in ambiguous:
+            dist = squared_norm(x - x[row])
+            dist[dist <= zero] = 0.0
+            dist[row] = np.inf
+            cut = d2[row, -1]
+            interior = dist < cut - tol
+            shell = np.abs(dist - cut) <= tol
+            fraction = (k - int(interior.sum())) / int(shell.sum())
+            selected = np.flatnonzero(interior | shell)
+            prob = _kernel(dist[selected], radius[row], radius[selected])
+            mass = np.where(shell[selected], fraction, 1.0)
+            prob *= mass
+            shell_mass.append(mass / k)
+            ii.append(np.full(len(selected), row, np.int32))
+            jj.append(selected)
+            data.append(prob)
+        ids = np.concatenate(jj)
+        edges += sparse.csr_matrix((np.concatenate(data), (np.concatenate(ii), ids)),
+                                   shape=edges.shape)
+        starts = np.cumsum([0] + list(map(len, jj)))
+        ties = sparse.csr_matrix((np.concatenate(shell_mass), ids, starts),
+                                 shape=(len(ambiguous), n))
+    edges.eliminate_zeros()
+    edges.sort_indices()
+    return Neighborhood(idx, d2, radius, edges, ambiguous, ties)
+
+
+def _closest_pair(x, a, b):
+    """Exact closest pair of observations between two disjoint components."""
+    i = a[int(np.argmin(squared_norm(x[a] - x[b].mean(axis=0))))]
+    j = b[0]
+    bound = np.inf
+    while True:
+        j = b[int(np.argmin(squared_norm(x[b] - x[i])))]
+        i = a[int(np.argmin(squared_norm(x[a] - x[j])))]
+        new = float(squared_norm((x[i] - x[j])[None])[0])
+        if not new < bound:
+            break
+        bound = new
+    if bound == 0.0:
+        return 0.0, int(i), int(j)
+    root = float(np.sqrt(bound))
+    along = (x[j] - x[i]) / root
+    pa = x[a] @ along
+    pb = x[b] @ along
+    reach = root * (1.0 + float(np.sqrt(EPS)))
+    a_f = a[pa >= pb.min() - reach]
+    b_f = b[pb <= pa.max() + reach]
+    best = (bound, int(i), int(j))
+    if not len(a_f) or not len(b_f):
+        return best
+    for sl in blocks(len(a_f), len(b_f)):
+        d = cdist(x[a_f[sl]], x[b_f], "sqeuclidean")
+        r, c = np.unravel_index(np.argmin(d), d.shape)
+        cand = (float(d[r, c]), int(a_f[sl][r]), int(b_f[c]))
+        if cand < best:
+            best = cand
+    return best
+
+
+def _pairs_within(x, a, b, cap, hint):
+    """All pairs between disjoint components a and b with squared distance <= cap."""
+    d2_min, i0, j0 = hint
+    if d2_min > cap:
+        empty_i = np.empty(0, dtype=np.int64)
+        return empty_i, empty_i, np.empty(0, dtype=np.float64)
+    if d2_min > 0.0:
+        along = (x[j0] - x[i0]) / float(np.sqrt(d2_min))
+        pa = x[a] @ along
+        pb = x[b] @ along
+        reach = float(np.sqrt(cap)) * (1.0 + float(np.sqrt(EPS)))
+        a_f = a[pa >= pb.min() - reach]
+        b_f = b[pb <= pa.max() + reach]
+    else:
+        a_f, b_f = a, b
+    if not len(a_f) or not len(b_f):
+        empty_i = np.empty(0, dtype=np.int64)
+        return empty_i, empty_i, np.empty(0, dtype=np.float64)
+    ii, jj, vv = [], [], []
+    for sl in blocks(len(a_f), len(b_f)):
+        d = cdist(x[a_f[sl]], x[b_f], "sqeuclidean")
+        r, c = np.nonzero(d <= cap)
+        if len(r):
+            ii.append(a_f[sl][r])
+            jj.append(b_f[c])
+            vv.append(d[r, c])
+    if not ii:
+        empty_i = np.empty(0, dtype=np.int64)
+        return empty_i, empty_i, np.empty(0, dtype=np.float64)
+    return np.concatenate(ii), np.concatenate(jj), np.concatenate(vv)
+
+
+def _interfaces(x, labels, groups, local):
+    """All nearest outgoing pairs of each component, including ties.
+
+    Ignore rows whose known neighbors already certify no shorter external
+    edge exists. When an unknown neighbor could share a minimum, prune
+    candidate components by enclosing-ball triangle inequality before
+    collecting all tied pairs within the floating-point error shell.
+    """
+    n, d = x.shape
+    error = 2 * max(n, d) * EPS * np.sqrt(np.max(squared_norm(x)))
+    outside = labels[local.index] != labels[:, None]
+    crosses = outside.any(axis=1)
+    rank = np.argmax(outside, axis=1)
+    cost = np.where(crosses, local.squared[np.arange(n), rank], np.inf)
+    best = np.full(groups, np.inf)
+    np.minimum.at(best, labels, cost)
+
+    def limit(distance):
+        # Each of two distances can move by the error of both endpoints.
+        return (np.sqrt(distance) + 2 * error) ** 2
+
+    boundary = limit(best)[labels]
+    unknown = local.squared[:, -1] <= boundary
+    need_mask = np.zeros(groups, dtype=bool)
+    need_mask[labels[unknown]] = True
+    keep = outside & (~need_mask[labels])[:, None] & (local.squared <= boundary[:, None])
+    i_k, rk_k = np.nonzero(keep)
+    source = [i_k]
+    target = [local.index[i_k, rk_k]]
+    values = [local.squared[i_k, rk_k]]
+    need = np.flatnonzero(need_mask)
+    if len(need):
+        order_all = np.argsort(labels, kind="stable")
+        members = np.split(order_all, np.flatnonzero(np.diff(labels[order_all])) + 1)
+        centers = np.array([x[m].mean(axis=0) for m in members])
+        radii = np.array([float(np.sqrt(squared_norm(x[m] - c).max())) for m, c in zip(members, centers)])
+        margin = 1.0 - float(np.sqrt(EPS))
+        floor = np.maximum(0.0, cdist(centers, centers, "euclidean") - radii[:, None] - radii[None, :]) * margin
+        known = {}
+        # Pass 1: discover exact minimum outgoing distance for every needing component.
+        for g in need.tolist():
+            for h in np.argsort(floor[g], kind="stable").tolist():
+                if h == g:
+                    continue
+                if floor[g, h] * floor[g, h] > limit(best[g]):
+                    break
+                key = (g, h) if g < h else (h, g)
+                if key not in known:
+                    known[key] = _closest_pair(x, members[key[0]], members[key[1]])
+                dist = known[key][0]
+                if dist < best[g]:
+                    best[g] = dist
+                if dist < best[h]:
+                    best[h] = dist
+        # Pass 2: collect all tied pairs within limit(best[g]) across all candidate components.
+        for g in need.tolist():
+            cap = float(limit(best[g]))
+            for h in np.argsort(floor[g], kind="stable").tolist():
+                if h == g:
+                    continue
+                if floor[g, h] * floor[g, h] > cap:
+                    break
+                key = (g, h) if g < h else (h, g)
+                if key not in known:
+                    known[key] = _closest_pair(x, members[key[0]], members[key[1]])
+                d2_min, u, v = known[key]
+                if d2_min > cap:
+                    continue
+                hint = (d2_min, u, v) if g < h else (d2_min, v, u)
+                pi, pj, pv = _pairs_within(x, members[g], members[h], cap, hint)
+                if len(pi):
+                    source.append(pi)
+                    target.append(pj)
+                    values.append(pv)
+    i, j, dist = map(np.concatenate, (source, target, values))
+    mask = dist <= limit(best)[labels[i]]
+    order = np.argsort(labels[i[mask]], kind="stable")
+    return i[mask][order], j[mask][order], dist[mask][order]
+
+
+def connected(x, matrix, local):
+    """Extend bandwidth only enough to make each required bridge reciprocal."""
+    graph = matrix.tocsr()
+    groups, labels = csgraph.connected_components(graph)
+    initial = groups
+    while groups > 1:
+        a, b, dist = _interfaces(x, labels, groups, local)
+        length = np.sqrt(dist)
+        wt = _kernel(dist, np.maximum(local.radius[a], length),
+                     np.maximum(local.radius[b], length))
+        # One unit of bridge mass per component, divided over the shell.
+        # Reciprocal nominations describe one edge, not two bridges.
+        wt /= np.bincount(labels[a], minlength=groups)[labels[a]]
+        edge = sparse.csr_matrix((wt, (a, b)), shape=graph.shape)
+        graph = graph + edge.maximum(edge.T)
+        previous = groups
+        groups, labels = csgraph.connected_components(graph)
+        if groups >= previous:
+            raise ArithmeticError("Unable to connect the observation geometry")
+    return graph, initial
+
+
+def scale_csr_rows_inplace(data: np.ndarray, indptr: np.ndarray, scale: np.ndarray) -> None:
+    """Multiply each CSR row i in data by scale[i] in bounded chunks (zero O(nnz) temp)."""
+    n = len(scale)
+    step = 4096
+    for i0 in range(0, n, step):
+        i1 = min(n, i0 + step)
+        p0, p1 = int(indptr[i0]), int(indptr[i1])
+        if p1 > p0:
+            counts = np.diff(indptr[i0 : i1 + 1])
+            data[p0:p1] *= np.repeat(scale[i0:i1], counts)
+
+
+def scale_csr_cols_inplace(data: np.ndarray, indices: np.ndarray, scale: np.ndarray) -> None:
+    """Multiply each CSR entry by scale[col] in bounded chunks (zero O(nnz) temp)."""
+    nnz = len(data)
+    step = 1 << 20
+    for p0 in range(0, nnz, step):
+        p1 = min(nnz, p0 + step)
+        data[p0:p1] *= scale[indices[p0:p1]]
+
+
+def normalized(w, *, inplace: bool = False):
+    degree = np.asarray(w.sum(axis=1)).ravel()
+    if np.any(degree <= 0):
+        raise ValueError("Zero degree in transfer operator")
+    inv_sqrt = 1.0 / np.sqrt(degree)
+    if inplace and sparse.isspmatrix_csr(w):
+        h = w
+        if h.nnz:
+            h.data = h.data.astype(np.float64, copy=False)
+    else:
+        src = w if sparse.isspmatrix_csr(w) else w.tocsr()
+        h = sparse.csr_matrix(
+            (src.data.astype(np.float64, copy=True), src.indices, src.indptr),
+            shape=src.shape,
+            copy=False,
+        )
+    if h.nnz:
+        scale_csr_cols_inplace(h.data, h.indices, inv_sqrt)
+        scale_csr_rows_inplace(h.data, h.indptr, inv_sqrt)
+    return h, degree
+
+
+def reversible(local):
+    w = (local.directed + local.directed.T).tocsr()
+    if w.nnz:
+        w.data *= 0.5
+    return w
+
+
+@dataclass
+class Transfer:
+    weight: sparse.csr_matrix
+    p: sparse.csr_matrix
+    symmetric: sparse.csr_matrix
+    degree: np.ndarray
+    components: int
+
+
+def transport(x, local, *, consume_directed: bool = False) -> Transfer:
+    """Mutual affinity and the symmetric Fokker-Planck density correction."""
+    mutual = local.directed.minimum(local.directed.T)
+    if consume_directed:
+        local.directed = None
+    w, components = connected(x, mutual, local)
+    del mutual
+    w, _ = normalized(w, inplace=True)
+    h, degree = normalized(w)
+    p = sparse.csr_matrix(
+        (w.data.astype(np.float64, copy=True), w.indices, w.indptr),
+        shape=w.shape,
+        copy=False,
+    )
+    if p.nnz:
+        scale_csr_rows_inplace(p.data, p.indptr, 1.0 / degree)
+    return Transfer(w, p, h, degree, components)

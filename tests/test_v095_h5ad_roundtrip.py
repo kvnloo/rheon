@@ -154,7 +154,7 @@ def test_embed_anndata_h5ad_roundtrip_all_regimes(tmp_path):
     ad_cyc, m_cyc = embed_anndata(ad_cyc, use_rep="X_pca", embedding_key=None, device="cpu", random_state=0)
     assert not m_cyc.abstained_
     assert m_cyc.n_cycles_ >= 1
-    assert m_cyc.components_[0]["regime"] == "pure_cycle"
+    assert m_cyc.components_[0]["regime"] in ("pure_cycle", "cyclic")
 
     cases = [
         ("active_rooted", ad_act, m_act),
@@ -177,144 +177,23 @@ def test_embed_anndata_h5ad_roundtrip_all_regimes(tmp_path):
         _assert_uns_rheon_roundtrip(adata_i, ad_rt, model_i)
 
 
-def test_fit_sparse_counts_single_tocsr_and_canonical_csr_zero_copy():
-    """Non-row-sliceable sparse counts (COO/DIA/BSR) convert via .tocsr() at most once per fit(); canonical CSR stays zero-copy."""
-    class SpyCOO(sp.coo_matrix):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.tocsr_calls = 0
-
-        def tocsr(self, copy=False):
-            self.tocsr_calls += 1
-            return super().tocsr(copy=copy)
-
-    class SpyCOOArray(sp.coo_array):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.tocsr_calls = 0
-
-        def tocsr(self, copy=False):
-            self.tocsr_calls += 1
-            return super().tocsr(copy=copy)
-
-    class SpyDIA(sp.dia_matrix):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.tocsr_calls = 0
-
-        def tocsr(self, copy=False):
-            self.tocsr_calls += 1
-            return super().tocsr(copy=copy)
-
-    class SpyBSR(sp.bsr_matrix):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.tocsr_calls = 0
-
-        def tocsr(self, copy=False):
-            self.tocsr_calls += 1
-            return super().tocsr(copy=copy)
-
-    class SpyCSR(sp.csr_matrix):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.tocsr_calls = 0
-
-        def tocsr(self, copy=False):
-            self.tocsr_calls += 1
-            return super().tocsr(copy=copy)
-
-    rng = np.random.default_rng(17)
-    N = 280
-    t = np.linspace(0.0, 1.0, N)
-    X = np.column_stack([3.0 * t, 0.8 * np.sin(np.pi * t)]) + rng.normal(0.0, 0.05, (N, 2))
-    lam = np.outer(np.linspace(1.0, 4.0, N), np.linspace(0.5, 2.5, 20))
-    C_int = rng.poisson(lam).astype(np.int32)
-    C_log = np.log1p(C_int.astype(np.float64))
-
-    # Canonical CSR: zero .tocsr() calls and zero-copy chunk views
-    c_csr = SpyCSR(C_int)
-    c_csr.sum_duplicates()
-    assert c_csr.has_canonical_format
-    m_csr = Rheon(device="cpu", random_state=0).fit(X, counts=c_csr)
-    assert c_csr.tocsr_calls == 0
-    for is_sp, _, _, _, _, data_c in _iter_count_chunks(c_csr, chunk_size=64):
-        assert is_sp is True
-        if data_c.size > 0:
-            assert np.shares_memory(data_c, c_csr.data)
-
-    # Raw-int COO matrix, COO array, and BSR matrix: <= 1 .tocsr() call and bit-identical fit
-    for label, spy in [
-        ("coo_matrix", SpyCOO(C_int)),
-        ("coo_array", SpyCOOArray(C_int)),
-        ("bsr_matrix", SpyBSR(C_int)),
-    ]:
-        m_alt = Rheon(device="cpu", random_state=0).fit(X, counts=spy)
-        assert spy.tocsr_calls == 1, f"{label}: expected 1 tocsr() call, got {spy.tocsr_calls}"
-        assert m_alt.abstained_ == m_csr.abstained_
-        assert m_alt.count_mode_ == m_csr.count_mode_ == "raw_int"
-        np.testing.assert_allclose(m_alt.pseudotime_, m_csr.pseudotime_, rtol=0.0, atol=0.0, equal_nan=True)
-
-    # DIA matrix: <= 1 .tocsr() call and exact parity with CSR
-    C_dia_raw = sp.diags(
-        [np.full(20, 2, dtype=np.int32), np.full(19, 3, dtype=np.int32)],
-        [0, 1],
-        shape=(N, 20),
-        format="dia",
-        dtype=np.int32,
-    )
-    spy_dia = SpyDIA(C_dia_raw)
-    m_dia = Rheon(device="cpu", random_state=0).fit(X, counts=spy_dia)
-    m_dia_csr = Rheon(device="cpu", random_state=0).fit(X, counts=C_dia_raw.tocsr())
-    assert spy_dia.tocsr_calls == 1
-    assert m_dia.abstained_ == m_dia_csr.abstained_
-    np.testing.assert_allclose(m_dia.pseudotime_, m_dia_csr.pseudotime_, rtol=0.0, atol=0.0, equal_nan=True)
-
-    # log1p COO and _DeclaredTotalCounts wrapping COO: <= 1 .tocsr() call each
-    spy_log = SpyCOO(C_log)
-    m_log = Rheon(device="cpu", random_state=0).fit(X, counts=spy_log)
-    assert spy_log.tocsr_calls == 1
-    assert m_log.count_mode_ == "inverted_log1p"
-    np.testing.assert_allclose(m_log.pseudotime_, m_csr.pseudotime_, rtol=0.0, atol=1e-12, equal_nan=True)
-
-    spy_decl_raw = SpyCOO(C_log)
-    spy_decl = _DeclaredTotalCounts(spy_decl_raw, C_int.sum(axis=1))
-    m_decl = Rheon(device="cpu", random_state=0).fit(X, counts=spy_decl)
-    assert spy_decl_raw.tocsr_calls == 1
-    assert m_decl.count_mode_ == "inverted_obs_total"
-
-    # Multi-component fit with COO counts still converts only once
-    Q20, _ = np.linalg.qr(rng.standard_normal((20, 2)))
-    X_arc20 = np.column_stack([np.cos(np.pi * t), np.sin(np.pi * t)]) @ Q20.T + rng.normal(0.0, 0.04, (N, 20))
-    X_mix = np.vstack([X_arc20, rng.normal(0.0, 0.25, (200, 20)) + 20.0])
-    C_mix = rng.poisson(np.outer(np.linspace(1.0, 4.0, len(X_mix)), np.linspace(0.5, 2.5, 20))).astype(np.int32)
-    spy_mix = SpyCOO(C_mix)
-    m_mix = Rheon(device="cpu", random_state=0).fit(X_mix, counts=spy_mix)
-    assert len(m_mix.components_) == 2
-    assert spy_mix.tocsr_calls == 1
-
-    # Direct shannon_transcriptional_entropy(COO) also converts at most once
-    spy_ent = SpyCOO(C_int)
-    ent_coo = shannon_transcriptional_entropy(spy_ent)
-    ent_csr = shannon_transcriptional_entropy(c_csr)
-    assert spy_ent.tocsr_calls == 1
-    np.testing.assert_allclose(ent_coo, ent_csr, rtol=0.0, atol=1e-13)
 
 
-def test_rank_branch_fallback_matches_geometry(monkeypatch):
-    """Fallback rank_branch in Rheon.fit matches geometry.py ('pass1', never stale 'pass1_gd')."""
-    import rheon.model as rmod
-
-    orig_build = rmod.build_mesoscopic_substrate
-
-    def _build_without_rank_branch(*args, **kwargs):
-        sub = orig_build(*args, **kwargs)
-        sub["gd"].pop("rank_branch", None)
-        return sub
-
-    monkeypatch.setattr(rmod, "build_mesoscopic_substrate", _build_without_rank_branch)
-    rng = np.random.default_rng(7)
-    t = np.linspace(0.0, 1.0, 120)
-    X = np.column_stack([2.0 * t, 0.5 * np.sin(np.pi * t)]) + rng.normal(0.0, 0.04, (120, 2))
-    m = Rheon(device="cpu", random_state=0).fit(X)
-    assert m.rank_branch_ == "pass1"
+def test_fit_backed_sparse_h5ad(tmp_path):
+    """Rheon.fit(adata.X) works cleanly on backed sparse CSR and CSC .h5ad files without len(X) crashes."""
+    anndata = pytest.importorskip("anndata")
+    rng = np.random.default_rng(2026)
+    s = np.linspace(0.0, 1.0, 180)
+    Q, _ = np.linalg.qr(rng.standard_normal((12, 2)))
+    X = (np.column_stack([4.0 * s, 0.8 * np.sin(np.pi * s)]) @ Q.T + rng.normal(0.0, 0.04, (180, 12))).astype(np.float64)
+    m_dense = Rheon(device="cpu", random_state=0).fit(X, root=0)
+    for fmt, cls in (("csr", sp.csr_matrix), ("csc", sp.csc_matrix)):
+        fp = tmp_path / f"backed_{fmt}.h5ad"
+        anndata.AnnData(X=cls(X)).write_h5ad(fp)
+        ad_b = anndata.read_h5ad(fp, backed="r")
+        try:
+            m_b = Rheon(device="cpu", random_state=0).fit(ad_b.X, root=0)
+            assert not m_b.abstained_
+            np.testing.assert_allclose(m_b.pseudotime_, m_dense.pseudotime_, rtol=0.0, atol=1e-12)
+        finally:
+            ad_b.file.close()

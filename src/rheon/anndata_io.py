@@ -8,7 +8,7 @@ import scipy.sparse as sp
 
 from .drivers import _DeclaredTotalCounts
 from .model import Rheon, _is_lazy_matrix
-from .geometry import nystrom_lift_streaming
+from .orientation import tangent
 
 _OBS_TOTAL_COUNT_KEYS = ("total_counts", "n_counts", "nCount_RNA", "n_umi", "total_umis")
 
@@ -62,32 +62,46 @@ def _hdf5_safe_summary(summary: dict) -> dict:
 
 def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray:
     """
-    Project Rheon's mesoscopic directed transition operator P_dir cleanly onto any 2D/3D
-    visualization embedding X_emb (N, d_emb) (e.g., UMAP) without ambient vector distortion.
+    Project Rheon's directed continuity current cleanly onto any 2D/3D visualization
+    embedding X_emb (N, d_emb) (e.g., MERIDIAN/UMAP) without ambient vector distortion.
     """
     X_emb = np.asarray(X_emb, dtype=np.float64)
-    sub = model.sub_
-    M = sub["M"]
-    argmax_lm = sub["argmax_lm"]
-    # Compute landmark barycenters in the 2D embedding
-    counts = np.bincount(argmax_lm, minlength=M).astype(np.float64)
-    emb_lm = np.zeros((M, X_emb.shape[1]), dtype=np.float64)
-    zero_c = counts == 0
-    for d in range(X_emb.shape[1]):
-        emb_lm[:, d] = np.bincount(argmax_lm, weights=X_emb[:, d], minlength=M) / np.maximum(counts, 1.0)
-    if np.any(zero_c):
-        emb_lm[zero_c] = X_emb[sub["lm_idx"][zero_c]]
-    # Exact transition-kernel displacement in 2D embedding space: v_emb(a) = sum_b P_dir[a, b] * (y_b - y_a)
-    P_dir = model.P_dir_lm_
-    v_emb_lm = (P_dir @ emb_lm) - (P_dir.sum(axis=1, keepdims=True) * emb_lm)
-    lifted = nystrom_lift_streaming(
-        sub["X_den"], sub["Z"], sub["eps_a"],
-        fields_1d={}, fields_2d={"v_emb": v_emb_lm},
-        device=sub["device"],
-        lm_comp=getattr(model, "comp_lm_", sub.get("comp_lm")),
-        owner_lm=argmax_lm,
-    )
-    v_emb = lifted["v_emb"]
+    if model.abstained_:
+        return np.zeros_like(X_emb, dtype=np.float64)
+    vel_graphs = getattr(model, "_vel_graphs", None)
+    if vel_graphs:
+        v_out = np.zeros_like(X_emb, dtype=np.float64)
+        for vg in vel_graphs:
+            orig_idx = vg["orig_idx"]
+            order = vg["order"]
+            site_map = vg.get("site_index_map")
+            p_mat = vg["p"]
+            clock = vg["clock"]
+            beta = float(vg["beta"])
+            if site_map is None:
+                emb_sites = X_emb[orig_idx]
+            else:
+                n_s = int(len(order))
+                emb_sites = np.zeros((n_s, X_emb.shape[1]), dtype=np.float64)
+                counts = np.bincount(site_map, minlength=n_s).astype(np.float64)
+                np.add.at(emb_sites, site_map, X_emb[orig_idx])
+                emb_sites /= np.maximum(counts[:, None], 1.0)
+            emb_ord = emb_sites[order]
+            from .graph import Transfer
+            g_tmp = Transfer(None, p_mat, None, None, None)
+            disp, _ = tangent(g_tmp, clock, emb_ord)
+            v_site = np.empty_like(disp)
+            v_site[order] = 0.5 * beta * disp
+            v_comp = v_site if site_map is None else v_site[site_map]
+            v_out[orig_idx] = v_comp
+        v_out[model.is_static_] = 0.0
+        return v_out
+    if getattr(model, "_graph", None) is None or getattr(model, "_clock", None) is None:
+        return np.zeros_like(X_emb, dtype=np.float64)
+    p = model._projection
+    emb_ord = X_emb[p.order]
+    disp, _ = tangent(model._graph, model._clock, emb_ord)
+    v_emb = p.inverse_rows(0.5 * float(getattr(model, "_beta", 1.0)) * disp)
     v_emb[model.is_static_] = 0.0
     return v_emb
 
@@ -115,7 +129,7 @@ def embed_anndata(
       - `adata.obs['rheon_root_distance']` (when `root` is provided)
       - `adata.obs['rheon_cyclic_phase']`
       - `adata.obs['rheon_fate_entropy']`
-      - `adata.obs['rheon_growth_rate']`
+      - `adata.obs['rheon_growth_rate']` (geometric flux divergence along the inferred manifold, not measured cellular proliferation)
       - `adata.obs['rheon_branch']`
       - `adata.obs['rheon_is_static']`
       - `adata.obsm['rheon_fate_probs']`
@@ -127,7 +141,7 @@ def embed_anndata(
 
     if use_rep in ad.obsm:
         X = ad.obsm[use_rep]
-        if not _is_lazy_matrix(X):
+        if not _is_lazy_matrix(X) and not sp.issparse(X):
             X = np.asarray(X)
     else:
         if getattr(ad, "isbacked", False):
@@ -154,7 +168,7 @@ def embed_anndata(
     potency_prior = _obs_to_float64(ad.obs[potency_key]) if potency_key is not None else None
     if velocity_key is not None:
         velocity_prior = ad.obsm[velocity_key]
-        if not _is_lazy_matrix(velocity_prior):
+        if not _is_lazy_matrix(velocity_prior) and not sp.issparse(velocity_prior):
             velocity_prior = np.asarray(velocity_prior, dtype=np.float64)
     else:
         velocity_prior = None
@@ -231,10 +245,11 @@ def embed_anndata(
         emb_suffix = embedding_key.replace("X_", "")
         ad.obsm[f"rheon_velocity_{emb_suffix}"] = project_velocity_to_embedding(model, ad.obsm[embedding_key])
 
+    _summary = model.summary()
     ad.uns["rheon"] = {
-        "summary": _hdf5_safe_summary(model.summary()),
+        "summary": _hdf5_safe_summary(_summary),
         "rank_branch": str(model.rank_branch_),
-        "static_exit": [str(c.get("static_exit", "none")) for c in model.components_],
+        "static_exit": list(_summary["static_exit"]),
         "roots": model.roots_,
         "terminals": model.terminals_,
         "branchpoints": model.branchpoints_,
