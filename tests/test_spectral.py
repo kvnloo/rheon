@@ -85,3 +85,37 @@ def test_stationary_deflation_stays_orthogonal(bridge):
         assert np.max(np.linalg.norm(residual, axis=0)) < bound
         assert np.max(abs(q.T @ q - np.eye(m))) < bound
         assert np.max(abs(q.T @ v)) < bound
+
+
+@pytest.mark.parametrize("spacing", [3, 9])
+def test_close_but_resolved_modes_keep_the_block_width(spacing):
+    from rheon.spectral import _Krylov
+
+    n, count = 768, 24
+    unit = n * np.finfo(float).eps
+    d = np.zeros(n)
+    d[:32] = 1.0 - np.arange(32) * np.sqrt(unit) / spacing
+    h = sparse.diags(d, format="csr")
+    basis = _Krylov(h, None, "cpu")
+    width = basis.width
+    values, vectors = basis.leading(count)
+    np.testing.assert_allclose(values, d[:count], rtol=0, atol=unit)
+    assert np.max(np.linalg.norm(h @ vectors - values * vectors, axis=0)) <= unit
+    assert basis.width == width
+
+
+@pytest.mark.parametrize("repeat", [8, 16, 32])
+def test_close_but_distinct_multiplets_are_not_cut(repeat):
+    from rheon.spectral import spectrum
+
+    n = 768
+    unit = n * np.finfo(float).eps
+    d = np.zeros(n)
+    d[:32] = 1.0 - (np.arange(32) // repeat) * np.sqrt(unit) / 3
+    count = 1 + repeat // 2
+    h = sparse.diags(d, format="csr")
+    values, vectors = spectrum(h, connected=True)(count)
+    assert len(values) == repeat
+    np.testing.assert_allclose(values, d[:repeat], rtol=0, atol=unit)
+    assert np.max(np.linalg.norm(h @ vectors - values * vectors, axis=0)) <= unit
+    np.testing.assert_allclose(vectors.T @ vectors, np.eye(repeat), rtol=0, atol=unit)

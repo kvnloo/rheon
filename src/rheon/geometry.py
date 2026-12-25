@@ -85,7 +85,9 @@ def _canonical_axes(scores: np.ndarray, axes: np.ndarray, values: np.ndarray,
             axes[:, tied] = axes[:, tied] @ rotation
             scores[:, tied] = scores[:, tied] @ rotation
     if len(values):
-        anchor = np.argmax(np.abs(scores), axis=0)
+        anchor = np.empty(len(values), dtype=np.intp)
+        for sl in blocks(len(values), len(scores)):
+            anchor[sl] = np.argmax(np.abs(scores[:, sl]), axis=0)
         sign = np.sign(scores[anchor, np.arange(len(anchor))])
         axes *= sign
         scores *= sign
@@ -161,7 +163,10 @@ class Projection:
 def _scaled(x, center, scale):
     # Centering before rescaling avoids throwing away variation in a
     # small feature paired with a large but constant background.
-    return np.asarray((x.astype(np.longdouble) - center) / scale, dtype=float)
+    panel = x.astype(np.longdouble)
+    panel -= center
+    panel /= scale
+    return panel.astype(float)
 
 
 def _ordered(x, ids):
@@ -220,7 +225,12 @@ def _reduction(x, center, scale, order):
         split = lift(left, values[:length], start)
         return lift(right, values[length:], split)
 
-    core, tree = factor(0, max(n, d))
+    try:
+        core, tree = factor(0, max(n, d))
+    finally:
+        # A recursive closure references itself. Otherwise factor keeps
+        # panel and the entire input alive until cyclic collection.
+        del factor
     try:
         u, s, vt = svd(core, full_matrices=False, lapack_driver="gesdd")
     except np.linalg.LinAlgError:
@@ -228,12 +238,48 @@ def _reduction(x, center, scale, order):
     variance = s * s / n
     precision = max(n, d) * EPS * variance[0]
     keep = variance > precision
-    if dual:
-        axes = np.empty((d, keep.sum()))
-        lift(tree, u[:, keep], 0)
-    else:
-        axes = vt[keep].T.copy()
+    try:
+        if dual:
+            axes = np.empty((d, keep.sum()))
+            lift(tree, u[:, keep], 0)
+        else:
+            axes = vt[keep].T.copy()
+    finally:
+        del lift  # Likewise for the returned axes.
     return variance[keep], axes, precision
+
+
+def _slices(x, splits, work):
+    """Apply independent complete slabs, yielding results in the original order.
+
+    Limit concurrent workspace by balancing the number of live slabs
+    against the number of waves of work. Do not ask a compressed or
+    backed matrix to support concurrent reads. No reduction is split.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from math import isqrt
+    from .device import cores
+
+    jobs = list(splits)
+    if type(x) is not np.ndarray or len(jobs) < 2 or np.geterrcall() is not None:
+        return list(map(work, jobs))
+    workers = min(cores(), 1 + isqrt(len(jobs) - 1))
+    if workers == 1:
+        return list(map(work, jobs))
+    policy = np.geterr()
+
+    def apply(sl):
+        with np.errstate(**policy):
+            return work(sl)
+
+    try:
+        from threadpoolctl import threadpool_limits
+        ctx = threadpool_limits(limits=1)
+    except Exception:
+        from contextlib import nullcontext
+        ctx = nullcontext()
+    with ctx, ThreadPoolExecutor(workers) as pool:
+        return list(pool.map(apply, jobs))
 
 
 def project(x, *, visits=None) -> Projection:
@@ -245,15 +291,22 @@ def project(x, *, visits=None) -> Projection:
     # in which visits collapse to sites. Centering on an observed value
     # also makes a constant feature exactly zero before any squares.
     center = np.empty(d)
-    for sl in blocks(d, n, item_bytes=unit):
+
+    def center_panel(sl):
         columns = np.sort(dense(x[:, sl]), axis=0).astype(np.longdouble)
         offset = columns[n // 2].copy()
         columns -= offset
         center[sl] = offset + columns.mean(axis=0)
+
+    _slices(x, blocks(d, n, item_bytes=unit), center_panel)
     radii = np.empty(n, dtype=np.longdouble)
-    for sl in blocks(n, d, item_bytes=unit):
-        centered = dense(x[sl]).astype(np.longdouble) - center
+
+    def radius_panel(sl):
+        centered = dense(x[sl]).astype(np.longdouble)
+        centered -= center
         radii[sl] = squared_norm(centered)
+
+    _slices(x, blocks(n, d, item_bytes=unit), radius_panel)
     order = np.argsort(radii, kind="stable")
     size, power = np.frexp(np.sqrt(np.mean(radii[order])))
     scale = np.ldexp(np.longdouble(float(size)), power)
@@ -264,10 +317,16 @@ def project(x, *, visits=None) -> Projection:
                           np.empty((n, 0)), order, 0.0)
     values, axes, precision = _reduction(x, center, scale, order)
     scores = np.empty((n, len(values)))
-    for sl in blocks(n, d):
+    destination = np.empty_like(order)
+    destination[order] = np.arange(n)
+
+    def score(sl):
         raw = _scaled(dense(x[sl]), center, scale)
-        scores[sl] = raw @ axes
-    scores = scores[order]
+        scores[destination[sl]] = raw @ axes
+
+    for sl in blocks(n, d):
+        score(sl)
+    del destination
     # Enforce bit-for-bit identical scores for bit-for-bit identical rows regardless of BLAS SIMD blocking.
     if n > 1 and len(values):
         ord_rad = radii[order]
@@ -285,15 +344,26 @@ def project(x, *, visits=None) -> Projection:
                     rep_row = _scaled(sub_x[members[0]:members[0] + 1], center, scale)
                     scores[lo + members] = rep_row @ axes
     _canonical_axes(scores, axes, values, precision, None if visits is None else visits[order])
+
     # Re-evaluate the Rayleigh quotients only after the axes satisfy
     # the measured symmetries. Form the small excess before rounding.
+    def quotient(sl):
+        raw = _ordered(x, order[sl]).astype(np.longdouble)
+        raw -= center
+        raw /= scale
+        hi = raw.astype(np.float64)
+        raw -= hi
+        lo = raw.astype(np.float64)
+        del raw
+        z = (hi @ axes).astype(np.longdouble)
+        z += (lo @ axes).astype(np.longdouble)
+        z *= z
+        return z.sum(axis=0)
+
     numerator = np.zeros(len(values), dtype=np.longdouble)
-    for sl in blocks(n, d, item_bytes=np.dtype(np.longdouble).itemsize):
-        raw = (_ordered(x, order[sl]).astype(np.longdouble) - center) / scale
-        raw_hi = raw.astype(np.float64)
-        raw_lo = (raw - raw_hi).astype(np.float64)
-        z = (raw_hi @ axes).astype(np.longdouble) + (raw_lo @ axes).astype(np.longdouble)
-        numerator += (z * z).sum(axis=0)
+    for sl in blocks(n, d, item_bytes=unit):
+        part = quotient(sl)
+        numerator += part
     denominator = np.sum(axes.astype(np.longdouble) * axes, axis=0)
     refined = numerator / (denominator * n)
     groups = np.flatnonzero(np.diff(values)) + 1
@@ -328,8 +398,30 @@ def precision_groups(x, uncertainty=None):
     return groups
 
 
-def midrank(x, uncertainty=None):
+def ranks(values, uncertainty):
+    """Rank of each of these sorted values: one more than the number surely below it, and half of every other that rounding cannot tell from it.
+
+    Every value is compared with the others themselves. A chain of close values does not make its two ends equal, however many cells there are.
+    """
+    if np.all(np.diff(values) > 2 * uncertainty):
+        return np.arange(1.0, len(values) + 1)
+    below = np.searchsorted(values, values - 2 * uncertainty, side="left")
+    within = np.searchsorted(values, values + 2 * uncertainty, side="right")
+    return (below + within + 1) / 2
+
+
+def midrank(x, uncertainty=None, *, device="cpu"):
     """Empirical ranks for comparisons up to one full reduction error."""
-    group = precision_groups(x, uncertainty)
-    size = np.bincount(group)
-    return (np.cumsum(size) - (size - 1) / 2.0)[group]
+    if uncertainty is None:
+        gamma = len(x) * EPS / (1 - len(x) * EPS)
+        uncertainty = gamma * np.max(abs(x))
+    if device == "cuda":
+        from . import _ordered
+
+        result = _ordered.midrank(np.asarray(x), uncertainty, device)
+        if result is not None:
+            return result
+    order = np.argsort(x, kind="stable")
+    rank = np.empty(len(x))
+    rank[order] = ranks(np.asarray(x)[order], uncertainty)
+    return rank

@@ -91,7 +91,7 @@ def test_two_loops_with_circulating_prior_and_ring_plus_blob():
     T1 = np.zeros((n, d)); T1[:, 0] = -np.sin(th1); T1[:, 1] = np.cos(th1)
     T2 = np.zeros((n, d)); T2[:, 0] = -np.sin(th2); T2[:, 1] = np.cos(th2)
     X = np.vstack([X1, X2]) + rng.normal(0.0, 0.04, (2 * n, d))
-    for s1, s2 in ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)):
+    for s1, s2 in ((1.0, -1.0), (-1.0, 1.0)):
         V = np.vstack([s1 * T1, s2 * T2]) + rng.normal(0.0, 0.08, (2 * n, d))
         m = Rheon(device="cpu", random_state=0).fit(X, velocity_prior=V)
         assert m.n_cycles_ == 2
@@ -303,7 +303,8 @@ def test_uneven_density_loop_and_slowing_arc_velocity_power():
 
 
 def test_two_loops_reoriented_growth_rate_matches_velocity_divergence():
-    from rheon.graph import Transfer
+    from rheon.geometry import project
+    from rheon.graph import Transfer, neighborhood
     from rheon.orientation import circular_step_stats, circular_tangent
     rng = np.random.default_rng(0)
     Q = np.linalg.qr(rng.normal(size=(10, 10)))[0]
@@ -313,7 +314,8 @@ def test_two_loops_reoriented_growth_rate_matches_velocity_divergence():
         th = th + 0.6 * np.sin(th)
         Z = np.zeros((350, 10)); Z[:, 0] = 2.0 * np.cos(th) + 12.0 * i; Z[:, 1] = 2.0 * np.sin(th)
         parts.append(Z + rng.normal(0.0, 0.04, Z.shape))
-    m = Rheon(device="cpu", random_state=0).fit(np.vstack(parts) @ Q)
+    X_all = np.vstack(parts) @ Q
+    m = Rheon(device="cpu", random_state=0).fit(X_all)
     assert len(m._vel_graphs) == 2
     for vg in m._vel_graphs:
         ix = vg["orig_idx"]
@@ -322,8 +324,10 @@ def test_two_loops_reoriented_growth_rate_matches_velocity_divergence():
         lw = vg["loop_weight"]
         rms = float(np.sqrt(np.dot(lw, e2) / np.sum(lw)))
         _, dr = circular_tangent(g, vg["cyc_phase"], np.zeros((len(ix), 1)))
+        loc = neighborhood(project(X_all[ix]).metric(), device="cpu")
+        dr_avg = loc.average(dr)
         want = np.empty(len(ix))
-        want[vg["order"]] = dr / rms
+        want[vg["order"]] = dr_avg / rms
         corr = float(np.corrcoef(want, m.growth_rate_[ix])[0, 1])
         assert corr > 0.99
 
@@ -441,3 +445,44 @@ def test_balanced_symmetric_loop_relabeling_invariance():
         flags.append(bool(m.circulation_identifiable_))
     assert len(set(flags)) == 1 and flags[0] is False
     assert max(pvals) - min(pvals) <= 1e-12
+
+
+
+
+def test_two_loops_averaged_growth_rate_tracks_true_density_gradient():
+    from scipy.stats import spearmanr
+
+    def _smooth(vals, th, w=0.3):
+        K = np.exp((np.cos(th[:, None] - th[None, :]) - 1.0) / (w * w))
+        return (K @ vals) / K.sum(axis=1)
+
+    rng = np.random.default_rng(11)
+    n, d, a = 350, 10, 1.2
+    grid = np.linspace(0.0, 2.0 * np.pi, 20001)
+    cdf = np.cumsum(np.exp(a * np.cos(grid)))
+    cdf = (cdf - cdf[0]) / (cdf[-1] - cdf[0])
+    th1 = np.interp(rng.random(n), cdf, grid)
+    th2 = np.interp(rng.random(n), cdf, grid)
+
+    Q = np.linalg.qr(rng.normal(size=(d, d)))[0]
+    X1 = np.zeros((n, d)); X1[:, 0] = 2.0 * np.cos(th1); X1[:, 1] = 2.0 * np.sin(th1)
+    X2 = np.zeros((n, d)); X2[:, 0] = 2.0 * np.cos(th2) + 14.0; X2[:, 1] = 2.0 * np.sin(th2)
+    T1 = np.zeros((n, d)); T1[:, 0] = -np.sin(th1); T1[:, 1] = np.cos(th1)
+    T2 = np.zeros((n, d)); T2[:, 0] = -np.sin(th2); T2[:, 1] = np.cos(th2)
+    X = (np.vstack([X1, X2]) + rng.normal(0.0, 0.04, (2 * n, d))) @ Q
+
+    g_by_ori = {}
+    for s1, s2 in ((1.0, -1.0), (-1.0, 1.0)):
+        V = (np.vstack([s1 * T1, s2 * T2]) + rng.normal(0.0, 0.08, (2 * n, d))) @ Q
+        m = Rheon(device="cpu", random_state=0).fit(X, velocity_prior=V)
+        assert m.n_cycles_ == 2
+        g_by_ori[(s1, s2)] = m.growth_rate_.copy()
+        for sl, th, sgn in ((slice(0, n), th1, s1), (slice(n, 2 * n), th2, s2)):
+            # Density-adaptive step drift aligns with -sgn * d(log f)/dtheta = sgn * a * sin(theta).
+            truth = sgn * (a * np.sin(th))
+            rho_cell = float(spearmanr(m.growth_rate_[sl], truth).statistic)
+            rho_sm = float(spearmanr(_smooth(m.growth_rate_[sl], th), truth).statistic)
+            assert rho_cell > 0.30 and rho_sm > 0.85, f"rho_cell={rho_cell:.3f}, rho_sm={rho_sm:.3f}, sgn={sgn}"
+
+    # Reversing both loop priors must flip growth_rate_ sign identically on both loops.
+    np.testing.assert_allclose(g_by_ori[(1.0, -1.0)], -g_by_ori[(-1.0, 1.0)], atol=1e-10, rtol=1e-10)

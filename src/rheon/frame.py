@@ -194,6 +194,29 @@ def _commuting_basis(columns, generators, labels):
     return np.linalg.eigh(marker)[1]
 
 
+def _flag_order(x, labels, radius, rank, witnesses):
+    """Follow forced pivots only while no competing profile must be kept."""
+    while True:
+        length = np.linalg.norm(x, axis=1)
+        possible = length >= length.max() - 2 * radius
+        possible &= labels == labels[possible].max()
+        if np.count_nonzero(possible) != 1:
+            # From this point an alternative may need any coordinate of
+            # the profile. Keep the full comparison, including symmetries.
+            return _register(x, labels, radius, rank, witnesses)[0]
+        i = possible.argmax()
+        direction = x[i] / length[i]
+        column = x @ direction
+        labels, order = _refine(labels, column, radius)
+        # A refinement sorts by old label first. Once every label is
+        # distinct the order cannot change, every later pivot is unique
+        # and no permutation can appear in the unvisited subtree.
+        if rank == 1 or labels.max() == len(x) - 1:
+            return order
+        x = x - column[:, None] * direction
+        rank -= 1
+
+
 def registered_order(x, visits, spaces):
     """A row order invariant up to actual symmetries of the observations.
 
@@ -214,7 +237,7 @@ def registered_order(x, visits, spaces):
         labels, order = _refine(counts, distance, radius)
         group = _Witnesses(y, radius)
         if labels.max() < len(y) - 1:
-            order, _ = _register(y, labels, radius, x.shape[1], group)
+            order = _flag_order(y, labels, radius, x.shape[1], group)
         return order, group.pairs
 
     # The covariance measures each row of x once. External visit marks

@@ -46,7 +46,7 @@ def test_per_component_certification_and_isolation():
         mr = Rheon("cpu").fit(Y, root=0)
         assert float(spearmanr(s, mr.pseudotime_[:300]).statistic) > 0.99
         assert bool(np.all(np.isnan(mr.pseudotime_[300:])))
-        assert bool(np.all(np.isnan(mr.root_distance_[300:])))
+        assert bool(np.all(np.isfinite(mr.root_distance_)))
 
 
 def test_branchpoints_and_save_load_velocity_parity():

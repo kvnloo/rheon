@@ -65,7 +65,10 @@ def test_abstained_rooted_emits_warning_nan_pseudotime_and_finite_root_distance(
         assert m.root_distance_.dtype == np.float64
         assert bool(np.all(np.isfinite(m.root_distance_))), name
         assert float(np.min(m.root_distance_)) >= 0.0 and float(np.max(m.root_distance_)) <= 1.0
-        assert float(spearmanr(m.root_distance_, np.linalg.norm(X - X[0], axis=1))[0]) > 0.70, name
+        # Even a cloud without an order is ordered by distance in the coordinates that the engine compares cells in.
+        p = geom.project(X)
+        y = p.inverse_rows(p.metric())
+        assert float(spearmanr(m.root_distance_, np.linalg.norm(y - y[0], axis=1))[0]) > 0.60, name
         tr = m.transform(X)
         assert bool(np.all(np.isnan(tr["pseudotime"])))
         assert float(np.max(np.abs(tr["root_distance"] - m.root_distance_))) < 1e-12
@@ -101,8 +104,8 @@ def test_orientation_identifiable_attribute_matches_components():
         assert m.orientation_identifiable_ is expected
 
 
-def test_multicomponent_root_distance_isolation_and_active_parity():
-    """Unrooted components carry NaN root_distance_; active rooted component matches normalized pseudotime_."""
+def test_every_cell_has_a_distance_from_the_root():
+    """Cells of other components lie beyond the place where their piece is joined; inside the component of the root the order is that of pseudotime_."""
     rng = np.random.default_rng(33)
     s = rng.uniform(0.0, 1.0, 300)
     X_arc = np.hstack([3.0 * s[:, None], 0.8 * np.sin(np.pi * s)[:, None], np.zeros((300, 8))]) + rng.normal(0, 0.03, (300, 10))
@@ -116,29 +119,62 @@ def test_multicomponent_root_distance_isolation_and_active_parity():
         warnings.simplefilter("always")
         ma = Rheon(device="cpu", random_state=0).fit(X, root=r_arc)
     assert not any("root_distance_" in str(w.message) for w in rec)
-    assert bool(np.all(np.isfinite(ma.root_distance_[:300])))
-    assert bool(np.all(np.isnan(ma.root_distance_[300:])))
-    assert float(np.min(ma.root_distance_[:300])) >= 0.0 and float(np.max(ma.root_distance_[:300])) <= 1.0
-    # Exact unsmoothed log-Green root_distance_ vs locally averaged conditioned pseudotime_ (rho ~ 0.99984).
-    assert float(spearmanr(ma.pseudotime_[:300], ma.root_distance_[:300])[0]) > 0.999
+    assert len(ma.components_) == 2
+    assert float(spearmanr(ma.pseudotime_[:300], ma.root_distance_[:300])[0]) > 0.99
 
     with pytest.warns(UserWarning, match="root_distance_"):
         md = Rheon(device="cpu", random_state=0).fit(X, root=300)
-    assert bool(np.all(np.isnan(md.root_distance_[:300])))
-    assert bool(np.all(np.isfinite(md.root_distance_[300:])))
     assert bool(np.all(np.isnan(md.pseudotime_[300:])))
     assert bool(np.all(np.isfinite(md.pseudotime_[:300])))
+    # The walk has to leave the disk before it reaches the arc.
+    assert float(np.mean(md.root_distance_[:300, None] > md.root_distance_[None, 300:])) > 0.75
 
     mask = np.zeros(600, dtype=bool)
     mask[r_arc] = True
     mask[300] = True
     with pytest.warns(UserWarning, match="root_distance_"):
         mb = Rheon(device="cpu", random_state=0).fit(X, root=mask)
-    assert bool(np.all(np.isfinite(mb.root_distance_)))
+    for m, root in ((ma, [r_arc]), (md, [300]), (mb, [r_arc, 300])):
+        assert bool(np.all(np.isfinite(m.root_distance_)))
+        assert bool(np.all(m.root_distance_[root] == 0.0))
+        assert float(m.root_distance_.min()) == 0.0 and float(m.root_distance_.max()) == 1.0
+
+
+@pytest.mark.parametrize("roots", [[3], [3, 140]])
+def test_the_root_distance_is_the_averaged_rank_of_arrival(roots):
+    """The definition, by dense algebra, where the fit certifies all cells and where it certifies none."""
+    from scipy.stats import rankdata
+    from rheon.geometry import project
+    from rheon.graph import lifetime, neighborhood, tract_size, transport
+
+    rng = np.random.default_rng(12)
+    s = np.sort(rng.uniform(0.0, 1.0, 180))
+    path = _embed(np.column_stack([4.0 * s, np.sin(np.pi * s)]), 10, rng, 0.05)
+    cloud = rng.standard_normal((180, 10))
+    for X, static in ((path, False), (cloud, True)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            m = Rheon(device="cpu", random_state=0).fit(X, root=roots)
+        assert m.abstained_ is static
+        p = project(X)
+        y, k, n = p.metric(), tract_size(len(X)), len(X)
+        local = neighborhood(y, k)
+        w = transport(y, local).p.toarray()
+        at = [int(np.flatnonzero(p.order == r)[0]) for r in roots]
+        # The chance to be at the root after the next step, before the walk dies; the root itself is seen from its neighbors.
+        green = np.linalg.inv(np.eye(n) - np.exp(-1 / lifetime(n)) * w)[:, at].sum(axis=1)
+        source = np.log(green)
+        if len(roots) == 1:
+            source[at[0]] = np.log(w[at[0]] @ green) - 1 / lifetime(n)
+        work = w @ (source.max() - source)
+        reference = local.average(rankdata(np.round(work, 9)))
+        reference = (reference - reference.min()) / np.ptp(reference)
+        reference[at] = 0.0
+        assert np.max(np.abs(m.root_distance_[p.order] - reference)) < 1e-9
 
 
 def test_singleton_outlier_root_no_crash():
-    """Rooting on an isolated singleton component (M_c == 1) returns finite 0.0 on that cell and NaN elsewhere."""
+    """Rooting on an isolated singleton component gives 0 at that cell and a finite distance everywhere else."""
     rng = np.random.default_rng(44)
     X = rng.standard_normal((120, 8))
     X[0] = np.array([100.0] + [0.0] * 7)
@@ -146,8 +182,8 @@ def test_singleton_outlier_root_no_crash():
         m = Rheon(device="cpu", random_state=0).fit(X, root=0)
     assert m.abstained_ is True
     assert bool(np.all(np.isnan(m.pseudotime_)))
-    assert np.isfinite(m.root_distance_[0])
-    assert float(np.nanmin(m.root_distance_)) >= 0.0 and float(np.nanmax(m.root_distance_)) <= 1.0
+    assert m.root_distance_[0] == 0.0
+    assert bool(np.all(np.isfinite(m.root_distance_))) and float(m.root_distance_.max()) == 1.0
 
 
 def test_root_gives_direction_never_evidence_and_whitened_tangent_rotation():

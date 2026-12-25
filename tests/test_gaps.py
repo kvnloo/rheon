@@ -234,7 +234,7 @@ def test_static_mixture_abstains_through_fit():
 def _path_beside_types(rng):
     """An arc of 300 cells and two mature types of 100 cells, each seven noise SD from it."""
     s = np.sort(rng.random(300))
-    arc = np.c_[12 * np.sin(2.2 * (s - 0.5)), 12 * (1 - np.cos(2.2 * (s - 0.5))), np.zeros((300, 10))]
+    arc = np.c_[15 * np.sin(2.2 * (s - 0.5)), 15 * (1 - np.cos(2.2 * (s - 0.5))), np.zeros((300, 10))]
     types = [np.tile(arc[at] + 7.0 * np.eye(12)[2 + t], (100, 1)) for t, at in enumerate((75, 225))]
     return np.vstack([arc, *types]) + rng.standard_normal((500, 12)), s
 
@@ -262,7 +262,7 @@ def test_an_order_begins_in_the_group_of_the_root_even_if_a_gap_follows():
     for seed in range(4):
         rng = np.random.default_rng([34, seed])
         s = np.r_[np.zeros(40), [0.125, 0.125], rng.uniform(0.25, 1.0, 300)]
-        x = np.c_[10 * np.cos(3 * s), 10 * np.sin(3 * s), np.zeros((342, 10))] + rng.standard_normal((342, 12))
+        x = np.c_[12 * np.cos(3 * s), 12 * np.sin(3 * s), np.zeros((342, 10))] + rng.standard_normal((342, 12))
         free, rooted = (Rheon(device="cpu", random_state=0).fit(x, root=root) for root in (None, 0))
         assert len(rooted.components_) == 1
         np.testing.assert_array_equal(free.evidence_, rooted.evidence_)

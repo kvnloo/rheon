@@ -63,6 +63,48 @@ class ProfileSolve:
         return out
 
 
+def _exceeds_band(matrix, width):
+    """Prove that no symmetric ordering can have this narrow a band.
+
+    With b diagonals per triangle, each reciprocal edge spans at most
+    b-1 positions. In two steps a site can reach at most 4*(b-1)+1
+    positions, including itself. Try a site with the most stored edges.
+    Count only verified reciprocal entries, including explicit zeros as
+    in the profile calculation. An inconclusive proof leaves the full
+    ordering and both original storage tests to decide.
+    """
+    n = matrix.shape[0]
+    reach = width - 1
+    if reach < 0:
+        return True
+    if n <= 2*reach + 1 or matrix.shape[1] != n or not matrix.has_canonical_format:
+        return False
+    ptr, col = matrix.indptr, matrix.indices
+    seed = int(np.argmax(np.diff(ptr)))
+    seen = {seed}
+
+    def add(i, limit):
+        for k in range(ptr[i], ptr[i+1]):
+            j = int(col[k])
+            if j in seen:
+                continue
+            row = col[ptr[j]:ptr[j+1]]
+            at = row.searchsorted(i)
+            if at < len(row) and row[at] == i:
+                seen.add(j)
+                if len(seen) > limit:
+                    return True
+        return False
+
+    if add(seed, 2*reach + 1):
+        return True
+    if n > 4*reach + 1:
+        for i in tuple(seen):
+            if i != seed and add(i, 4*reach + 1):
+                return True
+    return False
+
+
 def positive_factor(matrix, budget=None):
     """Factor a symmetric positive definite system within its layout budget.
 
@@ -84,6 +126,11 @@ def positive_factor(matrix, budget=None):
     budget -= 2 * (m + 1) * matrix.indptr.dtype.itemsize
     if not m:
         return None
+    # Do not permute two full copies only to reject both layouts.
+    if matrix.nnz * bytes_per > budget:
+        widest = capacity // (m * np.dtype(float).itemsize)
+        if widest <= 1 or _exceeds_band(matrix, widest):
+            return None
     order = reverse_cuthill_mckee(matrix, symmetric_mode=True)
     ordered = matrix[order][:, order].tocsr()
     left = np.minimum.reduceat(ordered.indices, ordered.indptr[:-1])
@@ -109,3 +156,24 @@ def positive_factor(matrix, budget=None):
     lu = splu(ordered.tocsc(), permc_spec="NATURAL", diag_pivot_thresh=0,
               options={"SymmetricMode": True})
     return ProfileSolve(lu, order)
+
+
+def iterative_shift(weight):
+    """Prove neither layout fits after adding a nonzero diagonal.
+
+    The graph must be canonical. The caller also checks that no existing
+    entry vanishes and that the diagonal is new, so its insertion adds
+    exactly n values and n indices, never changing the neighbor spans.
+    """
+    n = weight.shape[0]
+    length = weight.nnz + n
+    if (not n or weight.shape[1] != n or length >= 1 << 31 or
+            weight.indices.dtype != np.int32 or weight.indptr.dtype != np.int32 or
+            weight.dtype != np.float64 or not weight.has_canonical_format):
+        return False
+    entries = length * (weight.indices.itemsize + weight.dtype.itemsize)
+    capacity = max(BLOCK_BYTES, entries + weight.indptr.nbytes)
+    if entries <= capacity - 2 * weight.indptr.nbytes:
+        return False
+    widest = capacity // (n * np.dtype(float).itemsize)
+    return _exceeds_band(weight, widest)

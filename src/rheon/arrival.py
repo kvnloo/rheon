@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 from scipy import sparse
@@ -9,11 +10,12 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.sparse.linalg import LinearOperator, cg
 from scipy.special import softmax
 
-from .device import action, to_cuda_csr
+from .device import DeviceCSR, action, cuda_array, to_cuda_csr
 from .geometry import EPS, midrank, precision_groups, squared_norm
-from .graph import Neighborhood, Transfer, tract_size
-from .kinetic import Harmonics, lifetime
+from .graph import Neighborhood, StagedTransfer, Transfer, tract_size
+from .kinetic import Harmonics
 from .solve import positive_factor
+from ._transit import Resident
 
 
 def unit_interval(x):
@@ -25,6 +27,11 @@ def unit_interval(x):
 
 def _gpu_batched_cg(mat_csr, rhs_mat: np.ndarray, tol: float = EPS, max_iter: int = 2000) -> tuple[np.ndarray, np.ndarray]:
     """Exact float64 batched Conjugate Gradient on CUDA for SPD M-matrix systems (I - alpha H) U = B."""
+    if cuda_array("cuda") is not None:
+        from ._positive import solve
+
+        matrix = mat_csr if isinstance(mat_csr, DeviceCSR) else to_cuda_csr(mat_csr)
+        return solve(matrix, rhs_mat, tol, max_iter)
     import torch
 
     n, m = rhs_mat.shape
@@ -135,6 +142,10 @@ def _scaled_green(matrix, index, gap):
 
 def _scaled_green_cuda(a_gpu, index, gap):
     """Exact GPU-resident dynamically rescaled CG for log columns of the positive inverse (handles subnormals)."""
+    if isinstance(a_gpu, DeviceCSR):
+        from ._positive import log_columns
+
+        return log_columns(a_gpu, index, gap)
     import torch
 
     poles = np.atleast_1d(np.asarray(index, dtype=np.int64))
@@ -204,6 +215,8 @@ def _log_error(p, index, decay, z, *, p_op=None):
         expected = np.exp(-decay) * ((p_op if p_op is not None else p) @ u)
         expected[index] += np.exp(-height)
         return float(np.max(abs(np.log(expected / u))))
+    if p is None:
+        p = p_op.csr.host()
     value = np.log(p.data) - decay + z[p.indices]
     expected = np.logaddexp.reduceat(value, p.indptr[:-1])
     expected[index] = np.logaddexp(0.0, expected[index])
@@ -218,20 +231,58 @@ class Arrival:
         self.local = local
         self.device = device
         self.n = len(graph.degree)
-        self.decay = 1.0 / lifetime(self.n)
+        self.decay = 1.0 / graph.life
         self.alpha = np.exp(-self.decay)
-        self.matrix = (sparse.eye(self.n, format="csr") - self.alpha * graph.symmetric).tocsr()
         self.scale = np.sqrt(graph.degree)
         self.log_scale = np.log(self.scale)
         # A single memory-accounted sparse elimination serves every arrival query.
-        self.factor = positive_factor(self.matrix)
         self._a_gpu = None
         self._p_op = None
+        if isinstance(graph, StagedTransfer) and device == "cuda" and self.n > 4096:
+            from ._positive import shifted
+
+            if isinstance(graph, Resident):
+                from ._motion import Tracts
+
+                self._a_gpu = graph.shift(self.alpha)
+                if self._a_gpu is not None and isinstance(local, Tracts):
+                    local.retain()
+            else:
+                self._a_gpu = shifted(graph.weight, graph.degree, np.ones(self.n), self.alpha, device)
+        self.factor = positive_factor(self.matrix) if self._a_gpu is None else None
+
+    @cached_property
+    def matrix(self):
+        if isinstance(self._a_gpu, DeviceCSR):
+            return self._a_gpu.host()
+        return (sparse.eye(self.n, format="csr") - self.alpha * self.graph.symmetric).tocsr()
+
+    def _transition(self):
+        if self._p_op is None:
+            if isinstance(self.graph, Resident) and isinstance(self._a_gpu, DeviceCSR):
+                p = self.graph.transfer()
+                if p is not None:
+                    self._p_op = action(p, self.device)
+            elif isinstance(self.graph, StagedTransfer) and isinstance(self._a_gpu, DeviceCSR):
+                from ._cosine import _workspace
+                from .device import device_product
+
+                w, cp = self.graph.weight, self._a_gpu.cp
+                if device_product(w.data.nbytes + w.indices.nbytes):
+                    try:
+                        with _workspace(cp):
+                            transition = DeviceCSR(cp, w)._normalize(1.0 / self.graph.degree)
+                            self._p_op = action(transition, self.device)
+                    except cp.cuda.memory.OutOfMemoryError:
+                        pass
+            if self._p_op is None:
+                self._p_op = action(self.graph.p, self.device)
+        return self._p_op
 
     def _resolved(self, z, index):
-        if self._p_op is None:
-            self._p_op = action(self.graph.p, self.device)
-        return np.all(np.isfinite(z)) and _log_error(self.graph.p, index, self.decay, z, p_op=self._p_op) <= np.sqrt(EPS)
+        op = self._transition()
+        p = None if isinstance(op.matrix, DeviceCSR) else self.graph.p
+        return np.all(np.isfinite(z)) and _log_error(p, index, self.decay, z, p_op=op) <= np.sqrt(EPS)
 
     def log_green(self, index: int) -> np.ndarray:
         return self.log_green_batch([index])[:, 0]
@@ -263,60 +314,65 @@ class Arrival:
                     out[:, j] = _log_resolvent(self.graph.p, poles[j], self.decay)
         return out
 
-    def distance(self, index: int) -> np.ndarray:
-        """First-hitting Laplace distance; zero at the conditioned root."""
-        z = self.log_green(index)
-        return unit_interval(z[index] - z)
-
-    def _fields_from_z(self, z: np.ndarray, index: int):
-        distance = unit_interval(z[index] - z)
+    def _arriving(self, z: np.ndarray, index: int) -> np.ndarray:
+        """Log chance to be there after the next step. At the pole itself this is the average over its neighbors, not the pole."""
+        if isinstance(self.graph, Resident):
+            columns, values = self.graph.row(index)
+        else:
+            staged = isinstance(self.graph, StagedTransfer)
+            p = self.graph.weight if staged else self.graph.p
+            row = slice(p.indptr[index], p.indptr[index + 1])
+            columns, values = p.indices[row], p.data[row]
+            if staged:
+                values = values * (1.0 / self.graph.degree[index])
         source = z + self.decay
-        p = self.graph.p
-        row = slice(p.indptr[index], p.indptr[index + 1])
-        source[index] = np.logaddexp.reduce(z[p.indices[row]] + np.log(p.data[row]))
-        if self._p_op is None:
-            self._p_op = action(self.graph.p, self.device)
-        work = self._p_op @ (np.max(source) - source)
-        mass = midrank(work) / (self.n + 1)
-        return distance, self.local.average(mass), float(work.mean())
+        source[index] = np.logaddexp.reduce(z[columns] + np.log(values))
+        return source
 
-    def fields(self, index: int):
-        z = self.log_green(index)
-        return self._fields_from_z(z, index)
+    def depth(self, indices) -> np.ndarray:
+        """How far every cell is from each of the given ones: the fall of the log chance of arriving there, from its highest value on."""
+        z = self.log_green_batch(indices)
+        for j, index in enumerate(indices):
+            source = self._arriving(z[:, j], int(index))
+            z[:, j] = source.max() - source
+        return z
 
-    def fields_multi(self, indices: list[int] | np.ndarray):
-        """Multi-root first-passage fields for a root cluster/mask."""
-        idx_arr = np.asarray(indices, dtype=np.int64)
-        if len(idx_arr) == 1:
-            return self.fields(int(idx_arr[0]))
-        # Solve exact hitting probability to the root set with uniform root-set source weight
+    def _ranks(self, source: np.ndarray):
+        """Ranks of the mean depth of every cell's neighbors, and its average."""
+        work = self._transition() @ (np.max(source) - source)
+        return midrank(work, device=self.device), float(work.mean())
+
+    def chart(self, z: np.ndarray, index: int):
+        """Ranks of arrival at one pole, averaged over neighborhoods, and the mean depth of the walk from it."""
+        rank, eccentricity = self._ranks(self._arriving(z, index))
+        return self.local.average(rank / (self.n + 1)), eccentricity
+
+    def ranks(self, indices) -> np.ndarray:
+        """Ranks of arrival at the nearest of the given cells, not averaged over neighborhoods."""
+        start = np.asarray(indices, dtype=np.int64)
+        if len(start) == 1:
+            index = int(start[0])
+            return self._ranks(self._arriving(self.log_green(index), index))[0]
+        # The chance to reach the set at all: every member is a source of the same weight.
         rhs = np.zeros(self.n, dtype=np.float64)
-        rhs[idx_arr] = self.scale[idx_arr]
+        rhs[start] = self.scale[start]
         if self.factor is not None:
             u, status = self.factor.solve(rhs), 0
         elif self.device == "cuda" and self.n > 4096:
-            U, ok = _gpu_batched_cg(self.matrix, rhs[:, None], tol=EPS)
+            matrix = self._a_gpu if isinstance(self._a_gpu, DeviceCSR) else self.matrix
+            U, ok = _gpu_batched_cg(matrix, rhs[:, None], tol=EPS)
             u, status = U[:, 0], (0 if ok[0] else 1)
         else:
             u, status = cg(LinearOperator(self.matrix.shape, matvec=action(self.matrix, "cpu").__matmul__, dtype=float), rhs, rtol=EPS)
+        z = None
         if not status and np.all(u > 0):
             residual = self.matrix @ u - rhs
             if np.max(np.abs(residual) / u) <= np.sqrt(EPS):
                 z = np.log(u / self.scale)
-                z_root = float(np.max(z[idx_arr]))
-                dist = unit_interval(np.maximum(0.0, z_root - z))
-                dist[idx_arr] = 0.0
-                work = self.graph.p @ (np.max(z) - z)
-                mass = midrank(work) / (self.n + 1)
-                return dist, self.local.average(mass), float(work.mean())
-        # Exact multi-source log-resolvent fallback over the full root set (zero cap, exact row-order invariance)
-        z = _log_resolvent(self.graph.p, idx_arr, self.decay)
-        z_root = float(np.max(z[idx_arr]))
-        dist = unit_interval(np.maximum(0.0, z_root - z))
-        dist[idx_arr] = 0.0
-        work = self.graph.p @ (np.max(z) - z)
-        mass = midrank(work) / (self.n + 1)
-        return dist, self.local.average(mass), float(work.mean())
+        if z is None:
+            # Exact multi-source log-resolvent fallback over the full root set (zero cap, exact row-order invariance)
+            z = _log_resolvent(self.graph.p, start, self.decay)
+        return self._ranks(z)[0]
 
 
 @dataclass
@@ -354,7 +410,7 @@ def boundary_order(arrival: Arrival, modes: Harmonics) -> Ordering:
     charts = np.empty((n, len(poles)))
     eccentricity = np.empty(len(poles))
     for j, pole in enumerate(poles):
-        _, charts[:, j], eccentricity[j] = arrival._fields_from_z(Z[:, j], int(pole))
+        charts[:, j], eccentricity[j] = arrival.chart(Z[:, j], int(pole))
     profile = modes.right * modes.weights
     profile /= np.sqrt(squared_norm(profile))[:, None]
     k = tract_size(n)

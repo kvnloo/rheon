@@ -24,9 +24,7 @@ def test_first_passage(n):
         np.testing.assert_allclose(a.log_green(index), z, atol=1e-9, rtol=0)
         slow = _log_resolvent(g.p, index, a.decay)
         np.testing.assert_allclose(slow, z, atol=1e-12, rtol=0)
-        dist, chart, ecc = a.fields(index)
-        assert dist[index] == 0
-        assert dist.max() == 1
+        chart, ecc = a.chart(a.log_green(index), index)
         work = p @ (-np.log(p @ np.exp(z)))
         expected = local.average(rankdata(work) / (n + 1))
         np.testing.assert_allclose(chart, expected, atol=1e-13)
@@ -56,7 +54,7 @@ def test_conditioning():
     u = boundary_order(a, modes)
     assert abs(spearmanr(u.potential, t)[0]) > 0.99
     for origin, sign in ((0, 1), (n-1, -1)):
-        _, rooted, _ = a.fields(origin)
+        rooted, _ = a.chart(a.log_green(origin), origin)
         f = conditioned(rooted, u.potential, origin)
         b = conditioned(rooted, 1-u.potential, origin)
         assert np.allclose(f, b)

@@ -153,9 +153,9 @@ def embed_anndata(
       - `adata.obs['rheon_branch']`
       - `adata.obs['rheon_is_static']`
       - `adata.obsm['rheon_fate_probs']`
-      - `adata.obsm['rheon_velocity']`
+      - `adata.obsm['rheon_velocity']` (when dense velocity is at or below 64 MiB), or compact factors `adata.obsm['rheon_velocity_left']` and `adata.uns['rheon_velocity_right']` (above 64 MiB)
       - `adata.obsm['rheon_velocity_umap']` (if `embedding_key` is in `adata.obsm`)
-      - `adata.uns['rheon']` (HDF5-serializable topology summary, roots, terminals, branchpoints, branch graph)
+      - `adata.uns['rheon']` (HDF5-serializable topology summary including `orientation_identifiable` and `circulation_identifiable`, roots, terminals, branchpoints, branch graph)
     """
     ad = adata.copy() if copy else adata
 

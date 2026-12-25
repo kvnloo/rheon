@@ -29,7 +29,24 @@ GRID = 512                  # steps of a fitted curve
 TERMS = 9                   # terms of the Taylor series between them (rounding error)
 
 
-def _landmarks(y, size):
+def _sites(scores, weights):
+    """Unique posterior coordinates, first occurrence and inverse mapping."""
+    cols = np.flatnonzero(weights > 0)
+    w = weights[cols]
+    # A strict first column already gives the full lexicographic order.
+    key = scores[:, cols[0]] * w[0]
+    order = np.argsort(key)
+    if scores.dtype != np.float64 or w.dtype != np.float64 or not np.all(np.diff(key[order]) > 0):
+        return np.unique(scores[:, cols] * w, axis=0, return_index=True, return_inverse=True)
+    y = np.empty((len(scores), len(cols)))
+    for sl in blocks(len(y), len(cols)):
+        y[sl] = scores[order[sl, None], cols] * w
+    inverse = np.empty_like(order)
+    inverse[order] = np.arange(len(y))
+    return y, order, inverse
+
+
+def _landmarks(y, size, device="cpu"):
     """At most `size` cells that cover the data evenly whatever its density, and the largest distance of any cell from them.
 
     Each next one is the cell farthest from those already chosen.
@@ -37,6 +54,12 @@ def _landmarks(y, size):
     if len(y) <= size:
         return np.arange(len(y)), 0.0
     square = squared_norm(y)
+    if device == "cuda":
+        from ._ordered import landmarks
+
+        result = landmarks(y, square, size, device)
+        if result is not None:
+            return result
     pick, far = [int(np.argmax(square))], np.full(len(y), np.inf)
     while True:
         new = pick[-1]
@@ -328,12 +351,12 @@ def detect_cycles(projection, *, tree=None, device="cpu", return_weight: bool = 
     if len(w) < 2:
         return none
     # Posterior mean positions: here the noise in each coordinate is known and smallest.
-    y, first, copy = np.unique(projection.scores[:, projection.reliability > 0] * w, axis=0, return_index=True, return_inverse=True)
+    y, first, copy = _sites(projection.scores, projection.reliability)
     m = len(y)
     if m < 4:
         return none
     for size in (SAMPLE, 2 * SAMPLE):
-        pick, cover = _landmarks(y, size)
+        pick, cover = _landmarks(y, size, device)
         d = cdist(y[pick], y[pick])
         holes, unsure = _holes(d, cover)
         if not unsure:

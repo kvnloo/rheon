@@ -13,17 +13,17 @@ from scipy.sparse.csgraph import connected_components
 
 from .arrival import Arrival, boundary_order, conditioned, midrank, unit_interval
 from .counts_null import _is_poisson_compositional_null, resolve_counts_matrix
-from .device import action
+from .device import action, cuda_array
 from .drivers import rank_driver_genes, score_switch_genes
-from .fate import fates
+from .fate import fates, mobility
 from .field import Velocity
 from .gaps import Groups, groups
 from .geometry import BLOCK_BYTES, EPS, Projection, dense, observations, project, squared_norm
-from .graph import Transfer, nearest, neighborhood, tract_size, transport
+from .graph import Contacts, Transfer, mesh, nearest, neighborhood, tract_size, transport
 from .kinetic import harmonics
 from .locations import locations
 from .online import Calibration, interpolation, projected_queries, shares
-from .orientation import circular_flow, flow, orientation
+from .orientation import circular_flow, circular_tangent, flow, ordinal_evidence, orientation, tangent, velocity_evidence
 from .support import Support, certify_together
 from .topology import detect_cycles
 
@@ -41,6 +41,8 @@ def _backend(requested: str, n: int) -> str:
     if requested != "auto":
         return requested
     if n * n * np.dtype(float).itemsize > BLOCK_BYTES:
+        if cuda_array("cuda") is not None:
+            return "cuda"
         try:
             import torch
         except ImportError:
@@ -132,6 +134,56 @@ def _normalize_root(root, n: int) -> list[int] | None:
     return list(dict.fromkeys(idx))
 
 
+def _places(cells, at: np.ndarray | None, order: np.ndarray) -> list[int]:
+    """Rows of the given cells among the places of a projection, each named once."""
+    row = np.empty(len(order), dtype=np.int64)
+    row[order] = np.arange(len(order))
+    cells = np.asarray(cells, dtype=np.int64)
+    return list(dict.fromkeys(row[cells if at is None else at[cells]].tolist()))
+
+
+def _from_root(arrival: np.ndarray, start: list[int]) -> np.ndarray:
+    """Averaged ranks of arrival from the root on a scale from 0, at the root, to 1."""
+    distance = unit_interval(arrival)
+    distance[start] = 0.0
+    return distance
+
+
+def _motion(y, device, near):
+    """Use the same contacts for the transition graph and for tract averages."""
+    if near is not None and near.packed is not None:
+        from ._motion import motion
+
+        result = motion(near.packed, y)
+        if result is not None:
+            return result
+    local = neighborhood(y, device=device, near=near)
+    graph = transport(y, local, consume_directed=True)
+    duplicates = np.flatnonzero(local.squared[:, 0] == 0.0)
+    local.squared = np.empty((0, 0), dtype=np.float64)
+    return local, graph, duplicates
+
+
+def _root_distance(X, population: Projection, root: list[int], device: str, near: Contacts | None = None) -> np.ndarray:
+    """How far every cell is from the root: ranks of arrival there, averaged over neighborhoods, on one graph of all cells.
+
+    Pieces that no edge joins are joined at their closest pairs, so every cell has a distance, whether it takes part in an order or not.
+    """
+    places, at, _ = locations(X, population)
+    n, y, start = len(places.order), places.metric(), _places(root, at, places.order)
+    if n < 3 or not y.shape[1]:
+        distance = np.ones(n)
+        distance[start] = 0.0
+        distance = places.inverse_rows(distance)
+    else:
+        local, graph, dup_idx = _motion(y, device, near)
+        walk = Arrival(graph, local, device=device)
+        distance = places.inverse_rows(_from_root(local.average(walk.ranks(start) / (n + 1)), start))
+        if at is None:
+            _pool_duplicates({"root_distance_": distance}, dup_idx, y, places.order, set(root))
+    return distance if at is None else distance[at]
+
+
 def _pool_duplicates(result: dict, dup_idx: np.ndarray, y: np.ndarray, order: np.ndarray, root_set: set[int]) -> None:
     """Pool fields across exact duplicate rows so permutation symmetry holds identically."""
     if len(dup_idx) == 0:
@@ -155,9 +207,12 @@ def _pool_duplicates(result: dict, dup_idx: np.ndarray, y: np.ndarray, order: np
         vel = result.get("velocity_")
         if vel is not None and vel.shape[1] > 0:
             if isinstance(vel, Velocity):
-                v_left = np.array(vel.left if vel.rows is None else vel.left[vel.rows], dtype=np.float64, copy=True)
-                v_left[orig_members] = np.mean(v_left[orig_members], axis=0, keepdims=True)
-                result["velocity_"] = Velocity(v_left, vel.right)
+                if vel.left.shape[1] > 0:
+                    if vel.rows is None:
+                        vel.left[orig_members] = np.mean(vel.left[orig_members], axis=0, keepdims=True)
+                    else:
+                        u_rows = vel.rows[orig_members]
+                        vel.left[u_rows] = np.mean(vel.left[u_rows], axis=0, keepdims=True)
             else:
                 vel[orig_members] = np.mean(vel[orig_members], axis=0, keepdims=True)
         cp = result.get("cyclic_phase_")
@@ -166,8 +221,25 @@ def _pool_duplicates(result: dict, dup_idx: np.ndarray, y: np.ndarray, order: np
             cp[orig_members] = _phase_mean(cp[orig_members], w)
 
 
-def _partition_components(X, population: Projection, *, device: str = "cpu") -> list[np.ndarray]:
-    """Partition observations into disconnected multiplicity-aware tract_size(n)-NN components.
+def _joined(near, eligible) -> np.ndarray:
+    """The connected component of every site, if every eligible site is joined to these others.
+
+    The rows of the other sites are empty. Eligible ones can still nominate them.
+    """
+    n, k = near.shape
+    if not eligible.all():
+        near = near[eligible]
+    indptr = np.empty(n + 1, dtype=np.int64)
+    indptr[0] = 0
+    np.cumsum(eligible, out=indptr[1:])
+    indptr *= k
+    return connected_components(sparse.csr_matrix((np.ones(near.size, dtype=np.int8), near.ravel(), indptr), shape=(n, n)), directed=False)[1]
+
+
+def _partition_components(X, population: Projection, *, device: str = "cpu", near: Contacts | None = None) -> list[np.ndarray]:
+    """Partition observations into multiplicity-aware components of the nearest neighbors on the mesh.
+
+    Sites are apart only if they are apart in their metric, whose contacts `near` may hold, and in the scores with all their noise as well.
 
     Collapses exact geometric duplicates first so a dense constant group (e.g., 80 identical
     cells) satisfies its own k-NN budget internally without reaching across space to a distant
@@ -180,47 +252,44 @@ def _partition_components(X, population: Projection, *, device: str = "cpu") -> 
     n_sites = len(p_all.order)
     if n_sites <= 1:
         return [np.arange(n, dtype=np.int64)]
-    k_sites = min(n_sites - 1, tract_size(n_sites))
+    k_sites = min(n_sites - 1, mesh(n_sites))
     freq = np.ones(n_sites, dtype=np.int64) if sim_all is None else np.bincount(sim_all, minlength=n_sites)[p_all.order]
     min_freq = max(int(np.min(freq)), 1)
     # Normalize multiplicity by minimum site frequency so uniform row replication is exact-invariant,
     # while an isolated collapsed point mass (e.g. 80 identical cells beside a 300-cell curve) satisfies
     # its own k-NN budget internally without linking across ambient space.
-    need_sites = np.flatnonzero(freq <= k_sites * min_freq)
-    if len(need_sites) == 0 or k_sites <= 0:
-        comp_labels = np.arange(n_sites, dtype=np.int64)
-        n_comp = n_sites
+    eligible = freq <= k_sites * min_freq
+    if near is not None and near.packed is not None:
+        comp_labels = near.packed.components(eligible)
+        if comp_labels is None:
+            comp_labels = _joined(near.packed.ids(k_sites), eligible)
     else:
-        idx_all, _ = nearest(p_all.scores, k_sites, device=device, indices_only=True)
-        if len(need_sites) == n_sites:
-            indptr = np.arange(0, n_sites * k_sites + 1, k_sites, dtype=np.int64)
-            adj = sparse.csr_matrix(
-                (np.ones(n_sites * k_sites, dtype=np.int8), idx_all.ravel(), indptr),
-                shape=(n_sites, n_sites),
-            )
-        else:
-            idx_mat = idx_all[need_sites]
-            rows = np.repeat(need_sites, idx_mat.shape[1])
-            cols = idx_mat.ravel()
-            adj = sparse.csr_matrix(
-                (np.ones(len(rows), dtype=np.int8), (rows, cols)),
-                shape=(n_sites, n_sites),
-            )
-        n_comp, comp_labels = connected_components(adj, directed=False)
-    if n_comp == 1:
+        ids = nearest(p_all.metric(), k_sites, device=device)[0] if near is None else near.index[:, :k_sites]
+        comp_labels = _joined(ids, eligible)
+    if comp_labels.any():
+        other, cp = None, cuda_array(device)
+        if cp is not None:
+            from ._contacts import components
+
+            other = components(cp, p_all.scores, k_sites, eligible)
+        if other is None:
+            other = _joined(nearest(p_all.scores, k_sites, device=device, indices_only=True)[0], eligible)
+        # Every component of one graph joins all components of the other that it meets.
+        first = comp_labels.max() + 1
+        size = first + other.max() + 1
+        meet = sparse.csr_matrix((np.ones(n_sites, dtype=np.int8), (comp_labels, first + other)), shape=(size, size))
+        comp_labels = np.unique(connected_components(meet, directed=False)[1][comp_labels], return_inverse=True)[1]
+    if not comp_labels.any():
         return [np.arange(n, dtype=np.int64)]
     # Map site component labels back to original cell indices
     site_orig_comp = p_all.inverse_rows(comp_labels)
     cell_comp = site_orig_comp if sim_all is None else site_orig_comp[sim_all]
     # Canonical order-invariant component ordering: largest first, tie-broken by centroid squared norm
     comps = []
-    for cid in range(n_comp):
-        idx = np.flatnonzero(cell_comp == cid).astype(np.int64)
-        if len(idx) == 0:
-            continue
-        # Use population.scores centroid norm as a permutation-invariant tie-breaker
-        inv_pop = np.empty(n, dtype=np.int64)
-        inv_pop[population.order] = np.arange(n, dtype=np.int64)
+    inv_pop = np.empty(n, dtype=np.int64)
+    inv_pop[population.order] = np.arange(n, dtype=np.int64)
+    order = np.argsort(cell_comp, kind="stable")
+    for idx in np.split(order, np.cumsum(np.bincount(cell_comp))[:-1]):
         c_norm = float(np.sum(population.scores[inv_pop[idx]].mean(axis=0) ** 2))
         comps.append((-len(idx), c_norm, idx))
     comps.sort(key=lambda t: (t[0], t[1]))
@@ -240,25 +309,27 @@ def _extract_branchpoints(
     fp_ord = fp_site[order]
     fe_ord = fe_site[order]
     dom = np.argmax(fp_ord, axis=1)
-    coo = graph.weight.tocoo()
-    if coo.nnz == 0:
-        return np.empty(0, dtype=np.int64)
-    diff = dom[coo.row] != dom[coo.col]
-    if not np.any(diff):
-        return np.empty(0, dtype=np.int64)
-    u = coo.row[diff]
-    v = coo.col[diff]
-    du, dv = dom[u], dom[v]
-    lo_f, hi_f = np.minimum(du, dv), np.maximum(du, dv)
+    from .graph import edge_blocks
+
+    from ._transit import Final
+
+    w = graph.links if isinstance(graph, Final) else (graph.weight if graph.weight is not None else graph.p)
     n_f = fp_site.shape[1]
-    pair_key = lo_f * n_f + hi_f
     best_per_pair: dict[int, tuple[float, int]] = {}
-    for ui, vi, pk in zip(u.tolist(), v.tolist(), pair_key.tolist()):
-        for cell_ord in (ui, vi):
-            ent = float(fe_ord[cell_ord])
-            prev = best_per_pair.get(pk)
-            if prev is None or ent > prev[0] + 1e-12:
-                best_per_pair[pk] = (ent, cell_ord)
+    for rows, edges in edge_blocks(w, 12):
+        counts = np.diff(w.indptr[rows.start:rows.stop+1])
+        i = np.repeat(np.arange(rows.start, rows.stop), counts)
+        j = w.indices[edges]
+        diff = dom[i] != dom[j]
+        u, v = i[diff], j[diff]
+        du, dv = dom[u], dom[v]
+        pair_key = np.minimum(du, dv) * n_f + np.maximum(du, dv)
+        for ui, vi, pk in zip(u.tolist(), v.tolist(), pair_key.tolist()):
+            for cell_ord in (ui, vi):
+                ent = float(fe_ord[cell_ord])
+                prev = best_per_pair.get(pk)
+                if prev is None or ent > prev[0] + 1e-12:
+                    best_per_pair[pk] = (ent, cell_ord)
     chosen = sorted({int(order[v[1]]) for v in best_per_pair.values()})
     if representatives is not None:
         chosen = [int(representatives[c]) for c in chosen]
@@ -268,13 +339,18 @@ def _extract_branchpoints(
 @dataclass
 class _Part:
     """A connected component in its own coordinates: its cells, their distinct places, and the groups of these. If cells share places, `index` holds the
-    place of every cell and `representatives` one cell at every place."""
+    place of every cell and `representatives` one cell at every place. `near` holds the contacts of the places in their metric, as long as they are needed."""
 
     cells: Projection
     places: Projection
     index: np.ndarray | None = None
     representatives: np.ndarray | None = None
     tree: Groups | None = None
+    near: Contacts | None = None
+
+    def meet(self, device):
+        if len(self.places.order) > 3 and self.places.scores.shape[1]:
+            self.near = Contacts.shared(self.places.metric(), device=device)
 
     @property
     def visits(self):
@@ -311,6 +387,7 @@ class Rheon:
         support: Support,
         loops: tuple[int, np.ndarray, np.ndarray] | None = None,
         factored_velocity: bool | None = None,
+        keep_local_for_align: bool = False,
     ) -> dict:
         """Solve the active cells of a component.
 
@@ -329,9 +406,9 @@ class Rheon:
                 group, start = part.tree.likely(), root_local if site_index_map is None else site_index_map[root_local]
                 live |= np.isin(group, group[np.isin(p.order, start)])
         else:
-            n_cyc, phase_c, lw_c = loops
+            n_cyc, phase_c, weight_c = loops
             cyc_phase = (phase_c if representatives is None else phase_c[representatives])[p.order]
-            loop_weight = (lw_c if representatives is None else lw_c[representatives])[p.order]
+            loop_weight = (weight_c if representatives is None else weight_c[representatives])[p.order]
             live = np.ones(len(p.order), dtype=bool)
         static_reason = (
             "structured_manifold" if live.any()
@@ -363,11 +440,10 @@ class Rheon:
                     live = np.zeros(len(p.order), dtype=bool)
                     n_cyc = 0
                     cyc_phase = np.full(len(p.order), np.nan, dtype=np.float64)
+                    loop_weight = np.zeros(len(p.order), dtype=np.float64)
                     static_reason = "poisson_compositional_null"
 
         n_sites = len(p.order)
-        inv_order = np.empty(n_sites, dtype=np.int64)
-        inv_order[p.order] = np.arange(n_sites, dtype=np.int64)
 
         def _expand(arr):
             return arr if site_index_map is None else arr[site_index_map]
@@ -420,170 +496,143 @@ class Rheon:
             vel_graph=None,
         )
 
-        whole = bool(live.all())
-        fraction = p.concentration
-        if whole or root_local is not None:
-            y = p.metric() if is_active else p.scores
-            if n_sites <= 2 and root_local is not None:
-                if n_sites == 1:
-                    comp_out["root_distance"] = np.zeros(n_c, dtype=np.float64)
+        if live.all():
+            y = p.metric()
+            if n_sites > 4096:
+                gc.collect()
+            anchor_list = None if root_local is None else _places(root_local, site_index_map, p.order)
+            local, graph, dup_idx = _motion(y, device, part.near)
+            part.near = None
+            del y
+            modes = harmonics(graph.for_modes(device), graph.degree, graph.life, device=device)
+            walk = Arrival(graph, local, device=device)
+            graph.symmetric = None
+            order = boundary_order(walk, modes)
+            clock = midrank(order.potential, device=device) / (n_sites + 1)
+            rank = None
+            if anchor_list is not None:
+                rank = walk.ranks(anchor_list)
+                arrival_f = local.average(rank / (n_sites + 1))
+                comp_out["root_distance"] = _expand(p.inverse_rows(_from_root(arrival_f, anchor_list)))
+                if order.pole is None:
+                    # Symmetric tied poles cancel in order.potential; use arrival field directly
+                    clock = unit_interval(arrival_f)
                 else:
-                    r0 = int(root_local[0]) if site_index_map is None else int(site_index_map[root_local[0]])
-                    rd_site = (np.arange(n_sites) != r0).astype(np.float64)
-                    comp_out["root_distance"] = _expand(rd_site)
-            elif y.shape[1]:
-                if n_sites > 4096:
-                    gc.collect()
-                anchor_list = None
-                if root_local is not None:
-                    seen_a = []
-                    for r in root_local:
-                        sr = int(r) if site_index_map is None else int(site_index_map[r])
-                        ai = int(inv_order[sr])
-                        if ai not in seen_a:
-                            seen_a.append(ai)
-                    anchor_list = seen_a
+                    clock = conditioned(arrival_f, clock, anchor_list)
+                del arrival_f
 
-                if not is_active:
-                    if anchor_list is not None:
-                        dists = [np.linalg.norm(p.scores - p.scores[a], axis=1) for a in anchor_list]
-                        radial = np.minimum.reduce(dists)
-                        comp_out["root_distance"] = _expand(p.inverse_rows(unit_interval(radial)))
-                else:
-                    local = neighborhood(y, tract_size(n_sites), device=device)
-                    graph = transport(y, local, consume_directed=True)
-                    dup_idx = np.flatnonzero(local.squared[:, 0] == 0.0)
-                    local.squared = np.empty((0, 0), dtype=np.float64)
-                    modes = harmonics(graph.symmetric, graph.degree, device=device) if whole else None
-                    walk = Arrival(graph, local, device=device)
-                    graph.symmetric = None
-                    arrival_f = None
-                    if anchor_list is not None:
-                        dist, arrival_f, _ = walk.fields_multi(anchor_list)
-                        if fraction < 1.0:
-                            dists = [np.linalg.norm(p.scores - p.scores[a], axis=1) for a in anchor_list]
-                            radial = unit_interval(np.minimum.reduce(dists))
-                            dist = unit_interval(fraction * dist + (1.0 - fraction) * radial)
-                        comp_out["root_distance"] = _expand(p.inverse_rows(dist))
+            direction, tests, weight, circ_oriented = orientation(
+                graph, clock, p, lbl_s, pot_s, vel_s,
+                cyclic_phase=cyc_phase if n_cyc > 0 else None,
+                loop_weight=loop_weight if n_cyc > 0 else None,
+                return_circ=True,
+            )
+            if anchor_list is None and direction < 0:
+                clock = 1.0 - clock
+            clock = unit_interval(clock)
 
-                    if whole:
-                        order = boundary_order(walk, modes)
-                        clock = midrank(order.potential) / (n_sites + 1)
-                        if anchor_list is not None and arrival_f is not None:
-                            if order.pole is None:
-                                # Symmetric tied poles cancel in order.potential; use arrival field directly
-                                clock = unit_interval(arrival_f)
-                            else:
-                                clock = conditioned(arrival_f, clock, anchor_list)
+            w_grad_v = float(weight.get("velocity", 0.0))
+            w_circ_v = float(weight.get("velocity_circular", 0.0))
+            if vel_s is not None and n_cyc > 0:
+                if circ_oriented:
+                    if tests["velocity_circular"].sign < 0:
+                        fin_c = np.isfinite(cyc_phase)
+                        cyc_phase = cyc_phase.copy()
+                        cyc_phase[fin_c] = np.mod(-cyc_phase[fin_c], 2.0 * np.pi)
+                elif w_grad_v > 0.0:
+                    n_cyc = 0
+                    cyc_phase = np.full(n_sites, np.nan, dtype=np.float64)
+                    loop_weight = np.zeros(n_sites, dtype=np.float64)
 
-                        direction, tests, weight, circ_oriented = orientation(
-                            graph, clock, p, lbl_s, pot_s, vel_s,
-                            cyclic_phase=cyc_phase if n_cyc > 0 else None,
-                            loop_weight=loop_weight if n_cyc > 0 else None,
-                            return_circ=True,
-                        )
-                        del walk, local
-                        if anchor_list is None and direction < 0:
-                            clock = 1.0 - clock
-                        clock = unit_interval(clock)
+            clock_oriented = bool(anchor_list is not None or direction != 0)
+            oriented = bool(clock_oriented)
+            kinetic_rank = int(modes.rank)
+            del modes, order
+            fate = fates(walk, clock, root=anchor_list, rank=rank, oriented=clock_oriented, device=device)
+            # Displacements are those of one step over a tract.
+            rate = graph.stride * mobility(graph, clock, graph.life)
+            del walk, rank
+            graph = graph.for_flow()
 
-                        w_grad_v = float(weight.get("velocity", 0.0))
-                        w_circ_v = float(weight.get("velocity_circular", 0.0))
-                        if vel_s is not None and n_cyc > 0:
-                            if circ_oriented:
-                                if tests["velocity_circular"].sign < 0:
-                                    fin_c = np.isfinite(cyc_phase)
-                                    cyc_phase = cyc_phase.copy()
-                                    cyc_phase[fin_c] = np.mod(-cyc_phase[fin_c], 2.0 * np.pi)
-                            elif w_grad_v > 0.0:
-                                n_cyc = 0
-                                cyc_phase = np.full(n_sites, np.nan, dtype=np.float64)
+            use_circular_vel = bool(n_cyc > 0 and (circ_oriented or (anchor_list is None and vel_s is None)))
+            factored_v = (n_c * d * 8 > BLOCK_BYTES) if factored_velocity is None else bool(factored_velocity)
+            if use_circular_vel:
+                velocity_site, growth_site = circular_flow(
+                    graph, cyc_phase, rate, p,
+                    clock=clock, loop_weight=loop_weight, local=local, factored=factored_v, device=device,
+                )
+            else:
+                velocity_site, growth_site = flow(graph, clock, rate, p, local=local, factored=factored_v, device=device)
 
-                        clock_oriented = bool(anchor_list is not None or direction != 0)
-                        oriented = bool(clock_oriented)
-                        fate = fates(graph, modes, clock, oriented=clock_oriented, root_indices=anchor_list, device=device)
-                        kinetic_rank = int(modes.rank)
-                        del modes, order
+            local_for_align = local if (keep_local_for_align and use_circular_vel and not circ_oriented) else None
+            del local
 
-                        use_circular_vel = bool(n_cyc > 0 and (circ_oriented or (anchor_list is None and vel_s is None)))
-                        factored_v = (n_c * d * 8 > BLOCK_BYTES) if factored_velocity is None else bool(factored_velocity)
-                        if use_circular_vel:
-                            blend_clock = clock
-                            velocity_site, growth_site = circular_flow(
-                                graph, cyc_phase, fate.rate, p, clock=blend_clock, loop_weight=loop_weight, factored=factored_v, device=device
-                            )
-                        else:
-                            blend_clock = clock
-                            velocity_site, growth_site = flow(graph, clock, fate.rate, p, factored=factored_v, device=device)
+            fp_site = p.inverse_rows(fate.probabilities)
+            fe_site = p.inverse_rows(fate.entropy)
+            sites_site = p.order[fate.sites]
+            sites_local = sites_site if representatives is None else representatives[sites_site]
+            sites_out = orig_idx[sites_local]
+            fate_support_out = fate.excess
+            bp_local = _extract_branchpoints(graph, fp_site, fe_site, p.order, representatives)
+            bp_out = orig_idx[bp_local] if len(bp_local) else np.empty(0, dtype=np.int64)
 
-                        fp_site = p.inverse_rows(fate.probabilities)
-                        fe_site = p.inverse_rows(fate.entropy)
-                        sites_site = p.order[fate.sites]
-                        sites_local = sites_site if representatives is None else representatives[sites_site]
-                        sites_out = orig_idx[sites_local]
-                        fate_support_out = fate.terminal_mass
-                        bp_local = _extract_branchpoints(graph, fp_site, fe_site, p.order, representatives)
-                        bp_out = orig_idx[bp_local] if len(bp_local) else np.empty(0, dtype=np.int64)
+            if anchor_list is not None:
+                roots_out = orig_idx[np.asarray(root_local, dtype=np.int64)]
+            else:
+                r_site = int(p.order[int(np.argmin(clock))])
+                r_local = r_site if representatives is None else int(representatives[r_site])
+                roots_out = np.asarray([orig_idx[r_local]], dtype=np.int64)
 
-                        if anchor_list is not None:
-                            roots_out = orig_idx[np.asarray(root_local, dtype=np.int64)]
-                        else:
-                            r_site = int(p.order[int(np.argmin(clock))])
-                            r_local = r_site if representatives is None else int(representatives[r_site])
-                            roots_out = np.asarray([orig_idx[r_local]], dtype=np.int64)
-
-                        comp_out.update(
-                            pseudotime=_expand(p.inverse_rows(clock)),
-                            fate_probs=_expand(fp_site),
-                            fate_entropy=_expand(fe_site),
-                            fate_sites=sites_out,
-                            fate_support=fate_support_out,
-                            roots=roots_out,
-                            terminals=sites_out,
-                            branchpoints=bp_out,
-                            velocity=(Velocity(velocity_site.left, velocity_site.right, site_index_map) if isinstance(velocity_site, Velocity) else _expand(velocity_site)),
-                            growth_rate=_expand(growth_site),
-                            orientation_identifiable=bool(oriented),
-                            circ_oriented=bool(circ_oriented),
-                            orientation_pvalues={k: float(v.pvalue) for k, v in tests.items()},
-                            orientation_weights={k: float(v) for k, v in weight.items()},
-                            vel_prior_weight=float(max(w_grad_v, w_circ_v)),
-                            n_cycles=int(n_cyc),
-                            cyclic_phase=_expand(p.inverse_rows(cyc_phase)),
-                            kinetic_rank=kinetic_rank,
-                            vel_graph=dict(
-                                orig_idx=orig_idx,
-                                p=graph.p.tocsr(),
-                                clock=blend_clock,
-                                cyc_phase=cyc_phase if use_circular_vel else None,
-                                loop_weight=loop_weight if use_circular_vel else None,
-                                beta=float(fate.rate),
-                                order=p.order,
-                                site_index_map=site_index_map,
-                                is_circular=bool(use_circular_vel),
-                                _proj=p,
-                            ),
-                        )
-                        if site_index_map is None:
-                            tmp_res = {
-                                "pseudotime_": comp_out["pseudotime"],
-                                "fate_entropy_": comp_out["fate_entropy"],
-                                "growth_rate_": comp_out["growth_rate"],
-                                "root_distance_": comp_out["root_distance"],
-                                "fate_probs_": comp_out["fate_probs"],
-                                "velocity_": comp_out["velocity"],
-                                "cyclic_phase_": comp_out["cyclic_phase"],
-                            }
-                            _pool_duplicates(tmp_res, dup_idx, y, p.order, root_set)
-                            comp_out["velocity"] = tmp_res["velocity_"]
-                        graph = Transfer(None, graph.p, None, graph.degree, graph.components)
-                        if n_sites > 4096:
-                            gc.collect()
-            elif root_local is not None:
-                comp_out["root_distance"] = np.zeros(n_c, dtype=np.float64)
-
-        if is_active and not whole:
-            # The active cells are solved in their own coordinates; static cells keep only their distance from the root.
+            comp_out.update(
+                pseudotime=_expand(p.inverse_rows(clock)),
+                fate_probs=_expand(fp_site),
+                fate_entropy=_expand(fe_site),
+                fate_sites=sites_out,
+                fate_support=fate_support_out,
+                roots=roots_out,
+                terminals=sites_out,
+                branchpoints=bp_out,
+                velocity=(Velocity(velocity_site.left, velocity_site.right, site_index_map) if isinstance(velocity_site, Velocity) else _expand(velocity_site)),
+                growth_rate=_expand(growth_site),
+                orientation_identifiable=bool(oriented),
+                circ_oriented=bool(circ_oriented),
+                orientation_pvalues={k: float(v.pvalue) for k, v in tests.items()},
+                orientation_weights={k: float(v) for k, v in weight.items()},
+                vel_prior_weight=float(max(w_grad_v, w_circ_v)),
+                n_cycles=int(n_cyc),
+                cyclic_phase=_expand(p.inverse_rows(cyc_phase)),
+                kinetic_rank=kinetic_rank,
+                vel_graph=dict(
+                    orig_idx=orig_idx,
+                    p=graph.p.tocsr(),
+                    clock=clock,
+                    cyc_phase=cyc_phase if use_circular_vel else None,
+                    loop_weight=loop_weight if use_circular_vel else None,
+                    beta=float(rate),
+                    order=p.order,
+                    site_index_map=site_index_map,
+                    is_circular=bool(use_circular_vel),
+                    _proj=p,
+                    _local=local_for_align,
+                ),
+            )
+            if site_index_map is None:
+                tmp_res = {
+                    "pseudotime_": comp_out["pseudotime"],
+                    "fate_entropy_": comp_out["fate_entropy"],
+                    "growth_rate_": comp_out["growth_rate"],
+                    "root_distance_": comp_out["root_distance"],
+                    "fate_probs_": comp_out["fate_probs"],
+                    "velocity_": comp_out["velocity"],
+                    "cyclic_phase_": comp_out["cyclic_phase"],
+                }
+                if len(dup_idx):
+                    _pool_duplicates(tmp_res, dup_idx, p.metric(), p.order, root_set)
+            graph = Transfer(None, graph.p, None, graph.degree, graph.components, graph.stride)
+            if n_sites > 4096:
+                gc.collect()
+        elif is_active:
+            # The active cells are solved in their own coordinates.
             cells = np.flatnonzero(~comp_out["is_static"])
             solved = self._fit_single_component(
                 X_c[cells],
@@ -597,20 +646,25 @@ class Rheon:
                 comp_id=comp_id,
                 part=_part(X_c[cells]),
                 support=replace(support, evidence=None),
-                loops=(n_cyc, _expand(p.inverse_rows(cyc_phase))[cells], _expand(p.inverse_rows(loop_weight))[cells]),
-                factored_velocity=isinstance(comp_out["velocity"], Velocity),
+                loops=(
+                    n_cyc,
+                    _expand(p.inverse_rows(cyc_phase))[cells],
+                    _expand(p.inverse_rows(loop_weight))[cells],
+                ),
+                factored_velocity=factored_velocity,
+                keep_local_for_align=keep_local_for_align,
             )
             for name in ("pseudotime", "fate_entropy", "cyclic_phase", "growth_rate"):
                 comp_out[name][cells] = solved[name]
             s_vel = solved["velocity"]
-            if isinstance(comp_out["velocity"], Velocity) or isinstance(s_vel, Velocity):
-                if isinstance(s_vel, Velocity):
-                    s_left = s_vel.left if s_vel.rows is None else s_vel.left[s_vel.rows]
-                    left_full = np.zeros((n_c, s_left.shape[1]), dtype=np.float64)
-                    left_full[cells] = s_left
-                    comp_out["velocity"] = Velocity(left_full, s_vel.right)
-                else:
-                    comp_out["velocity"][cells] = s_vel
+            if isinstance(s_vel, Velocity):
+                left_full = np.zeros((n_c, s_vel.left.shape[1]), dtype=np.float64)
+                left_full[cells] = s_vel.left if s_vel.rows is None else s_vel.left[s_vel.rows]
+                comp_out["velocity"] = Velocity(left_full, s_vel.right)
+            elif isinstance(comp_out["velocity"], Velocity):
+                vel_full = np.zeros((n_c, d), dtype=np.float64)
+                vel_full[cells] = s_vel
+                comp_out["velocity"] = vel_full
             else:
                 comp_out["velocity"][cells] = s_vel
             comp_out["fate_probs"] = np.zeros((n_c, solved["fate_probs"].shape[1]), dtype=np.float64)
@@ -706,7 +760,7 @@ class Rheon:
                 n_features_in_=0,
                 device_=device,
                 count_mode_=count_mode,
-                support_={"bits": 0.0, "lower": 0.0, "upper": 0.0, "modes": 0, "reliability": 0.0, "exposure_reliability": 0.0},
+                support_={"bits": 0.0, "lower": 0.0, "upper": 0.0, "modes": 0, "common": 0.0, "exposure_reliability": 0.0},
                 abstained_=True,
                 evidence_=np.zeros(n, dtype=np.float64),
                 is_static_=np.ones(n, dtype=bool),
@@ -740,7 +794,9 @@ class Rheon:
             return self
 
         population = project(X)
-        comp_indices = _partition_components(X, population, device=device)
+        whole = _part(X, population)
+        whole.meet(device)
+        comp_indices = _partition_components(X, population, device=device, near=whole.near)
 
         t_arr = None if time_labels is None else np.asarray(time_labels, dtype=np.float64).ravel()
         p_arr = None if potency_prior is None else np.asarray(potency_prior, dtype=np.float64).ravel()
@@ -750,9 +806,13 @@ class Rheon:
             raise ValueError("potency_prior length must match the number of observations")
 
         # Whatever any group shows is weighed against all groups of all components.
-        parts = [_part(X, population)] if len(comp_indices) == 1 else [_part(X[ix]) for ix in comp_indices]
+        parts = [whole] if len(comp_indices) == 1 else [_part(X[ix]) for ix in comp_indices]
+        if root_list is None and len(parts) > 1:
+            whole.near = None
         for part in parts:
-            part.tree = groups(part.places, device=device)
+            if part is not whole:
+                part.meet(device)
+            part.tree = groups(part.places, device=device, near=part.near)
         supports = certify_together([(part.places, part.visits, part.tree) for part in parts], device=device)
 
         root_set_all = set(root_list) if root_list is not None else set()
@@ -792,6 +852,7 @@ class Rheon:
                 part=parts[cid],
                 support=supports[cid],
                 factored_velocity=(n * d * 8 > BLOCK_BYTES),
+                keep_local_for_align=(len(comp_indices) > 1),
             )
             if r_loc is not None and np.all(c_out["is_static"][r_loc]):
                 rooted_static_warn = True
@@ -808,37 +869,18 @@ class Rheon:
         is_static = np.ones(n, dtype=bool)
         evidence = np.zeros(n, dtype=np.float64)
         pseudotime = np.full(n, np.nan, dtype=np.float64)
-        root_distance = np.full(n, np.nan, dtype=np.float64) if root_list is not None else None
         fate_entropy = np.full(n, np.nan, dtype=np.float64)
         cyclic_phase = np.full(n, np.nan, dtype=np.float64)
-        use_factored_all = (n * d * 8 > BLOCK_BYTES) and any(isinstance(c["velocity"], Velocity) for c in comp_results)
-        if use_factored_all:
-            if len(comp_results) == 1 and isinstance(comp_results[0]["velocity"], Velocity):
-                velocity = comp_results[0]["velocity"]
-            else:
-                right_blocks = []
-                total_r = 0
-                for c in comp_results:
-                    if c["is_active"] and isinstance(c["velocity"], Velocity) and c["velocity"].left.shape[1] > 0:
-                        right_blocks.append(c["velocity"].right)
-                        total_r += c["velocity"].right.shape[1]
-                if total_r >= d:
-                    use_factored_all = False
-                    velocity = np.zeros((n, d), dtype=np.float64)
-                else:
-                    left_all = np.zeros((n, total_r), dtype=np.float64)
-                    right_all = np.hstack(right_blocks) if right_blocks else np.empty((d, 0), dtype=np.float64)
-                    r_off = 0
-                    for c in comp_results:
-                        if c["is_active"] and isinstance(c["velocity"], Velocity) and c["velocity"].left.shape[1] > 0:
-                            v_c = c["velocity"]
-                            s_l = v_c.left if v_c.rows is None else v_c.left[v_c.rows]
-                            r_c = s_l.shape[1]
-                            left_all[c["orig_idx"], r_off:r_off + r_c] = s_l
-                            r_off += r_c
-                    velocity = Velocity(left_all, right_all)
-        else:
-            velocity = np.zeros((n, d), dtype=np.float64)
+        use_factored_all = any(isinstance(c["velocity"], Velocity) for c in comp_results)
+        if use_factored_all and len(comp_results) > 1:
+            total_r = sum(
+                (c["velocity"].left.shape[1] if isinstance(c["velocity"], Velocity) else d)
+                for c in comp_results
+                if c["is_active"]
+            )
+            if total_r >= d:
+                use_factored_all = False
+        velocity = None if use_factored_all else np.zeros((n, d), dtype=np.float64)
         growth_rate = np.zeros(n, dtype=np.float64)
 
         total_fates = sum(c["fate_probs"].shape[1] for c in comp_results if c["is_active"])
@@ -861,14 +903,17 @@ class Rheon:
             ix = c["orig_idx"]
             is_static[ix] = c["is_static"]
             evidence[ix] = c["evidence"]
-            if root_distance is not None and c["root_distance"] is not None:
-                root_distance[ix] = c["root_distance"]
             if c["is_active"]:
                 any_active = True
                 pseudotime[ix] = c["pseudotime"]
                 fate_entropy[ix] = c["fate_entropy"]
                 cp_c = c["cyclic_phase"]
-                if len(comp_results) > 1 and c["n_cycles"] > 0 and population.scores.shape[1] >= 2 and not c["circ_oriented"]:
+                if (
+                    len(comp_results) > 1
+                    and c["n_cycles"] > 0
+                    and not c["circ_oriented"]
+                    and population.scores.shape[1] >= 2
+                ):
                     fin_cp = np.isfinite(cp_c)
                     if int(np.count_nonzero(fin_cp)) >= 3:
                         inv_pop = np.empty(n, dtype=np.int64)
@@ -889,48 +934,44 @@ class Rheon:
                             beta = complex(np.mean(np.exp(1j * phi_f) * w_glob))
                             cp_c = cp_c.copy()
                             if abs(beta) > abs(alpha):
-                                cp_c[fin_cp] = np.mod(-phi_f + float(np.angle(beta)), 2.0 * np.pi)
-                                vg_c = c["vel_graph"]
-                                if vg_c is not None and vg_c.get("is_circular"):
-                                    c_ph_old = vg_c["cyc_phase"]
-                                    fin_vg = np.isfinite(c_ph_old)
-                                    c_ph_new = c_ph_old.copy()
-                                    c_ph_new[fin_vg] = np.mod(-c_ph_old[fin_vg], 2.0 * np.pi)
-                                    vg_c["cyc_phase"] = c_ph_new
-                                    g_re = Transfer(None, vg_c["p"], None, None, None)
-                                    p_re = vg_c["_proj"]
-                                    is_fac = isinstance(c["velocity"], Velocity)
-                                    v_new_site, g_new_site = circular_flow(
-                                        g_re, c_ph_new, vg_c["beta"], p_re, clock=vg_c["clock"], loop_weight=vg_c.get("loop_weight"), factored=is_fac, device="cpu"
-                                    )
-                                    s_map = vg_c.get("site_index_map")
-                                    act_sub = np.flatnonzero(~c["is_static"])
-                                    g_exp = g_new_site if s_map is None else g_new_site[s_map]
-                                    if len(act_sub) == len(ix):
-                                        c["growth_rate"] = g_exp
-                                    else:
-                                        g_full = np.zeros(len(ix), dtype=np.float64)
-                                        g_full[act_sub] = g_exp
-                                        c["growth_rate"] = g_full
-                                    if is_fac:
-                                        v_loc = Velocity(v_new_site.left, v_new_site.right, s_map)
-                                        if len(act_sub) == len(ix):
-                                            c["velocity"] = v_loc
+                                shift_ang = float(np.angle(beta))
+                                cp_c[fin_cp] = np.mod(-phi_f + shift_ang, 2.0 * np.pi)
+                                vg = c["vel_graph"]
+                                if vg is not None and vg.get("is_circular"):
+                                    old_cyc = vg.get("cyc_phase")
+                                    if old_cyc is not None:
+                                        fin_vg = np.isfinite(old_cyc)
+                                        new_cyc = old_cyc.copy()
+                                        new_cyc[fin_vg] = np.mod(-old_cyc[fin_vg] + shift_ang, 2.0 * np.pi)
+                                        vg["cyc_phase"] = new_cyc
+                                        p_vg = vg.get("_proj")
+                                        loc_vg = vg.get("_local")
+                                        if p_vg is not None:
+                                            g_ref = Transfer(None, vg["p"], None, None, None)
+                                            sim_vg = vg.get("site_index_map")
+                                            v_new_site, g_new_site = circular_flow(
+                                                g_ref, new_cyc, float(vg["beta"]), p_vg,
+                                                clock=vg.get("clock"), loop_weight=vg.get("loop_weight"),
+                                                local=loc_vg, factored=isinstance(c["velocity"], Velocity),
+                                                device=device,
+                                            )
+                                            if isinstance(v_new_site, Velocity):
+                                                c["velocity"] = Velocity(v_new_site.left, v_new_site.right, sim_vg)
+                                            else:
+                                                c["velocity"] = v_new_site if sim_vg is None else v_new_site[sim_vg]
+                                            c["growth_rate"] = g_new_site if sim_vg is None else g_new_site[sim_vg]
                                         else:
-                                            s_l = v_loc.left if v_loc.rows is None else v_loc.left[v_loc.rows]
-                                            lf = np.zeros((len(ix), s_l.shape[1]), dtype=np.float64)
-                                            lf[act_sub] = s_l
-                                            c["velocity"] = Velocity(lf, v_loc.right)
-                                    else:
-                                        v_exp = v_new_site if s_map is None else v_new_site[s_map]
-                                        if len(act_sub) == len(ix):
-                                            c["velocity"] = v_exp
-                                        else:
-                                            v_full = np.zeros((len(ix), d), dtype=np.float64)
-                                            v_full[act_sub] = v_exp
-                                            c["velocity"] = v_full
+                                            c["velocity"] = Velocity(-c["velocity"].left, c["velocity"].right, c["velocity"].rows) if isinstance(c["velocity"], Velocity) else -c["velocity"]
                             else:
-                                cp_c[fin_cp] = np.mod(phi_f + float(np.angle(alpha)), 2.0 * np.pi)
+                                shift_ang = float(np.angle(alpha))
+                                cp_c[fin_cp] = np.mod(phi_f + shift_ang, 2.0 * np.pi)
+                                vg = c["vel_graph"]
+                                if vg is not None and vg.get("is_circular") and vg.get("cyc_phase") is not None:
+                                    old_cyc = vg["cyc_phase"]
+                                    fin_vg = np.isfinite(old_cyc)
+                                    new_cyc = old_cyc.copy()
+                                    new_cyc[fin_vg] = np.mod(old_cyc[fin_vg] + shift_ang, 2.0 * np.pi)
+                                    vg["cyc_phase"] = new_cyc
                 cyclic_phase[ix] = cp_c
                 if not use_factored_all:
                     velocity[ix] = c["velocity"].toarray() if isinstance(c["velocity"], Velocity) else c["velocity"]
@@ -961,8 +1002,9 @@ class Rheon:
                 total_cycles += int(c["n_cycles"])
                 max_kr = max(max_kr, int(c["kinetic_rank"]))
                 if c["vel_graph"] is not None:
-                    vg_save = {k: v for k, v in c["vel_graph"].items() if k != "_proj"}
-                    vel_graphs.append(vg_save)
+                    c["vel_graph"].pop("_proj", None)
+                    c["vel_graph"].pop("_local", None)
+                    vel_graphs.append(c["vel_graph"])
 
             n_term_c = int(c["fate_probs"].shape[1]) if c["is_active"] else 0
             regime_c = (
@@ -985,6 +1027,39 @@ class Rheon:
                 "support_lower": float(c["support"].lower),
                 **{k: float(v) for k, v in c["poisson_meta"].items() if isinstance(v, (int, float))},
             })
+
+        if use_factored_all:
+            if len(comp_results) == 1:
+                velocity = comp_results[0]["velocity"]
+            else:
+                total_r = sum(
+                    (c["velocity"].left.shape[1] if isinstance(c["velocity"], Velocity) else d)
+                    for c in comp_results
+                    if c["is_active"]
+                )
+                v_left = np.zeros((n, total_r), dtype=np.float64)
+                v_right = np.zeros((d, total_r), dtype=np.float64)
+                c_off = 0
+                for c in comp_results:
+                    if not c["is_active"]:
+                        continue
+                    ix = c["orig_idx"]
+                    cv = c["velocity"]
+                    if isinstance(cv, Velocity):
+                        r_c = cv.left.shape[1]
+                        v_left[ix, c_off:c_off + r_c] = cv.left if cv.rows is None else cv.left[cv.rows]
+                        v_right[:, c_off:c_off + r_c] = cv.right
+                    else:
+                        r_c = d
+                        v_left[ix, c_off:c_off + r_c] = cv
+                        v_right[:, c_off:c_off + r_c] = np.eye(d, dtype=np.float64)
+                    c_off += r_c
+                velocity = Velocity(v_left, v_right)
+
+                # One component whose cells all take part in an order has been solved on the graph of all cells already.
+        root_distance = None if root_list is None else comp_results[0]["root_distance"] if len(comp_results) == 1 else None
+        if root_list is not None and root_distance is None:
+            root_distance = _root_distance(X, population, root_list, device, whole.near)
 
         sites_out = np.concatenate(fate_sites_list) if fate_sites_list else np.empty(0, dtype=np.int64)
         support_out = np.concatenate(fate_support_list) if fate_support_list else np.empty(0, dtype=np.float64)

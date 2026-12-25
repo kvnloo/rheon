@@ -1,0 +1,174 @@
+"""Fates are the arms of the order that go on to no later cell."""
+import numpy as np
+import pytest
+from scipy import sparse
+from scipy.sparse.csgraph import minimum_spanning_tree
+from scipy.spatial.distance import cdist
+from scipy.stats import rankdata
+
+from rheon import Rheon
+from rheon.fate import arms
+
+
+def _arms_one_by_one(rank, weight):
+    """The definition: cells are added one level at a time, and groups are compared where they meet."""
+    n, w = len(rank), weight.toarray() > 0
+    groups, found = [], []
+    for level in np.unique(rank)[::-1]:
+        new = [({int(v)}, []) for v in np.flatnonzero(rank == level)]
+        groups += new
+        changed = True
+        parts = [[g] for g in groups]
+        while changed:
+            changed = False
+            for a in range(len(parts)):
+                for b in range(a):
+                    x = sorted(v for g in parts[a] for v in g[0])
+                    y = sorted(v for g in parts[b] for v in g[0])
+                    if w[np.ix_(x, y)].any():
+                        parts[b] += parts.pop(a)
+                        changed = True
+                        break
+                if changed:
+                    break
+        groups = []
+        for part in parts:
+            large = [g for g in part if sum(rank[v] - level for v in g[0]) >= n]
+            cells = set().union(*(g[0] for g in part))
+            if len(large) > 1:
+                groups.append((cells, [arm for g in large for arm in g[1] or [g[0]]]))
+            else:
+                groups.append((cells, large[0][1] if large else []))
+    for _, known in groups:
+        found += known
+    return sorted(sorted(arm) for arm in found)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_arms_follow_the_definition(seed):
+    rng = np.random.default_rng([31, seed])
+    n = int(rng.integers(30, 120))
+    x = rng.uniform(size=(n, 2))
+    d = cdist(x, x)
+    w = (d < 1.4 * np.sqrt(np.log(n) / n)).astype(float)
+    link = minimum_spanning_tree(sparse.csr_matrix(d)).toarray() > 0
+    w = sparse.csr_matrix(np.maximum(w, link | link.T) * (1 - np.eye(n)))
+    height = np.sin(rng.uniform(2, 9) * x[:, 0]) + np.cos(rng.uniform(2, 9) * x[:, 1])
+    if seed % 3 == 0:
+        height = np.round(4 * height)
+    rank = rankdata(height)
+    mine = sorted(cells.tolist() for cells, _ in arms(rank, w))
+    assert mine == _arms_one_by_one(rank, w)
+    order = rng.permutation(n)
+    again = sorted(sorted(order[cells].tolist()) for cells, _ in arms(rank[order], w[order][:, order].tocsr()))
+    assert again == mine
+
+
+def test_two_tracts_side_by_side_are_the_smallest_fork():
+    """k cells on each of two arms at the end of n = k * k cells have the excess mass one."""
+    k = 12
+    n = k * k
+    i = np.arange(n - 1)
+    left, right = i.copy(), i + 1
+    trunk = n - 2 * k
+    link = [(a, a + 1) for a in range(trunk - 1)] + [(trunk - 1, trunk), (trunk - 1, trunk + 1)] + [(a, a + 2) for a in range(trunk, n - 2)]
+    row, col = np.array(link).T
+    w = sparse.csr_matrix((np.ones(len(row)), (row, col)), shape=(n, n))
+    w = w + w.T
+    both = arms(np.arange(1.0, n + 1), w)
+    assert [len(c) for c, _ in both] == [k, k]
+    assert sorted(e for _, e in both) == [1, 1 + 1 / k]
+    # On a longer trunk the same arms are an unevenness of the front.
+    m = n + 1
+    longer = sparse.block_diag([sparse.csr_matrix((m - n, m - n)), w]).tocsr() + _chain(m - n + 1, m)
+    assert arms(np.arange(1.0, m + 1), longer) == []
+
+
+def _chain(m, n):
+    i = np.arange(m - 1)
+    w = sparse.csr_matrix((np.ones(m - 1), (i, i + 1)), shape=(n, n))
+    return w + w.T
+
+
+def _bent(z, rng, noise=1.0, dims=20):
+    """Coordinates bent through many dimensions, with noise in all of them."""
+    omega = rng.standard_normal((z.shape[1], dims)) / 10
+    return 10 * np.sqrt(2 / dims) * np.cos(z @ omega + rng.uniform(0, 2 * np.pi, dims)) + noise * rng.standard_normal((len(z), dims))
+
+
+def _path(kind, n, rng):
+    """Cells, time and arm of a path of length 30; `kind` says how it ends or begins."""
+    t = rng.uniform(0, 1, n)
+    z = np.zeros((n, 5))
+    arm = np.zeros(n, int)
+    z[:, 0] = 30 * t
+    if kind == "strip":
+        z[:, 1] = 7.5 * rng.uniform(0, 1, n)
+    elif kind == "round end":
+        m = n // 2
+        z[:m] = 3 * rng.standard_normal((m, 5))
+        z[:m, 0] += 30
+        t[:m] = np.maximum(1, z[:m, 0] / 30)
+    elif kind == "fork":
+        arm = np.where(t > 0.4, 1 + rng.integers(0, 2, n), 0)
+        v = 30 * np.maximum(t - 0.4, 0)
+        z[:, 0] = 30 * np.minimum(t, 0.4) + v * np.cos(0.6)
+        z[:, 1] = np.choose(arm, [0, 1, -1]) * v * np.sin(0.6)
+    return z, t, arm
+
+
+@pytest.mark.parametrize("kind, number", [("path", 1), ("strip", 1), ("round end", 1), ("fork", 2)])
+@pytest.mark.parametrize("early", [0.0, 0.1])
+def test_number_of_ends(kind, number, early):
+    """Broad fronts, round last clusters, and roots that are early cells but not the first add no fates."""
+    for seed in range(3):
+        rng = np.random.default_rng([47, seed, number, len(kind)])
+        z, t, arm = _path(kind, 900, rng)
+        m = Rheon(device="cpu").fit(_bent(z, rng, noise=0.8), root=int(np.argmin(abs(t - np.quantile(t, early)))))
+        assert not m.abstained_
+        assert m.n_fates_ == number, (kind, seed, m.n_fates_)
+        if number == 2:
+            late = (arm > 0) & (t > 0.7)
+            side = np.argmax(m.fate_probs_[late], axis=1)
+            assert max(np.mean(side == arm[late] - 1), np.mean(side == 2 - arm[late])) > 0.95
+
+
+def test_arms_that_leave_at_the_root_are_fates_whatever_their_size():
+    rng = np.random.default_rng(8)
+    n = 1200
+    arm = rng.choice(3, n, p=[0.15, 0.3, 0.55])
+    t = rng.uniform(0, 1, n)
+    z = np.zeros((n, 5))
+    z[np.arange(n), arm] = 21 * t
+    m = Rheon(device="cpu").fit(_bent(z, rng), root=int(np.argmin(t)))
+    assert m.n_fates_ == 3
+    best = [np.argmax(m.fate_probs_[(arm == a) & (t > 0.7)].mean(axis=0)) for a in range(3)]
+    assert sorted(best) == [0, 1, 2]
+
+
+def test_ends_of_an_order_without_direction():
+    """Without a root or a direction both ends of a path may be the last one; a fork has three."""
+    rng = np.random.default_rng(3)
+    for kind, number in (("path", 2), ("fork", 3)):
+        z, t, arm = _path(kind, 900, rng)
+        m = Rheon(device="cpu").fit(_bent(z, rng))
+        assert not m.abstained_ and not m.orientation_identifiable_
+        assert m.n_fates_ == number
+        np.testing.assert_allclose(m.fate_probs_.sum(axis=1), 1, atol=1e-12)
+        assert len(set(m.fate_sites_)) == number
+        assert np.all(m.fate_support_ >= 1)
+
+
+def test_several_roots_and_the_order_of_cells():
+    rng = np.random.default_rng(12)
+    z, t, arm = _path("fork", 700, rng)
+    x = _bent(z, rng)
+    root = np.argsort(t)[:15]
+    a = Rheon(device="cpu").fit(x, root=root)
+    order = rng.permutation(len(x))
+    turn = np.linalg.qr(rng.standard_normal((20, 20)))[0]
+    b = Rheon(device="cpu").fit(7 * x[order] @ turn + 3, root=np.argsort(order)[root])
+    assert a.n_fates_ == b.n_fates_ == 2
+    p, q = a.fate_probs_[order], b.fate_probs_
+    assert min(np.max(abs(p - q)), np.max(abs(p - q[:, ::-1]))) < 1e-9
+    assert set(order[b.fate_sites_]) == set(a.fate_sites_)

@@ -5,20 +5,21 @@
 
 Rheon is a zero-tuning-knob single-cell trajectory, fate, and Hodge velocity library. It certifies whether a cell manifold contains genuine ordered progression or closed cycles before fitting pseudotime, terminal fates, branchpoints, circulating velocity, and switch-gene statistics.
 
-When data are structureless or driven only by sequencing-depth variation, Rheon abstains instead of fabricating paths. Outputs are invariant to row order, column order, rotations, uniform scaling, and random seeds (except that an unoriented loop's velocity and growth sign may reflect under a mirror image).
+On standard structureless inputs, single-type Poisson depth nulls, and round-noise clusters, Rheon abstains instead of fabricating paths (uneven cluster noise and multi-type varying-depth mixtures remain open limitations below).
 
-![Rheon v0.11.0 master benchmark plate](docs/figures/fig0_v0110_open38_benchmark.png)
+Outputs are invariant to row order, column order, rotations, uniform scaling, and random seeds (an unoriented loop's velocity and growth sign may reflect under a mirror image).
 
-## What is new in v0.11.0
+![Rheon v0.12.0 master benchmark plate](docs/figures/fig0_v0120_open38_benchmark.png)
 
-- **Exact GPU and CPU acceleration:** GPU-resident cuSPARSE/Krylov operators, Triton FP64 shortlist kernels, and parallel CPU BLAS deliver 1.6-8.0x GPU fit speedups (200k L4: 1004 to 126 s) and 2.5-6.2x 4-thread CPU fit speedups (89.7k *C. elegans*: 1092 to 176 s) with identical open-38 accuracy.
-- **Sub-second warm GPU `transform()`:** Fused forward-and-reverse conformal screening runs in 196-607 ms from the second batch onward (32.4-63.6x faster; first batch 424 ms at 10k, 1.51 s at 50k for 10,000 queries, 11.19 s at 200k for 1,000 queries, 8.6-29.8x faster), matching CPU `p_id` bit-for-bit (`max diff = 0.0`).
-- **Factored `Velocity` above 64 MiB:** Above 64 MiB (`n * d * 8`), `model.velocity_` returns a sliceable factored `Velocity` (unless multi-component stacked rank `>= d`; a single component always stays factored even when rank `== d`; `.toarray()`, `np.asarray()` raises `TypeError`). A 1M x 36,601 storage test (not a full fit) uses 132.7 MB (393 MiB VmHWM) vs 292.8 GB dense; `embed_anndata()` saves `rheon_velocity_left`/`right`.
-- **Closed-cycle Hodge velocity & separate loop flag:** Restores circulating velocity on loops (0.9553 align, 100% same-way, non-zero regular-loop speed) and separates `circulation_identifiable_` (loop) from `orientation_identifiable_` (clock).
-- **Exit branches & converging outlines:** On 100-300 cell exit branches with velocity, certifies 12/12 tip fates and 0/12 backwards (0/96 backwards-certified on 15-100 cell branches), keeps 0/24 equal and 0/96 unequal false circulation, and matches v0.10.0 on 60/60 merging diamond+tail (0/60 reversed, 40/60 exact tip).
-- **Velocity-noise reduction:** Unit-direction spatial-block testing reduces expression-shaped velocity noise (k=15/30/60: 41/44/53 to 6/7/19 of 120) while accepting 16/16 uneven 7:1 and 12/16 55:1 loops and matching slowing n=60 arcs (16/18).
-- **Velocity power & blending tradeoffs:** Small n=60/120 arc+Y power shifts 49->45 and 55->53 of 72, gradient certification shifts 14->8 of 24 equal and 65->41 of 96 unequal routes (reversed 15->24 uncertified), and exit-branch tail cosine without input velocity shifts 0.8434->0.7814 (worst -0.18, 40/40 end states kept), and rooted exit-branch + prior shifts 0.90->0.85 (0.94->0.89 projected).
-- **Heteroscedasticity-robust switch genes:** New `driver_table()` (`DataFrame` or `dict`) cuts unequal-variance FPR at 5% from 36.04% (same-gene F-test, 100% power) to 3.71% (100% power, 0.0 drift). Tradeoff: under strong `sd = 0.2 + 3 P^2`, HC3 `score_switch_genes()` cuts FPR 23.4% to 4.0% with power 95.3% to 74.9% (matched-5%-FPR: 82.9% to 78.0%).
+## What is new in v0.12.0
+
+- **Exact all-cell million-cell GPU scaling:** A `4 log2(n)` mesh, exact CuPy CUDA search, Hutch++ carried modes, single-copy reversible transfers, and paged device spectra run exact all-cell 1,000,000 x 50 H100 fits under 2.5 minutes (70.99 s helix, 3.89 GB VRAM, 5.97 GiB host, Spearman 0.9992; pre-v0.10 landmark approximations ran in seconds) and cut 200k L4 fits 125.8 to 24.0 s (5.23x).
+- **Round-noise five-cluster false calls eliminated:** A scale-invariant walk certification law and conditional center solver cut five-cluster false calls on round (isotropic) noise from 17/101 to 0/101 (wider 3/5/8-cluster grid: 66/320 to 0/320) while keeping 0/353 depth and 0/128 standard nulls. Uneven per-axis noise (94/480 to 73/480) and Poisson multi-type depth mixtures remain open limitations below.
+- **Real-data `root_distance_` and *C. elegans* `pseudotime_` gains:** Open-38 `root_distance_` rises 0.7392 to 0.7771 (+0.019 on the 37 datasets finite in v0.11.0; macrophage moved from uncomputed to 0.750). On 20 real developmental datasets used during design (2 overlapping open-38), 3-root Spearman rises 0.4596 to 0.5380 (distance corr 0.2537 to 0.3609).
+- ***C. elegans* 89.7k `pseudotime_` and GPU/CPU speedup:** Rooted `pseudotime_` Spearman jumps 0.7463 to 0.7838 (73.3 to 25.0 s on L4, VRAM 3.55 to 0.74 GB; CPU 192.9 to 127.8 s), while `root_distance_` shifts 0.7736 to 0.7572.
+- **Exact excess-mass terminal fates & neighborhood-averaged `velocity_`:** Exact fate counts on 30 unseen multi-topology trajectories rise 23/30 to 30/30 (`PYTHONHASHSEED=0`; 150/180 to 179/180 across 6 hash seeds; 1-to-1 AUROC 0.9913). Tract averaging lifts noisy-tree `velocity_` cosine from 0.4432 to 0.7514 (1,200 cells) and 0.4240 to 0.6982 (4,000 cells).
+- **Transparent open-38 tradeoffs:** Open-38 `pseudotime_` shifts 0.6961 to 0.6645, incumbent misses move 8 to 10, abstentions move 5 to 6 (2 new: `dyntoy_bifurc_1` and `cellbench_sc1`; 1 recovered), and paired 16-dataset fate AUROC drops 0.8533 to 0.8032.
+- **PC-count & CPU transform notes:** Count forks/trees called across 20/30/50 PCs drop 324 to 248 of 360 (111/109/104 to 96/68/84 of 120; consistent 112 to 54 of 120); 4-thread CPU `transform()` is about the same (warm 2-5% faster; 10k first call +4% within spread, 50k first call 8% faster).
 
 ## Installation
 
@@ -26,11 +27,12 @@ When data are structureless or driven only by sequencing-depth variation, Rheon 
 pip install rheon-sc
 ```
 
-Optional extras for AnnData, plotting, or GPU acceleration:
+Optional extras for AnnData or GPU acceleration (`[gpu]` targets CUDA 12 via `torch>=2.1,<2.11` plus `cupy-cuda12x` on Linux, providing all nine `.cu` CUDA kernels; use `[cuda12]` for explicit CUDA 12 CuPy + PyTorch):
 
 ```bash
 pip install "rheon-sc[anndata]"
 pip install "rheon-sc[gpu]"
+pip install "rheon-sc[cuda12]"
 ```
 
 ## Quickstart
@@ -71,134 +73,162 @@ print(list(adata.obs.columns), list(adata.obsm.keys()))
 
 ## Benchmarks
 
-### Open 38-dataset trajectory suite
+### Open 38-dataset & 20 design-set developmental suites
 
-All 38 per-dataset metrics in v0.11.0 are identical to v0.10.0 (0/190 differences across 38 datasets x 5 metrics to the 4 decimals stored by the evaluator) while running 1.83x faster on L4 GPU.
+All v0.11.0 and v0.12.0 numbers below were measured side by side in the same serverless GPU container image. On open-38, `root_distance_` Spearman rises +0.0379 across all 38 datasets (+0.019 on the 37 datasets finite in v0.11.0; macrophage moved from uncomputed to 0.750) while running 1.25x faster on L4.
 
-| Metric | v0.10.0 | v0.11.0 |
+On 20 real developmental datasets used during design (2 overlapping with open-38), 3-root mean `root_distance_` Spearman rises +0.078 (95% CI -0.014 to +0.205; earliest 0.35->0.34, central 0.54->0.65, random 0.48->0.62) and distance correlation rises +0.107.
+
+| Metric | v0.11.0 | v0.12.0 |
 |---|---:|---:|
-| Rooted Spearman (n=38) | 0.6961 | 0.6961 |
-| Distance correlation (n=34) | 0.5344 | 0.5344 |
-| Unrooted abs Spearman (n=38) | 0.6224 | 0.6224 |
-| Terminal fate AUROC (n=25) | 0.8177 | 0.8177 |
-| Shared root distance Spearman (n=37) | 0.7592 | 0.7592 |
-| C. elegans 89.7k Spearman | 0.7463 | 0.7463 |
-| C. elegans 89.7k fate AUROC | 0.9066 | 0.9066 |
-| Open-38 abstained datasets (of 38) | 5 | 5 |
-| Open-38 total wall time on L4 (s) | 791.72 | 433.50 |
+| Open-38 root distance Spearman (n=38) | 0.7392 | 0.7771 |
+| Open-38 shared root distance Spearman (n=37) | 0.7592 | 0.7779 |
+| Open-38 rooted pseudotime Spearman (n=38) | 0.6961 | 0.6645 |
+| Open-38 distance correlation (n=34) | 0.5344 | 0.5114 |
+| Open-38 unrooted abs Spearman (n=38) | 0.6224 | 0.5969 |
+| Open-38 incumbent misses (of 38) | 8 | 10 |
+| Open-38 terminal fate AUROC (n=25 / 17) | 0.8177 | 0.8111 |
+| Open-38 paired terminal fate AUROC (n=16) | 0.8533 | 0.8032 |
+| Open-38 branch-label 1-to-1 fate AUROC (n=36) | 0.6723 | 0.6060 |
+| Open-38 abstained datasets (of 38) | 5 | 6 |
+| Open-38 total wall time on L4 (s) | 429.13 | 342.03 |
+| Design-set 20 real trajectories 3-root Spearman | 0.4596 | 0.5380 |
+| Design-set 20 real trajectories 3-root distance corr | 0.2537 | 0.3609 |
+| C. elegans 89.7k pseudotime Spearman | 0.7463 | 0.7838 |
+| C. elegans 89.7k root distance Spearman | 0.7736 | 0.7572 |
+| C. elegans 89.7k fate AUROC | 0.9066 | 0.8938 |
+| Unseen multi-topology exact fate count (of 30) | 23 | 30 |
+| Unseen multi-topology 1-to-1 fate AUROC (n=24) | 0.9911 | 0.9913 |
+| Noisy 1,200-cell tree velocity cosine | 0.4432 | 0.7514 |
+| Noisy 4,000-cell tree velocity cosine | 0.4240 | 0.6982 |
 
-Paired head-to-head comparisons on each incumbent's exact shared open subset (where Rheon v0.11.0 matches v0.10.0 identically on every dataset):
+Paired head-to-head comparisons of Rheon v0.12.0 on each incumbent's exact shared open-38 subset (win/tie/loss tolerance `tie_tol = 0.02`):
 
-| Paired Comparison | Shared n | Rheon v0.11.0 | Incumbent | Delta | W / T / L |
+| Paired Comparison (v0.12.0) | Shared n | Rheon v0.12.0 | Incumbent | Delta | W / T / L |
 |---|---:|---:|---:|---:|---:|
-| Rooted Spearman vs Scanpy DPT | 38 | 0.6961 | 0.6149 | +0.0812 | 22/10/6 |
-| Rooted Spearman vs Slingshot | 37 | 0.6947 | 0.6205 | +0.0743 | 20/11/6 |
-| Rooted Spearman vs Palantir | 36 | 0.6899 | 0.6329 | +0.0570 | 21/11/4 |
-| Distance correlation vs Scanpy DPT | 34 | 0.5344 | 0.4602 | +0.0742 | 21/5/8 |
-| Distance correlation vs Slingshot | 34 | 0.5344 | 0.4947 | +0.0397 | 22/3/9 |
-| Distance correlation vs Palantir | 33 | 0.5286 | 0.5092 | +0.0195 | 19/7/7 |
-| Fate AUROC vs CellRank 2 | 16 | 0.8360 | 0.8342 | +0.0018 | 5/5/6 |
-| Fate AUROC vs Slingshot | 21 | 0.8155 | 0.7704 | +0.0451 | 11/6/4 |
-| Fate AUROC vs Palantir | 5 | 0.8225 | 0.7489 | +0.0736 | 3/1/1 |
+| Root distance Spearman vs Scanpy DPT | 38 | 0.7772 | 0.6149 | +0.1623 | 24/12/2 |
+| Root distance Spearman vs Slingshot | 37 | 0.7777 | 0.6205 | +0.1572 | 21/12/4 |
+| Root distance Spearman vs Palantir | 36 | 0.7756 | 0.6329 | +0.1427 | 19/14/3 |
+| Pseudotime Spearman vs Scanpy DPT | 38 | 0.6645 | 0.6149 | +0.0496 | 24/7/7 |
+| Pseudotime Spearman vs Slingshot | 37 | 0.6613 | 0.6205 | +0.0408 | 20/9/8 |
+| Pseudotime Spearman vs Palantir | 36 | 0.6555 | 0.6329 | +0.0226 | 20/10/6 |
+| Distance correlation vs Scanpy DPT | 34 | 0.5114 | 0.4602 | +0.0512 | 22/3/9 |
+| Distance correlation vs Slingshot | 34 | 0.5114 | 0.4947 | +0.0167 | 22/3/9 |
+| Distance correlation vs Palantir | 33 | 0.5049 | 0.5092 | -0.0043 | 20/4/9 |
+| Fate AUROC vs CellRank 2 | 13 | 0.7976 | 0.8270 | -0.0294 | 3/3/7 |
+| Fate AUROC vs Slingshot | 16 | 0.8059 | 0.7868 | +0.0191 | 7/6/3 |
+| Fate AUROC vs Palantir | 5 | 0.8252 | 0.7489 | +0.0763 | 2/2/1 |
 
-### Exact GPU and CPU scaling (paired in the same container image)
+### Exact GPU, CPU & million-cell scaling (zero subsampling)
 
-Timings compare v0.10.0 and v0.11.0 in fresh OS subprocesses inside the same container image on NVIDIA L4 and 4 CPU threads (`OMP_NUM_THREADS=4`). Rows at 10k (GPU & CPU) and 50k GPU report mean ± sample SD across 3 repeats; 50k CPU, 200k GPU, and 89.7k *C. elegans* are single runs (spread unknown).
+Paired L4 GPU and 4-thread CPU timings run in fresh OS subprocesses inside the same container image (mean +/- SD across 3 repeats at 10k and 50k GPU; single runs at 50k CPU, 89.7k, 200k, and 1M H100). CPU vs L4 GPU parity on v0.12.0 is exact (`pseudotime_` max diff 0.0, `p_id` max diff 0.0, `velocity_` max diff 1.65e-15).
 
-| Workload | v0.10.0 | v0.11.0 | Speedup |
+| Workload | v0.11.0 | v0.12.0 | Speedup |
 |---|---:|---:|---:|
-| L4 GPU 10k fit (s, 3 repeats) | 10.93 ± 1.09 | 7.02 ± 1.71 | 1.56x |
-| L4 GPU 10k transform 10k cold (ms, 3 repeats) | 10477.9 ± 58.0 | 424.0 ± 211.8 | 24.7x |
-| L4 GPU 10k transform 10k warm (ms, 3 repeats) | 10224.8 ± 276.6 | 196.4 ± 2.6 | 52.1x |
-| L4 GPU 50k fit (s, 3 repeats) | 68.12 ± 3.45 | 19.08 ± 0.47 | 3.57x |
-| L4 GPU 50k transform 10k cold (ms, 3 repeats) | 44964.7 ± 892.7 | 1509.5 ± 36.7 | 29.8x |
-| L4 GPU 50k transform 10k warm (ms, 3 repeats) | 38629.1 ± 827.0 | 607.3 ± 33.7 | 63.6x |
-| L4 GPU 200k fit (s, single run) | 1004.07 | 125.70 | 7.99x |
-| L4 GPU 200k transform 1k cold (ms, single run) | 96666.6 | 11190.9 | 8.64x |
-| L4 GPU 200k transform 1k warm (ms, single run) | 19822.4 | 612.7 | 32.4x |
-| L4 GPU C. elegans 89.7k fit (s, single run) | 192.29 | 72.06 | 2.67x |
-| CPU 4-thread 10k fit (s, 3 repeats) | 13.16 ± 0.20 | 5.35 ± 0.59 | 2.46x |
-| CPU 4-thread 50k fit (s, single run) | 255.20 | 43.74 | 5.83x |
-| CPU 4-thread C. elegans 89.7k fit (s, single run) | 1092.15 | 175.90 | 6.21x |
+| L4 GPU 10k fit (s, 3 repeats) | 7.78 ± 1.94 | 4.95 ± 3.32 | 1.57x |
+| L4 GPU 10k transform 10k warm (ms, 3 repeats) | 208.0 ± 12.4 | 128.8 ± 4.0 | 1.61x |
+| L4 GPU 50k fit (s, 3 repeats) | 20.15 ± 1.41 | 7.59 ± 1.48 | 2.65x |
+| L4 GPU 50k transform 10k warm (ms, 3 repeats) | 627.0 ± 3.5 | 297.2 ± 11.7 | 2.11x |
+| L4 GPU 200k helix fit (s, single run) | 125.78 | 24.04 | 5.23x |
+| L4 GPU 200k helix transform 1k warm (ms, single run) | 572.6 | 416.9 | 1.37x |
+| L4 GPU 200k fork fit (s, single run) | 175.49 | 58.43 | 3.00x |
+| L4 GPU 200k Gaussian null fit (s, single run) | 101.67 | 12.36 | 8.23x |
+| L4 GPU C. elegans 89.7k fit (s, single run) | 73.34 | 25.04 | 2.93x |
+| CPU 4-thread 10k fit (s, 3 repeats) | 5.54 ± 0.69 | 4.09 ± 0.12 | 1.35x |
+| CPU 4-thread 50k fit (s, single run) | 52.22 | 27.13 | 1.92x |
+| CPU 4-thread C. elegans 89.7k fit (s, single run) | 192.86 | 127.75 | 1.51x |
 
-Host peak RAM (`VmHWM`) changes by -14% to +19% across these workloads (+192 to +1,064 MiB on 10k-89.7k fits; -1.49 GiB on 200k L4 fit, from 11.02 to 9.53 GiB). Peak L4 VRAM reaches 1.99 GB on 89.7k *C. elegans* (1,895.3 MiB / 1.99 GB across open-38) and 6.50 GB at 200k.
+Exact all-cell 1,000,000 x 50 fits on a single NVIDIA H100 complete under 2.5 minutes with zero subsampling (v0.11.0 timed out at 450 s on an independent 1M benchmark using a different path and container; pre-v0.10 landmark approximations ran 1M in seconds):
+
+| Million-Cell Exact H100 Workload (1,000,000 x 50) | Fit (s) | Warm 1k Query (ms) | Host VmHWM (GiB) | Peak VRAM (GB) | Result |
+|---|---:|---:|---:|---:|---|
+| 1M release helix | 70.99 | 1447.6 | 5.97 | 3.89 | Spearman 0.9992, 1 fate |
+| 1M noisy fork | 141.72 | 1628.4 | 5.74 | 5.62 | Spearman 0.9448, 2 fates |
+| 1M pure Gaussian null | 34.70 | n/a | 3.68 | 3.92 | Abstained (0 false calls) |
+
+Host peak RAM (`VmHWM`) drops sharply on large fits: 200k L4 helix drops 10.71 to 5.84 GiB, and 200k L4 fork drops 11.94 to 2.13 GiB (VRAM 9.92 to 1.07 GB; v0.11.0 200k VRAM varies 6.4-9.9 GB across runs, a 5.9-9.2x saving).
+
+On 89.7k *C. elegans*, L4 host RAM drops 7.98 to 5.80 GiB (VRAM 3.55 to 0.74 GB) and CPU host RAM drops 6.57 to 4.83 GiB.
 
 ### Closed-cycle Hodge velocity, velocity-prior power & heteroscedastic switch genes
 
-| Capability Check | v0.10.0 | v0.11.0 |
+All v0.11.0 Hodge circulation, velocity-prior, and HC3 switch-gene invariants are preserved, with tract-averaged `velocity_` lifting alignment on closed rings, exit branches, and non-uniform density loops:
+
+| Capability Check | v0.11.0 | v0.12.0 |
 |---|---:|---:|
-| Closed ring abs alignment (10 seeds) | 0.0101 | 0.9553 |
-| Closed ring same-way cell share | 0.5020 | 1.0000 |
-| Unrooted closed ring end states (10 seeds) | 2.0 | 2.0 |
-| Exact regular loop tangent cosine | 0.0000 | 1.0000 |
-| Circulating prior min weight (6 runs) | 0.0000 | 1.0000 |
-| Circulating prior signed alignment | 0.0000 | 0.9574 |
+| Closed ring abs alignment (10 seeds) | 0.9553 | 0.9920 |
+| Closed ring same-way cell share | 1.0000 | 1.0000 |
 | Ring with exit branch end state, no prior (of 40) | 40 | 40 |
-| Ring with exit branch tail cosine, no prior | 0.8434 | 0.7814 |
+| Ring with exit branch tail cosine, no prior | 0.7814 | 0.8957 |
 | Ring + exit + prior end state at tip (of 12) | 12 | 12 |
-| Ring + exit + prior backwards pseudotime (of 12) | 5 | 0 |
-| Ring + exit + prior mean branch cosine | 0.1437 | 0.8077 |
-| Rooted ring + exit + prior branch cosine (9 runs) | 0.8964 | 0.8466 |
-| Uneven 7:1 loop true velocity accepted (of 16) | 0 | 16 |
-| Uneven 55:1 loop true velocity accepted (of 16) | 0 | 12 |
-| Small n=60 arc and Y velocity accepted (of 72) | 49 | 45 |
-| Slowing n=60 arc velocity accepted (of 18) | 16 | 16 |
-| Small n=120 arc and Y velocity accepted (of 72) | 55 | 53 |
+| Ring + exit + prior backwards pseudotime (of 12) | 0 | 0 |
+| Ring + exit + prior mean branch cosine | 0.8077 | 0.9058 |
+| Rooted ring + exit + prior branch cosine (9 runs) | 0.8466 | 0.9253 |
+| Uneven 7:1 / 55:1 loop velocity accepted (of 16) | 16 / 12 | 16 / 12 |
 | Converging closed-outline circulating velocity (of 24) | 0 | 0 |
-| Converging closed-outline gradient certified (of 24) | 14 | 8 |
-| Merging diamond + tail certified (of 60) | 60 | 60 |
-| Merging diamond + tail reversed (of 60) | 0 | 0 |
-| Merging diamond + tail exact tip end state (of 60) | 40 | 40 |
+| Merging diamond + tail certified / reversed (of 60) | 60 / 0 | 60 / 0 |
+| Merging diamond + tail exact tip end state (of 60) | 40 | 32 |
 | Unequal 25/35% routes false circulation (of 96) | 0 | 0 |
-| Unequal 25/35% routes gradient certified (of 96) | 65 | 41 |
-| Unequal 25/35% routes reversed (of 96) | 15 | 24 |
-| Scattered circulating loop circulation flag (of 32) | 0 | 31 |
-| Small exit branch (15-100 cells) backwards & clock-identifiable (of 96) | 0 | 0 |
-| Small exit branch (15-100 cells) clock-identifiable (of 96) | 23 | 29 |
-| Small exit branch (15-100 cells) uncertified backwards (of 96) | 73 | 67 |
-| Small exit branch (15-100 cells) circulation-identifiable (of 96) | 0 | 94 |
-| Two-loop re-oriented growth sign errors (of 8) | not tested | 0 |
-| Expr-shaped vel noise k=15 FP (of 120) | 41 | 6 |
-| Expr-shaped vel noise k=30 FP (of 120) | 44 | 7 |
-| Expr-shaped vel noise k=60 FP (of 120) | 53 | 19 |
-| Per-fate switch-gene FPR at 5% | 0.0557 | 0.0537 |
-| Per-fate switch-gene power | 1.0000 | 1.0000 |
-| Strong unequal-var switch-gene FPR at 5% | 0.2344 | 0.0400 |
-| Strong unequal-var switch-gene power | 0.9531 | 0.7490 |
-| Strong unequal-var matched-5%-FPR power | 0.8291 | 0.7803 |
+| Unequal 25/35% routes reversed uncertified (of 96) | 24 | 25 |
+| Scattered circulating loop circulation flag (of 32) | 31 | 31 |
+| Small exit branch (15-100 cells) backwards & clock-id (of 96) | 0 | 0 |
+| Small exit branch (15-100 cells) uncertified backwards (of 96) | 67 | 67 |
+| Small exit branch uncertified backwards velocity (of 48) | 22 | 27 |
+| Density-gradient loop growth smoothed Spearman (48 loops) | 0.8229 | 0.8355 |
+| Density-gradient loop growth sign flips (of 48) | 1 | 0 |
+| Expr-shaped vel noise k=15 FP (of 120) | 6 | 6 |
+| Expr-shaped vel noise k=30 FP (of 120) | 7 | 7 |
+| Expr-shaped vel noise k=60 FP (of 120) | 19 | 19 |
+| Joint `driver_table()` unequal-var FPR / power | 0.0371 / 1.0000 | 0.0371 / 1.0000 |
+| Strong unequal-var switch-gene FPR / power | 0.0400 / 0.7490 | 0.0400 / 0.7490 |
 
-For joint switch-gene testing across fates, the new `driver_table()` attains 0.0371 FPR at nominal 5% (1.0000 power, 0.0 permutation drift) vs 0.3604 FPR (1.0000 power) for an ordinary equal-variance F-test on the same 1,024 genes.
+### Five-class nulls, uneven-noise stress & PC-count sensitivity
 
-Under stronger fate-dependent variance (`sd = 0.2 + 3 P^2`), `score_switch_genes()` FPR drops from 0.2344 to 0.0400, while power moves from 0.9531 to 0.7490 (matched-5%-FPR power 0.8291 to 0.7803).
+Standard 5-class nulls stay at 0/353 depth and 0/128 structureless/static/FACS/velocity-noise (including 0/12 published Zheng FACS mixtures and 0/1 million-cell H100 Gaussian), and round-noise five-cluster false calls drop 17/101 to 0/101 (wider grid 66/320 to 0/320). Stress tests with uneven per-axis noise, Poisson multi-type depth mixtures, and varying PC counts are shown alongside:
 
-### Five-class null & invariance checks
-
-All standard 5-class nulls stay at 0/353 depth and 0/128 structureless/static/vel-noise, with tight/4-SD five-cluster false calls unchanged from v0.10.0 (9/20 at 4 SD, 7/20 at 3.0-6.3 SD, 0/40 at 6-8 SD).
-
-| Null or Invariance Check | v0.10.0 | v0.11.0 |
+| Null, Stress, or Invariance Check | v0.11.0 | v0.12.0 |
 |---|---:|---:|
 | Depth-preserving Poisson (n=15) | 0 | 0 |
 | Counts depth null suite (n=288) | 0 | 0 |
-| Row/column shuffle max diff (5 datasets) | 0.0 | 0.0 |
+| Total depth null suite (n=353) | 0 | 0 |
+| Row/column shuffle max diff (5 datasets) | 0.0000 | 0.0000 |
 | Row-reverse root distance mismatches (n=38) | 0 | 0 |
 | Real 20 datasets x 5 seeds flip share | 0.0 | 0.0 |
 | Jurkat role-swap asymmetry (1,000/half) | 0.0110 | 0.0110 |
 | Standard structureless, static, FACS, vel noise (n=128) | 0 | 0 |
-| Five-cluster 12D at 4 SD (n=20) | 9 | 9 |
-| Five-cluster 12D at 5 SD (n=20) | 1 | 1 |
-| Five-cluster 12D at 6 SD (n=20) | 0 | 0 |
-| Five-cluster 12D at 8 SD (n=20) | 0 | 0 |
-| Five-cluster tight 3.0-6.3 SD fresh seeds (n=20) | 7 | 7 |
+| Five-cluster round noise 12D at 4 SD (n=20) | 9 | 0 |
+| Five-cluster round noise 12D at 5 SD (n=20) | 1 | 0 |
+| Five-cluster round noise 12D at 6 SD (n=20) | 0 | 0 |
+| Five-cluster round noise 12D at 8 SD (n=20) | 0 | 0 |
+| Five-cluster round noise tight 3.0-6.3 SD (n=20) | 7 | 0 |
+| Wider 3/5/8-cluster grid, round noise (n=320) | 66 | 0 |
+| Wider 3/5/8-cluster grid, uneven noise (n=480) | 94 | 73 |
+| Five-cluster uneven +/-20% noise 12D 5 SD (n=20) | 4 | 3 |
+| Five-cluster uneven +/-20% noise 30D 5 SD (n=20) | 10 | 10 |
+| Five-cluster uneven +/-20% noise tight 20D (n=20) | 7 | 7 |
+| Poisson static cell types 5x100, counts= passed (n=20) | 16 | 11 |
+| Poisson static cell types 8x60, counts= passed (n=20) | 16 | 18 |
+| Poisson static cell types 5x300, counts= passed (n=20) | 8 | 10 |
+| Poisson single static cell type control (n=40) | 0 | 0 |
+| Poisson multi-type constant-depth control (n=40) | 3 | 2 |
+| Count forks/trees called at 20 PCs (of 120) | 111 | 96 |
+| Count forks/trees called at 30 PCs (of 120) | 109 | 68 |
+| Count forks/trees called at 50 PCs (of 120) | 104 | 84 |
+| Count forks/trees verdict differs across 20/30/50 PCs (of 120) | 8 | 66 |
+| Synthetic binary/log/noisy depth-nuisance grid (n=576) | 73 | 73 |
 
-Five-cluster counts differ from the v0.10.0 README (3 to 9/20 at 4 SD using 12D and new seeds; 11 to 7/20 on tight clusters using fresh seeds 100-119), with identical counts in v0.10.0 and v0.11.0. The 2,952-set unseen stress suite (85/1,032 on v0.10.0) was not rerun for v0.11.0 because trajectory certification math is unchanged.
+Note on seed invariance: `random_state` fixes the public RNG while `walk.probes` uses fixed internal seed 0 in normal `fit()` calls; varying `walk.probes` random draws directly across 27 simulated datasets x 6 seeds (162 refits on exact v0.12.0) produced 0/162 verdict, fate-count, or pseudotime flips (max evidence drift 0.19 bits).
 
 ## Limitations & design notes
 
-- **No dataset-specific tuning knobs, not strictly constant-free:** 23 audited sensitive fixed constants remain from v0.10.0; new implementation constants in v0.11.0 and six rewrite modules have not been individually swept yet.
-- **Overlapping discrete mixtures:** Tight five-cluster mixtures at 3-4 SD still trigger false trajectory calls (9/20 at 4 SD, 7/20 on tight 3.0-6.3 SD clusters, 0/40 at 6-8 SD).
-- **Loop velocity coverage & short closed-outline routes:** Circulation certification (`circulation_identifiable_`) requires usable velocity across most of the loop (large pure-noise arcs lose certification), and unequal closed-outline routes lose gradient certificates more often under spatial-block testing (65->41 of 96 at 25-35% routes, declining further on shorter routes).
-- **Small unrooted exit branches (15-100 cells):** Unrooted branch pseudotime still runs backwards without certification in 67/96 runs (73/96 in v0.10.0; 23->29 certified forward; 0/96 backwards-certified). Check `orientation_identifiable_` or supply a `root` before relying on unrooted branch order.
-- **Pure-loop end states & chiral reflection:** An unrooted pure loop reports 2 arbitrary-cut end states (10/10 seeds in both versions) and a pure loop with a certified circulating velocity typically still reports 2 arbitrary-cut end states (1 on a perfectly regular loop); on unoriented loops, `velocity_` and `growth_rate_` sign may reflect under a mirror image.
+- **Uneven cluster noise & multi-type varying-depth mixtures:** The 0/101 (and 0/320) gain holds for round noise; uneven per-axis noise (73/480) and Poisson static multi-type depth mixtures (10-20/20 with `counts=` passed: 10-18/20 on release seeds, up to 20/20 on alternate seeds) still trigger false calls.
+- **Public blood PBMC mixtures (development build, same evidence law):** On 216 public human PBMC runs, 77% ordered over half their cells (vs 95% in v0.9.6), and 28% (16/58) of typed runs spanned multiple lineages.
+- **Sensitivity to number of input PCs:** Count forks/trees called across 20/30/50 PCs drop 324 to 248 of 360 (111/109/104 to 96/68/84 of 120; consistent across all three PCs: 112 to 54 of 120).
+- **Fewer-PC behavior (development build, same evidence law):** On an earlier build sharing this evidence law, open-37 rooted Spearman varied 0.559-0.661 across 10-50 PCs, and depth-only nulls fired 3, 2, 1, 2 of 18 at 10, 15, 20, 40 PCs (0/18 with all PCs).
+- **CuPy CUDA kernel limits:** The fast CuPy contact-search kernels require `k <= 1024` (up to 1,048,576 cells at default tract size) and `d <= 128` columns; inputs above either limit fall back cleanly to chunked PyTorch CUDA search (if installed) or multi-threaded CPU BLAS.
+- **Zero tuning knobs, not strictly constant-free:** An 83-row 0.5x/2x sweep on v0.12.0's core finds 42 sensitive fixed constants (9 affect a null/design/tree metric, 33 shift only an official boundary dataset by >= 0.002; 41 flat), plus 2 legacy sensitive constants in `drivers.py`/`counts_null.py` (44 audited sensitive constants total; `online.py`, `orientation.py`, and `variance.py` have not been individually swept yet).
+- **Small unrooted exit branches:** On 15-100 cell exit branches without a root, uncertified pseudotime runs backwards in 67/96 runs and uncertified velocity in 27/48 runs (0 certified backwards); check `orientation_identifiable_` or supply `root`.
+- **Loop coverage & short closed-outline routes:** Circulation certification requires usable velocity across most of the loop; very short return routes (<5% of a closed outline) can still look like circulation, and unoriented loop signs may reflect under a mirror image.
 
 ## License & citation
 

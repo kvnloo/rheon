@@ -1,0 +1,133 @@
+"""Two distance ranks against all query-reference pairs."""
+import numpy as np
+import pytest
+from scipy.spatial.distance import cdist
+
+from rheon.graph import nearest
+
+
+def _reference(x, query, k, s):
+    d2 = cdist(x if query is None else query, x, "sqeuclidean")
+    if query is None:
+        np.fill_diagonal(d2, np.inf)
+    order = np.argsort(d2, axis=1, kind="stable")
+    sorted_d2 = np.take_along_axis(d2, order, axis=1)
+    return order[:, :k], sorted_d2[:, :k], sorted_d2[:, s - 1]
+
+
+@pytest.mark.parametrize("query, rank", [(True, 101), (False, 7), (True, 557)])
+def test_distant_rank_preserves_query_order_and_neighbor_count(query, rank):
+    x = np.random.default_rng(812).normal(size=(557, 13))
+    y = x[::-3] if query else None
+    j, d, r = nearest(x, 21, query=y, radius_at=rank)
+    i0, d0, r0 = _reference(x, y, 21, rank)
+    np.testing.assert_array_equal(j, i0)
+    np.testing.assert_allclose(d, d0, atol=0., rtol=20 * np.finfo(float).eps)
+    np.testing.assert_allclose(r, r0, atol=0., rtol=20 * np.finfo(float).eps)
+
+
+def test_invalid_radius_rank():
+    x = np.zeros((131, 2))
+    for s in (0, -1, len(x)):
+        with pytest.raises(ValueError, match="rank"):
+            nearest(x, 2, radius_at=s)
+    with pytest.raises(TypeError):
+        nearest(x, 2, radius_at=2.5)
+
+
+def test_safe_domain_exit():
+    from rheon._contacts import accelerated
+
+    x = np.zeros((257, 3))
+    assert accelerated(x, x, 20, 1025, True) is None
+    with pytest.raises(ValueError):
+        accelerated(x, x[:, :-1], 20, 24, False)
+    wide = np.ones((167, 129))
+    query = wide[:3]
+    actual = nearest(wide, 5, query, radius_at=7, device="cuda")
+    for a, b in zip(actual, _reference(wide, query, 5, 7), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+def _require_cuda():
+    cp = pytest.importorskip("cupy")
+    if cp.cuda.runtime.is_hip or not cp.is_available():
+        pytest.skip("CUDA not present")
+    if int(cp.cuda.Device().compute_capability) < 80:
+        pytest.skip("Signed-byte matrix instructions not present")
+
+
+@pytest.mark.parametrize("d, k, s", [(1, 20, 32), (13, 73, 448), (50, 81, 1000), (128, 20, 7)])
+def test_integer_screen(d, k, s):
+    _require_cuda()
+    from rheon._contacts import accelerated
+
+    rng = np.random.default_rng(221)
+    x = rng.normal(size=(1117, d))
+    x[::3] = x[0]
+    x[1] = np.nextafter(x[2], 0)
+    shifted = x + 2. ** 38
+    small = np.ldexp(x, -321)
+    for ref, y in [(x, None), (x, x), (x, x[::-2]), (shifted, shifted[::7]),
+                   (x[::-1, ::-1], None), (small, small[::3])]:
+        candidate = accelerated(ref, ref if y is None else y, k, s, y is None)
+        assert candidate is not None
+        for a, b in zip(candidate, _reference(ref, y, k, s), strict=True):
+            np.testing.assert_array_equal(a, b)
+
+
+def test_exact_overflow_and_plain_result(monkeypatch):
+    _require_cuda()
+    from rheon import _contacts
+
+    # Every pair survives both proofs. The workspace cannot hold all
+    # candidates for the requested rows, so the search has to subdivide.
+    monkeypatch.setattr(_contacts, "BLOCK_BYTES", 1 << 16)
+    x = np.zeros((533, 3))
+    expected = _reference(x, None, 21, 147)
+    for call in [nearest(x, 21, radius_at=147, device="cuda"),
+                 nearest(x, 21, device="cuda")]:
+        for a, b in zip(call, expected[:len(call)], strict=True):
+            np.testing.assert_array_equal(a, b)
+    extreme = np.ldexp(np.arange(533).reshape(-1, 1).astype(float), -500)
+    assert _contacts.accelerated(extreme, extreme, 21, 147, True) is None
+
+
+def test_private_pool_emptied(monkeypatch):
+    _require_cuda()
+    import cupy as cp
+
+    pool = cp.cuda.MemoryPool()
+    monkeypatch.setattr(cp.cuda, "MemoryPool", lambda: pool)
+    x = np.random.default_rng(714).normal(size=(397, 3))
+    for _ in range(2):
+        nearest(x, 21, radius_at=71, device="cuda")
+        assert pool.used_bytes() == pool.total_bytes() == 0
+
+
+def test_gpu_fallback_high_dim_and_large_k_avoids_single_threaded_direct(monkeypatch):
+    import rheon._contacts as contacts_mod
+    from rheon.graph import nearest
+
+    def _forbid_direct(*args, **kwargs):
+        raise AssertionError("nearest(device='cuda') must not fall back to single-threaded _contacts.direct")
+
+    monkeypatch.setattr(contacts_mod, "accelerated", lambda *a, **kw: None)
+    monkeypatch.setattr(contacts_mod, "direct", _forbid_direct)
+
+    rng = np.random.default_rng(7)
+    # 1. d = 256 (> 128 column limit of accelerated CUDA kernel)
+    X_hi = rng.normal(size=(64, 256))
+    i_cpu, d_cpu, r_cpu = nearest(X_hi, 8, device="cpu", radius_at=16)
+    i_gpu, d_gpu, r_gpu = nearest(X_hi, 8, device="cuda", radius_at=16)
+    np.testing.assert_array_equal(i_gpu, i_cpu)
+    np.testing.assert_allclose(d_gpu, d_cpu, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(r_gpu, r_cpu, atol=1e-12, rtol=1e-12)
+
+    # 2. k = 1025 (> 1024 neighbor limit of accelerated CUDA kernel), plus radius_at < k
+    X_big = rng.normal(size=(1040, 6))
+    i_c2, d_c2, r_c2 = nearest(X_big, 1025, device="cpu", radius_at=512)
+    i_g2, d_g2, r_g2 = nearest(X_big, 1025, device="cuda", radius_at=512)
+    np.testing.assert_array_equal(i_g2, i_c2)
+    np.testing.assert_allclose(d_g2, d_c2, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(r_g2, r_c2, atol=1e-12, rtol=1e-12)

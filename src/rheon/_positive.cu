@@ -1,0 +1,131 @@
+// The block owns 256 rows. A warp is divided into equal lanes per
+// column and rows are distributed among the lane groups. All sums
+// use a fixed binary tree within a warp and then increasing warp order.
+constexpr int Block = 256;
+constexpr int Warps = Block / 32;
+
+__device__ double within_warp(double x, int tile) {
+    for (int step = 16; step >= tile; step >>= 1)
+        x += __shfl_down_sync(0xffffffffu, x, step);
+    return x;
+}
+
+// First pass: column products p' A p. Second pass: add the search
+// direction, subtract its image and accumulate squared residuals.
+extern "C" __global__ void move(
+    const double *direction, const double *image, double *residual,
+    double *value, double *partial, const double *gain, const double *amplitude,
+    long long n, int m, int tile, int update, int logarithmic
+) {
+    int t = threadIdx.x, j = t % tile;
+    long long start = (long long)blockIdx.x * Block;
+    double sum = 0.;
+    if (j < m) {
+        double rate = update ? gain[j] : 0.;
+        double change = update && !logarithmic ? rate * amplitude[j] : rate;
+        for (long long i = start + t / tile; i < min(start + Block, n); i += Block / tile) {
+            long long a = i * m + j;
+            double p = direction[a], v = image[a];
+            if (update) {
+                double r = __fma_rn(-rate, v, residual[a]);
+                residual[a] = r;
+                value[a] = __fma_rn(change, p, value[a]);
+                sum = __fma_rn(r, r, sum);
+            } else {
+                sum = __fma_rn(p, v, sum);
+            }
+        }
+    }
+    sum = within_warp(sum, tile);
+    __shared__ double cache[Block];
+    if (t % 32 < tile) cache[t / 32 * tile + j] = sum;
+    __syncthreads();
+    if (t < m) {
+        sum = 0.;
+        for (int w = 0; w < Warps; ++w) sum += cache[w * tile + t];
+        partial[(long long)blockIdx.x * m + t] = sum;
+    }
+}
+
+extern "C" __global__ void reduce_columns(
+    const double *partial, double *out, long long blocks, int m, int norm
+) {
+    int t = threadIdx.x, j = blockIdx.x;
+    double sum = 0.;
+    for (long long b = t; b < blocks; b += Block) sum += partial[b * m + j];
+    sum = within_warp(sum, 1);
+    __shared__ double cache[Warps];
+    if (t % 32 == 0) cache[t / 32] = sum;
+    __syncthreads();
+    if (t == 0) {
+        sum = 0.;
+        for (int w = 0; w < Warps; ++w) sum += cache[w];
+        out[j] = norm ? sqrt(sum) : (sum > 0. && isfinite(sum) ? 1. / sum : 0.);
+    }
+}
+
+// For a column with unit residual norm, divide its iterate by the new
+// residual norm c. The search direction becomes r/c + c*p. For an
+// ordinary right side the iterate is kept in physical units instead.
+extern "C" __global__ void rescale(
+    double *direction, double *residual, double *value, double *result,
+    const double *gain, const double *length, const double *amplitude,
+    unsigned *active, long long n, int m, int tile, double tolerance,
+    int last, int logarithmic
+) {
+    int t = threadIdx.x, j = t % tile;
+    long long start = (long long)blockIdx.x * Block;
+    unsigned live = 0;
+    if (j < m) {
+        double c = length[j], scale = amplitude[j];
+        bool valid = gain[j] > 0. && isfinite(gain[j]) && isfinite(c) && isfinite(scale);
+        bool stop = !valid || c == 0. || (!logarithmic && scale * c <= tolerance);
+        for (long long i = start + t / tile; i < min(start + Block, n); i += Block / tile) {
+            long long a = i * m + j;
+            double x = value[a];
+            if (result[a] == -1. / 0.) {
+                bool done = stop || (logarithmic && (last || x > c / tolerance));
+                if (!done) live = 1;
+                if (done || last) {
+                    if (!valid) result[a] = 0. / 0.;
+                    else if (logarithmic) result[a] = x > 0. ? log(x) + scale : 0. / 0.;
+                    else result[a] = x;
+                } else if (logarithmic) {
+                    value[a] = x / c;
+                }
+            }
+            if (logarithmic && result[a] != -1. / 0.) value[a] = 0.;
+            if (stop) {
+                residual[a] = direction[a] = 0.;
+            } else {
+                double r = residual[a] / c;
+                residual[a] = r;
+                direction[a] = __fma_rn(direction[a], c, r);
+            }
+        }
+    }
+    __shared__ unsigned need[Block];
+    need[t] = live;
+    __syncthreads();
+    if (t < m) {
+        unsigned any = 0;
+        for (int a = t; a < Block; a += tile) any |= need[a];
+        if (any) atomicOr(active + t, 1u);
+    }
+}
+
+// Add the logarithms of successively smaller residual norms with
+// compensation. Their product need not be representable as a double.
+extern "C" __global__ void advance(double *scale, double *lost, const double *length,
+                                   int m, int logarithmic) {
+    int j = threadIdx.x;
+    if (j >= m || !(length[j] > 0.)) return;
+    if (logarithmic) {
+        double r = log(length[j]) - lost[j];
+        double x = scale[j] + r;
+        lost[j] = (x - scale[j]) - r;
+        scale[j] = x;
+    } else {
+        scale[j] *= length[j];
+    }
+}

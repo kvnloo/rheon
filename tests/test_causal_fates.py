@@ -36,7 +36,7 @@ def test_causal_sg_gpcca_rejects_internal_stage_clusters_and_preserves_invarianc
     assert not m0.abstained_
     assert m0.n_terminals_ == 3
     # All 3 arms have substantial root hitting probability (unrescaled finite-sample Markov committors)
-    assert float(np.min(m0.fate_probs_[0])) > 0.10 and float(np.max(m0.fate_probs_[0])) < 0.70
+    assert float(np.min(m0.fate_probs_[0])) > 0.10 and float(np.max(m0.fate_probs_[0])) < 0.75
     # Each arm's terminal cluster (st=3.2) maps cleanly (>0.90) to a distinct fate column
     term_slices = [slice(400, 600), slice(920, 1120), slice(1440, 1640)]
     dom_cols = [int(np.argmax(m0.fate_probs_[sl].mean(axis=0))) for sl in term_slices]

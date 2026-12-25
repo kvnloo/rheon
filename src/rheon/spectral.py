@@ -5,7 +5,7 @@ import numpy as np
 from scipy.linalg import eigh
 from scipy.sparse.csgraph import connected_components
 
-from .device import action
+from .device import Connected, DeviceCSR, action, upload
 from .geometry import EPS, blocks, squared_norm
 
 
@@ -69,15 +69,16 @@ def _blocks(h, count, stationary, members, solvers):
     return e, basis
 
 
-def _tall_qr(x):
+def _tall_qr(x, xp=np):
     """QR of a block of columns through its Gram matrix, which is much faster; by reflections if the columns are nearly dependent."""
     try:
-        r = np.linalg.cholesky(x.T @ x).T
+        gram = x.T @ x
+        r = np.linalg.cholesky(gram if xp is np else gram.get()).T
         if np.diag(r).min() > EPS**0.25 * np.diag(r).max():
-            return x @ np.linalg.inv(r), r
+            return x @ xp.asarray(np.linalg.inv(r)), xp.asarray(r)
     except np.linalg.LinAlgError:
         pass
-    return np.linalg.qr(x)
+    return xp.linalg.qr(x)
 
 
 def _tall_qr_cuda(x):
@@ -99,15 +100,27 @@ class _Krylov:
     """A growing orthonormal basis for the leading modes of one symmetric operator.
 
     A block of vectors is multiplied at once, which costs little more than a single product. A request for more modes goes on where the last one ended. The
-    basis never takes more memory than the operator: then it is contracted to its best approximations.
+    basis is restarted by contracting it to its best approximations. The restart size follows the operator storage and the number of modes requested.
     """
 
-    def __init__(self, h, stationary, device, width=8):
+    def __init__(self, h, stationary, device, width=8, product=None):
         self.stationary, self.n = stationary, h.shape[0]
         self.capacity = (h.data.nbytes + h.indices.nbytes) // (8 * self.n)
-        self.product = action(h, device)
-        self.use_cuda = self.product.csr is not None
-        if self.use_cuda:
+        self.product = action(h, device) if product is None else product
+        self.xp = np
+        self.apply = self.product
+        if isinstance(self.product.csr, DeviceCSR):
+            self.xp = self.product.csr.cp
+            self.apply = self.product.csr
+            if stationary is not None:
+                self.stationary = upload(self.xp, stationary)
+        self.pages = None
+        if self.xp is not np:
+            from ._columns import reserve
+
+            self.pages = reserve(self.xp, self.n)
+        self.tensor = self.product.torch is not None
+        if self.tensor:
             import torch
 
             self.torch = torch
@@ -116,24 +129,45 @@ class _Krylov:
                 if stationary is not None
                 else None
             )
-        self.begin(width)
+        if self.xp is np:
+            self.begin(width)
+        else:
+            from ._cosine import _workspace
+
+            with _workspace(self.xp):
+                self.begin(width)
 
     def begin(self, width):
         self.width, self.size, self.recent = width, 0, 0
         self.projected = np.empty((0, 0))
-        if self.use_cuda:
+        if self.tensor:
             torch = self.torch
             with torch.no_grad():
                 self.basis = torch.empty((self.n, 4 * width), dtype=torch.float64, device="cuda")
                 self.next, self.link = self.orthonormal(self.probe_cuda(width, 0))[0], None
         else:
-            self.basis = np.empty((self.n, 4 * width), order="F")
+            self._allocate(4 * width, 0)
             self.next, self.link = self.orthonormal(self.probe(width, 0))[0], None
+
+    def _allocate(self, width, old):
+        if self.pages is not None:
+            try:
+                self.basis = self.pages.array(width)
+                return
+            except (RuntimeError, MemoryError):
+                # Existing views retain the mapped pages until copied.
+                self.pages = None
+        width = width + width//2 if old else width
+        wider = self.xp.empty((self.n, width), order="F")
+        if old:
+            wider[:, :old] = self.basis[:, :old]
+        self.basis = wider
 
     def probe(self, width, offset):
         # Irrational turns give a reproducible start to which no mode of the operator is orthogonal.
         i = np.arange(1, self.n + 1, dtype=float)
-        return np.sin(np.outer(i, np.arange(offset, offset + width)) + (i * i)[:, None])
+        probe = np.sin(np.outer(i, np.arange(offset, offset + width)) + (i * i)[:, None])
+        return probe if self.xp is np else upload(self.xp, probe)
 
     def probe_cuda(self, width, offset):
         torch = self.torch
@@ -143,7 +177,7 @@ class _Krylov:
 
     def orthonormal(self, x, first=0):
         """Orthonormal q, orthogonal to the basis, with x = basis @ c + q @ r."""
-        if self.use_cuda:
+        if self.tensor:
             torch = self.torch
             with torch.no_grad():
                 k_col = x.shape[1]
@@ -162,21 +196,24 @@ class _Krylov:
                     r = step @ r
                 return x, r.cpu().numpy(), total.cpu().numpy()
 
-        total, r = np.zeros((self.size, x.shape[1])), np.eye(x.shape[1])
+        xp = self.xp
+        total, r = xp.zeros((self.size, x.shape[1])), xp.eye(x.shape[1])
         for start in (first, 0):
             near = self.basis[:, start:self.size]
             c = near.T @ x
             x = x - near @ c
             if self.stationary is not None:
-                x -= np.outer(self.stationary, self.stationary @ x)
+                x -= xp.outer(self.stationary, self.stationary @ x)
             total[start:] += c @ r
-            x, step = _tall_qr(x)
+            x, step = _tall_qr(x, xp)
             r = step @ r
+        if xp is not np:
+            return x, r.get(), total.get()
         return x, r, total
 
     def grow(self):
         """Append the next block, and find the one after it."""
-        if self.use_cuda:
+        if self.tensor:
             torch = self.torch
             with torch.no_grad():
                 old, self.size = self.size, self.size + self.next.shape[1]
@@ -199,17 +236,16 @@ class _Krylov:
         else:
             old, self.size = self.size, self.size + self.next.shape[1]
             if self.size > self.basis.shape[1]:
-                wider = np.empty((self.n, self.size + self.size // 2), order="F")
-                wider[:, :old] = self.basis[:, :old]
-                self.basis = wider
+                self._allocate(self.size, old)
             self.basis[:, old:self.size] = self.next
-            after, self.link, column = self.orthonormal(self.product @ self.next, self.recent)
+            after, self.link, column = self.orthonormal(self.apply @ self.next, self.recent)
             self.recent = old
             ended = np.abs(np.diag(self.link)) <= self.n * EPS
             if ended.any():
                 self.link[ended] = 0.0
-                after[:, ended] = self.probe(int(ended.sum()), self.size)
-                after = self.orthonormal(np.column_stack((after[:, ~ended], after[:, ended])))[0]
+                repl = self.probe(int(ended.sum()), self.size)
+                keep = self.xp.asarray(np.flatnonzero(~ended))
+                after = self.orthonormal(self.xp.column_stack((after[:, keep], repl)))[0]
             self.next = after
 
         projected = np.empty((self.size, self.size))
@@ -234,34 +270,49 @@ class _Krylov:
             lower = values + error < values[count - 1] - precision
             last = count + int(np.argmax(lower[count:])) if lower[count:].any() else self.size
             if np.all(error[:last] <= precision / 2):
-                together = np.split(np.arange(last), np.flatnonzero(-np.diff(values[:last]) > np.sqrt(precision)) + 1)
-                if max(map(len, together)) < self.width:
-                    if self.use_cuda:
+                # A block of this width may not span an entire multiple
+                # eigenvalue. Compare the ends of each block: a numerical
+                # tie spans at most precision, and the Ritz residual at
+                # either end is at most precision / 2. Small successive
+                # gaps do not make the two ends indistinguishable.
+                width = self.width
+                if last < width or np.all(values[:last-width+1] - values[width-1:last] > 2 * precision):
+                    if self.tensor:
                         torch = self.torch
                         with torch.no_grad():
                             v_g = torch.as_tensor(np.ascontiguousarray(vectors[:, :last]), dtype=torch.float64, device="cuda")
                             out = (self.basis[:, :self.size] @ v_g).cpu().numpy()
                         return values[:last].copy(), np.ascontiguousarray(out)
-                    return values[:last].copy(), np.ascontiguousarray(self.basis[:, :self.size] @ vectors[:, :last])
+                    if self.xp is not np:
+                        from ._columns import rotate
+
+                        out = rotate(self.xp, self.basis[:, :self.size], vectors[:, :last], restart=False)
+                        return values[:last].copy(), out
+                    out = self.basis[:, :self.size] @ self.xp.asarray(vectors[:, :last])
+                    return values[:last].copy(), np.ascontiguousarray(out)
                 self.begin(2 * self.width)
                 check = 2 * (count + self.width)
             elif self.size + self.width > limit:
                 kept = (limit + count) // 2
-                if self.use_cuda:
+                if self.tensor:
                     torch = self.torch
                     with torch.no_grad():
                         v_g = torch.as_tensor(np.ascontiguousarray(vectors[:, :kept]), dtype=torch.float64, device="cuda")
                         self.basis[:, :kept] = self.basis[:, :self.size] @ v_g
+                elif self.xp is not np:
+                    from ._columns import rotate
+
+                    rotate(self.xp, self.basis[:, :self.size], vectors[:, :kept], restart=True)
                 else:
-                    self.basis[:, :kept] = self.basis[:, :self.size] @ vectors[:, :kept]
+                    self.basis[:, :kept] = self.basis[:, :self.size] @ self.xp.asarray(vectors[:, :kept])
                 self.size, self.recent, self.projected = kept, 0, np.diag(values[:kept])
                 check = limit
             else:
                 check = min(limit, self.size + max(self.width, self.size // 5))
 
 
-def spectrum(h, stationary=None, *, device="cpu", connected=False):
-    """Leading modes of one fixed symmetric operator, for one request after another."""
+def spectrum(h, stationary=None, *, device="cpu", connected=False, product=None):
+    """Leading modes of one fixed symmetric operator, for one request after another. `product` multiplies with it if that has been prepared."""
     n = h.shape[0]
     # Compressed storage that exceeds the original array saves nothing over a dense decomposition.
     compressed = h.data.nbytes + h.indices.nbytes < n * n * h.dtype.itemsize
@@ -270,7 +321,7 @@ def spectrum(h, stationary=None, *, device="cpu", connected=False):
     def request(count):
         if compressed and 2 * count < n:
             if "members" not in kept:
-                if connected:
+                if connected or isinstance(h, Connected):
                     kept["members"] = [np.arange(n, dtype=np.int64)]
                 else:
                     labels = connected_components(h, directed=False)[1]
@@ -278,18 +329,33 @@ def spectrum(h, stationary=None, *, device="cpu", connected=False):
                 if len(kept["members"]) > 1:
                     kept["solvers"] = [spectrum(h[ix][:, ix].tocsr(), device=device) for ix in kept["members"]]
                 else:
-                    kept["basis"] = _Krylov(h, stationary, device)
+                    kept["basis"] = _Krylov(h, stationary, device, product=product)
             if len(kept["members"]) > 1:
                 return _whole_modes(*_blocks(h, count, stationary, kept["members"], kept["solvers"]), count, n)
-            found = kept["basis"].leading(count)
+            basis = kept["basis"]
+            if basis.xp is not np:
+                from ._cosine import _workspace
+
+                with _workspace(basis.xp):
+                    found = basis.leading(count)
+            else:
+                found = basis.leading(count)
             # The stationary mode has the value zero now and is not in the basis.
             if found is not None and (stationary is None or found[0][-1] > 0):
                 # Inspect the accuracy on the original eigenproblem.
-                e, x = _whole_modes(*found, count, n)
-                residual = kept["basis"].product @ x - x * e
-                if stationary is not None:
-                    residual -= np.outer(stationary, stationary @ x)
-                if np.max(squared_norm(residual.T)) <= (n * EPS)**2:
+                e, x = found
+                if not (basis.xp is not np and e[-1] >= e[count-1] - n*EPS):
+                    e, x = _whole_modes(e, x, count, n)
+                del found
+                if basis.xp is not np:
+                    with _workspace(basis.xp):
+                        error = _device_error(basis.apply, x, e, stationary)
+                else:
+                    residual = basis.product @ x - x * e
+                    if stationary is not None:
+                        residual -= np.outer(stationary, stationary @ x)
+                    error = np.max(squared_norm(residual.T))
+                if error <= (n * EPS)**2:
                     return e, x
         if "all" not in kept:
             kept["all"] = _dense(h, stationary)
@@ -301,6 +367,25 @@ def _whole_modes(e, x, count, n):
     """The leading modes without a cut through a multiple eigenvalue."""
     keep = e >= e[count - 1] - n * EPS
     return e[keep], x[:, keep]
+
+
+def _device_error(matrix, x, e, stationary):
+    """Check every requested column without a second full device basis."""
+    cp = matrix.cp
+    n, count = x.shape
+    if stationary is not None:
+        dot = stationary @ x
+    errors = np.empty(count)
+    for sl in blocks(count, n):
+        panel = upload(cp, x[:, sl])
+        y = cp.empty_like(panel)
+        matrix.multiply(panel, y, columns=count)
+        residual = y.get() - x[:, sl] * e[sl]
+        if stationary is not None:
+            residual -= np.outer(stationary, dot[sl])
+        errors[sl] = squared_norm(residual.T)
+        del panel, y, residual
+    return np.max(errors)
 
 
 def leading(h, count, stationary=None, *, device="cpu"):

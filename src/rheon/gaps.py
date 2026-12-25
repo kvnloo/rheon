@@ -220,7 +220,14 @@ class _Cells:
     """Cells in space, the variance of their noise in every coordinate up to a common factor, and the piece each belongs to so far."""
 
     def __init__(self, x, noise, piece):
-        self.x, self.noise, self.space, self.piece = x, noise, cKDTree(x), piece
+        self.x, self.noise, self.piece = x, noise, piece
+        self._tree = None
+
+    @property
+    def space(self):
+        if self._tree is None:
+            self._tree = cKDTree(self.x)
+        return self._tree
 
     def within(self, point, squared):
         """Cells no farther from the point than this, closest first."""
@@ -240,7 +247,7 @@ class _Cells:
                 return squared_norm(self.x[cells[:count]] - point).max() / SAME
             m *= 2
 
-    def look(self, i, j, k, sides, small, peaks):
+    def look(self, i, j, k, sides, small, peaks, *, balls=None):
         """Probability that a way leads from one piece to another across the pass between cells i and j; one if the density does not dip there.
 
         The ball around the pass holds twice as many cells of the two pieces as the smaller one has, `small`. In it the way runs from the middle of one
@@ -250,8 +257,11 @@ class _Cells:
         bend does not matter.
         """
         point = (self.x[i] + self.x[j]) / 2
-        squared = self.reach(point, 2 * small, sides)
-        ball = self.within(point, squared)
+        if balls is None:
+            squared = self.reach(point, 2 * small, sides)
+            ball = self.within(point, squared)
+        else:
+            squared, ball, lower = balls
         own = np.isin(self.piece[ball], sides)
         y, other, side = self.x[ball[own]] - point, self.x[ball[~own]] - point, self.piece[ball[own]] == sides[1]
         if side.all() or not side.any():
@@ -284,7 +294,7 @@ class _Cells:
         few, most = np.array([v[0] for v in volumes]), np.full(len(volumes), np.inf)
         for c in sides:
             peak = self.x[peaks[c]]
-            z = self.within(peak, squared)
+            z = lower if balls is not None and c == sides[0] else self.within(peak, squared)
             z = self.x[z[self.piece[z] == c]] - peak
             direction = _axis(z)
             from_peak = np.abs(z @ direction)
@@ -374,31 +384,56 @@ class Groups:
         return np.unique(group[self.label], return_inverse=True)[1]
 
 
-def groups(projection, *, device="cpu") -> Groups:
+def _landscape(x, k, device, near):
+    if near is not None and near.packed is not None:
+        from ._mesh import forest
+
+        result = forest(near.packed, x, k)
+        if result is not None:
+            rank, basin, found, separate = result
+            if separate is not None:
+                found += [(i, j, int(basin[i]), int(basin[j])) for _, i, j in _bridges(x, separate)]
+            return rank, basin, found
+    rank, basin, at, p, q = _basins(neighborhood(x, k, device=device, near=near))
+    return rank, basin, _passes(x, basin, at, p, q)
+
+
+def _can_dip(small, n):
+    return small * np.log(2) > np.log(n)
+
+
+def groups(projection, *, device="cpu", near=None) -> Groups:
     """Pieces of filled space, and how surely ways lead from one to the other.
 
     Density peaks on the graph of log2 n neighbors are visited from the highest pass between two of them down. If a dip at the pass is less likely than
     not, its two sides are one piece. Next to a gap a cell sees one side only, and in a path filled at random a gap outlasts k spacings with probability
     2^-k, so this is the number of neighbors at which about one false cut is left in n cells. At every pass only the two pieces that meet there are
-    looked at: the space between them may run through a third.
+    looked at: the space between them may run through a third. `near` holds the contacts of the cells in their metric if they are known.
     """
     n = len(projection.order)
     if n < 4 or not projection.concentration:
         return Groups(np.zeros(n, dtype=np.int64), *np.zeros((2, 0), dtype=np.int64), np.zeros(0), np.array([float(n)]))
     x = projection.metric()
     k = min(n - 1, int(np.ceil(np.log2(n))))
-    rank, basin, at, p, q = _basins(neighborhood(x, k, device=device))
+    rank, basin, found = _landscape(x, k, device, near)
     # In these coordinates the variance of the noise is proportional to the reliability.
     cells = _Cells(x, projection.reliability[projection.reliability > 0], basin.copy())
     by = np.argsort(basin, kind="stable")
     member = {int(basin[c[0]]): [c] for c in np.split(by, np.flatnonzero(np.diff(basin[by])) + 1)}
     count, peak, passes = {c: len(m[0]) for c, m in member.items()}, {c: c for c in member}, []
-    for i, j, a, b in _passes(x, basin, at, p, q):
+    queries = None
+    if found and near is not None and near.packed is not None:
+        from ._passes import Passes
+
+        queries = Passes(near.packed.cp, x, rank, basin, found, count, _can_dip, SAME)
+    for step, (i, j, a, b) in enumerate(found):
         # The lower peak first: it settles most cases.
         low, high = sorted((int(cells.piece[a]), int(cells.piece[b])), key=lambda c: -rank[peak[c]])
         small, way = min(count[low], count[high]), 1.0
-        if small * np.log(2) > np.log(n):                       # fewer cells cannot show a gap
-            way = cells.look(i, j, k, (low, high), small, peak)
+        if _can_dip(small, n):  # fewer cells cannot show a gap
+            sides = low, high
+            balls = None if queries is None else queries.balls(step, cells.piece, sides, peak, count)
+            way = cells.look(i, j, k, sides, small, peak, balls=balls)
         if way < 1:
             passes.append((way, a, b))
             continue

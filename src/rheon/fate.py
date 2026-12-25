@@ -1,108 +1,59 @@
-"""Finite-horizon causal terminal fate absorption with exact 0-D superlevel topological barrier."""
+"""Cell fates: the ends of the order, and the chance of every cell to arrive at each of them."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
 from scipy import sparse
+from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.special import xlogy
 
-from .arrival import _gpu_batched_cg
+from .arrival import Arrival, _gpu_batched_cg
 from .device import action
 from .geometry import EPS, squared_norm
-from .graph import Transfer, scale_csr_cols_inplace, scale_csr_rows_inplace, normalized
-from .kinetic import Harmonics
+from .graph import Transfer, edge_blocks, normalized, scale_csr_cols_inplace, scale_csr_rows_inplace, tract_size
 from .solve import positive_factor
+from ._transit import Resident
 
 
 @dataclass
 class Absorption:
     probabilities: np.ndarray
     sites: np.ndarray
-    terminal_mass: np.ndarray
-    rate: float
+    excess: np.ndarray
 
     @property
     def entropy(self):
         return -xlogy(self.probabilities, self.probabilities).sum(axis=1)
 
 
-def _frame_error(modes):
-    """Arithmetic resolution of the *whole* retained eigenspace.
+@dataclass
+class End:
+    """An arm of the order that goes on to no later cell: its cells, the one whose neighborhood is latest, and its excess mass."""
 
-    The Ritz solver resolves columns to n*eps. Against the omitted
-    spectrum the sine for each column is bounded by its residual divided
-    by its separation. The Frobenius norm combines those bounds; sqrt(2)
-    turns a sine bound into a bound after optimal orthogonal alignment.
-    Internal gaps and rotations are irrelevant for this comparison.
-    """
-    n = len(modes.degree)
-    unit = n * EPS / (1.0 - n * EPS)
-    distance = modes.values - modes.values[-1] + modes.edge_gap
-    quotient = np.divide(unit, distance, out=np.ones_like(distance),
-                         where=distance > unit)
-    angle = min(1.0, np.linalg.norm(quotient))
-    error = unit + np.sqrt(2.0) * angle
-    # Duhamel on the Ritz frame: both heat semigroups are contractions.
-    # The Frobenius residual of r columns is at most sqrt(r) times unit.
-    thermal = error + modes.time * np.sqrt(modes.rank) * unit
-    return error, thermal
-
-
-def basins(modes: Harmonics, scalar):
-    """Pivot profiles on the quotient distinguishable by observables."""
-    sites, labels, _ = modes.observable(scalar)
-    count = len(sites)
-    n = len(labels)
-    group = sparse.csr_matrix((np.ones(n), labels, np.arange(n + 1)), shape=(n, count))
-    degree = group.T @ modes.degree
-    # Normalized disjoint group indicators have operator norm one.
-    frame = (group.T @ (modes.vectors * np.sqrt(modes.degree[:, None])))
-    frame /= np.sqrt(degree[:, None])
-    error, thermal = _frame_error(modes)
-    norm = np.sqrt(squared_norm(frame))
-    residual = frame.copy()
-    pivots = []
-    uncertainty = np.full(count, error)
-    while len(pivots) < modes.rank:
-        magnitude = np.sqrt(squared_norm(residual))
-        best = np.max(magnitude - uncertainty)
-        if pivots and best <= 0:
-            break
-        # Compare overlapping intervals, not the error in an arbitrary
-        # individual frequency. Quotient order supplies the tie rule.
-        j = int(np.flatnonzero(magnitude + uncertainty >= best)[0])
-        pivots.append(j)
-        if magnitude[j] <= uncertainty[j]:
-            break
-        unit = residual[j] / magnitude[j]
-        residual -= (residual @ unit)[:, None] * unit
-        # The distance to losing a selected direction is its least
-        # singular value. Projecting rows into the remaining span can
-        # amplify error by the inverse of this distance.
-        least = np.linalg.svd(frame[pivots], compute_uv=False)[-1]
-        uncertainty = error + norm * (error / max(error, least))
-    heat = frame * modes.weights
-    length = np.sqrt(squared_norm(heat))
-    heat /= length[:, None]
-    profiles = heat @ heat[pivots].T
-    # A normalized row moves at most twice its relative perturbation.
-    # A dot product of unit vectors moves by at most both row motions.
-    radius = 2.0 * thermal / length
-    delta = radius[:, None] + radius[pivots]
-    high = (profiles - delta).max(axis=1, keepdims=True)
-    chosen = (profiles + delta >= high).argmax(axis=1)
-    used, chosen = np.unique(chosen, return_inverse=True)
-    return chosen[labels], sites[np.array(pivots)[used]]
+    cells: np.ndarray
+    tip: int
+    excess: float
 
 
 def mobility(graph: Transfer, u: np.ndarray, time: float):
     """Inverse rms displacement in one lifetime (stationary measure)."""
-    w = graph.weight
-    i = np.repeat(np.arange(len(u)), np.diff(w.indptr))
-    du = u[w.indices] - u[i]
-    variance = float(w.data @ (du * du) / graph.degree.sum())
+    result = graph.square(u) if isinstance(graph, Resident) else None
+    if result is None:
+        result = _quadratic(graph.weight, u)
+    variance = float(result / graph.degree.sum())
     return 1.0 / np.sqrt(variance * time) if variance > 0 else 0.0
+
+
+def _quadratic(w, u):
+    # Build the same contiguous vector for the one original dot product;
+    # no edge-length vector of row indices or displacements is retained.
+    square = np.empty(w.nnz, dtype=u.dtype)
+    for rows, edges in edge_blocks(w, 3):
+        counts = np.diff(w.indptr[rows.start:rows.stop+1])
+        du = u[w.indices[edges]] - np.repeat(u[rows], counts)
+        np.multiply(du, du, out=square[edges])
+    return w.data @ square
 
 
 def tilted(graph: Transfer, u: np.ndarray, beta: float):
@@ -110,7 +61,8 @@ def tilted(graph: Transfer, u: np.ndarray, beta: float):
     z = beta * u / 2
     s = np.exp(z - z.max())
     w = graph.weight
-    out = sparse.csr_matrix(
+    # A resident reader already receives a private copy.
+    out = w if isinstance(graph, Resident) else sparse.csr_matrix(
         (w.data.astype(np.float64, copy=True), w.indices, w.indptr),
         shape=w.shape,
         copy=False,
@@ -119,89 +71,6 @@ def tilted(graph: Transfer, u: np.ndarray, beta: float):
         scale_csr_cols_inplace(out.data, out.indices, s)
         scale_csr_rows_inplace(out.data, out.indptr, s)
     return out
-
-
-def terminal_posterior(w, states, means, time):
-    """Probability of seeing no forward exit in a Poisson interval."""
-    flux = (states.T @ (w @ states)).toarray()
-    change = means[None, :] - means[:, None]
-    tol = EPS * len(means) * np.max(np.abs(means))
-    advance = np.sum(flux * (change > tol), axis=1) / flux.sum(axis=1)
-    return np.exp(-time * advance)
-
-
-def terminals(mass):
-    """Nearest integer posterior count, retaining every tied state."""
-    number = max(1, int(np.rint(mass.sum())))
-    last = np.partition(mass, -number)[-number]
-    return np.flatnonzero(mass >= last - EPS * len(mass))
-
-
-def _cell_graph_tip_barrier(phi: np.ndarray, graph_csr: sparse.csr_matrix, tips: dict[int, int], cand: np.ndarray) -> dict[int, float]:
-    """How far the potential falls from every candidate tip to the pass that leads to a higher one (superlevel persistence on the cell graph).
-
-    An internal stage on a monotone way up to a higher terminal has the barrier zero; a branch of its own has a positive one. The highest tip falls to the
-    lowest potential. Every cell climbs to its highest neighbor, which leads to one summit. Between two summits only the highest pass matters.
-    """
-    lowest = float(np.min(phi)) if len(phi) else 0.0
-    barrier = {int(k): float(phi[tips[int(k)]]) - lowest if len(cand) > 1 else float(np.max(phi)) - lowest if len(phi) else 0.0 for k in cand}
-    if len(cand) <= 1:
-        return barrier
-    n, start, index = len(phi), graph_csr.indptr, graph_csr.indices
-    tol = EPS * n * max(float(np.max(np.abs(phi))), 1.0)
-    # Among equal potentials the lower index is higher, so that no two cells are equal.
-    height = np.empty(n, dtype=np.int64)
-    height[np.argsort(-phi, kind="stable")] = np.arange(n)[::-1]
-    summit = np.arange(n)
-    rows = np.flatnonzero(np.diff(start))
-    best = np.maximum.reduceat(height[index], start[rows])
-    cell = np.empty(n, dtype=np.int64)
-    cell[height] = np.arange(n)
-    summit[rows] = np.where(best > height[rows], cell[best], rows)
-    while np.any(summit[summit] != summit):
-        summit = summit[summit]
-    # The highest pass between any two summits.
-    row = np.repeat(np.arange(n), np.diff(start))
-    cross = summit[row] != summit[index]
-    a, b, level = summit[row[cross]], summit[index[cross]], np.minimum(height[row[cross]], height[index[cross]])
-    order = np.argsort(-level, kind="stable")
-    pair = np.minimum(a, b)[order] * n + np.maximum(a, b)[order]
-    first = np.sort(order[np.unique(pair, return_index=True)[1]])
-    first = first[np.argsort(-level[first], kind="stable")]
-    passes = [(int(level[t]), 0, int(a[t]), int(b[t])) for t in first]
-    # From the top down: a tip that appears where a higher one can be reached has the barrier zero.
-    events = sorted(passes + [(int(height[tips[int(k)]]), 1, int(k), int(summit[tips[int(k)]])) for k in cand], reverse=True)
-    parent, leader = {}, {}
-
-    def root(v):
-        while parent.setdefault(v, v) != v:
-            parent[v] = parent[parent[v]]
-            v = parent[v]
-        return v
-    for at, is_tip, u, v in events:
-        if is_tip:
-            v = root(v)
-            top = leader.setdefault(v, [u])[0]
-            if top != u:
-                if tips[top] == tips[u]:
-                    leader[v].append(u)
-                elif phi[tips[u]] < phi[tips[top]] - tol:
-                    barrier[u] = 0.0
-            continue
-        u, v = root(u), root(v)
-        if u == v:
-            continue
-        if u in leader and v in leader:
-            if (-phi[tips[leader[u][0]]], tips[leader[u][0]]) > (-phi[tips[leader[v][0]]], tips[leader[v][0]]):
-                u, v = v, u
-            low, high = tips[leader[v][0]], tips[leader[u][0]]
-            if phi[low] < phi[high] - tol:
-                for k in leader[v]:
-                    barrier[k] = min(barrier[k], float(phi[low] - phi[cell[at]]))
-        elif v in leader:
-            u, v = v, u
-        parent[v] = u
-    return barrier
 
 
 def _norms(x: np.ndarray) -> np.ndarray:
@@ -255,35 +124,44 @@ def committors(weight, accept, time, *, device: str = "cpu"):
     n, targets = accept.shape
     if targets == 1:
         return np.ones((n, 1))
-    h, d = normalized(weight)
-    root = np.sqrt(d)
+    from ._positive import shifted
+
     rates = accept.toarray() / time
-    total_rate = rates.sum(axis=1)
-    op = (sparse.diags(1.0 + total_rate) - h).tocsr()
-    rhs = rates * root[:, None]
+    diag_phys = 1.0 + rates.sum(axis=1)
     w_csr = weight.tocsr()
-    q_mat = sparse.csr_matrix(
-        (w_csr.data.astype(np.float64, copy=True), w_csr.indices, w_csr.indptr),
-        shape=w_csr.shape,
-        copy=False,
-    )
-    if q_mat.nnz:
-        scale_csr_rows_inplace(q_mat.data, q_mat.indptr, 1.0 / d)
-    max_deg = int(np.max(np.diff(q_mat.indptr))) if n else 0
+    d = np.asarray(weight.sum(axis=1)).ravel()
+    if np.any(d <= 0):
+        raise ValueError("Zero degree in transfer operator")
+    root = np.sqrt(d)
+    rhs = rates * root[:, None]
+    max_deg = int(np.max(np.diff(w_csr.indptr))) if n else 0
     gamma_row = (max_deg + 2) * EPS
-    diag_phys = 1.0 + total_rate
     root_min = float(root.min())
     maxiter = max(n, 1) * max(max_deg, 2)
 
-    lu = positive_factor(op)
+    op = shifted(w_csr, d, diag_phys, 1., device) if device == "cuda" and n > 4096 else None
+    if op is None:
+        h, _ = normalized(weight)
+        op = (sparse.diags(diag_phys) - h).tocsr()
+        del h
+        lu = positive_factor(op)
+    else:
+        lu = None
+    fallback = None
+
+    def host_product():
+        nonlocal fallback
+        if fallback is None:
+            fallback = action(op, "cpu")
+        return fallback
+
     if lu is not None:
         answer = lu.solve(rhs)
     else:
         answer, ok = _gpu_batched_cg(op, rhs, tol=EPS) if device == "cuda" and n > 4096 else (np.zeros_like(rhs), np.zeros(targets, dtype=bool))
-        op = action(op, "cpu")
         rest = np.flatnonzero(~ok)
         if len(rest):
-            answer[:, rest], ok = _normalized_cg(op, rhs[:, rest], EPS * root_min * np.maximum(_norms(rates[:, rest]), 1.0), maxiter)
+            answer[:, rest], ok = _normalized_cg(host_product(), rhs[:, rest], EPS * root_min * np.maximum(_norms(rates[:, rest]), 1.0), maxiter)
             if not ok.all():
                 raise ArithmeticError("Absorption equation did not converge")
     answer /= root[:, None]
@@ -292,8 +170,20 @@ def committors(weight, accept, time, *, device: str = "cpu"):
     # floating-point roundoff for the longest row, repeating only while strictly decreasing).
     def state(field, j):
         """Residual, its largest entry, and the largest that rounding explains."""
-        residual = rates[:, j] - diag_phys * field + q_mat @ field
-        scale = float(np.max(diag_phys * np.abs(field) + (q_mat @ np.abs(field)) + np.abs(rates[:, j])))
+        drift, absolute = np.empty(n), np.empty(n)
+        positive = np.abs(field)
+        # Form only the current rows of the physical Markov matrix. Its
+        # sparse products keep the same row and accumulation order.
+        ptr = w_csr.indptr
+        for rows, edges in edge_blocks(w_csr, 2):
+            index = ptr[rows.start:rows.stop+1] - ptr[rows.start]
+            vals = w_csr.data[edges].astype(np.float64, copy=True)
+            part = sparse.csr_matrix((vals, w_csr.indices[edges], index),
+                                     shape=(rows.stop-rows.start, n), copy=False)
+            scale_csr_rows_inplace(part.data, part.indptr, 1.0 / d[rows])
+            drift[rows], absolute[rows] = part @ field, part @ positive
+        residual = rates[:, j] - diag_phys * field + drift
+        scale = float(np.max(diag_phys * positive + absolute + np.abs(rates[:, j])))
         return residual, float(np.max(np.abs(residual))), gamma_row * max(scale, 1.0)
 
     for j in range(targets):
@@ -303,7 +193,7 @@ def committors(weight, accept, time, *, device: str = "cpu"):
             if lu is not None:
                 change = lu.solve(target)
             else:
-                change, ok = _normalized_cg(op, target[:, None], EPS * root_min * np.maximum(_norms(residual[:, None]), EPS), maxiter)
+                change, ok = _normalized_cg(host_product(), target[:, None], EPS * root_min * np.maximum(_norms(residual[:, None]), EPS), maxiter)
                 if not ok[0]:
                     break
                 change = change[:, 0]
@@ -322,80 +212,153 @@ def committors(weight, accept, time, *, device: str = "cpu"):
     return answer
 
 
-def fates(
-    graph: Transfer,
-    modes: Harmonics,
-    potential: np.ndarray,
-    *,
-    oriented: bool,
-    root_indices: list[int] | np.ndarray | None = None,
-    device: str = "cpu",
-) -> Absorption:
-    """Causal forward finite-horizon absorption into topologically separated terminal basins.
+def _arm_tree(depth, weight, device):
+    """The stable forest of passes, ordered as on a row-major edge list."""
+    from .device import cuda_array
 
-    Internal stage clusters lying on a monotone uphill ramp into a downstream terminal
-    have zero 0-D superlevel persistence barrier on the cell graph and are collapsed
-    automatically before solving the forward absorption equations (zero magic constants).
+    cp = cuda_array(device)
+    if cp is not None:
+        from ._mesh import terminal_forest
+
+        result = terminal_forest(cp, depth, weight)
+        if result is not None:
+            return result
+    edge = sparse.triu(weight, 1, format="coo")
+    passes = sparse.csr_matrix((np.maximum(depth[edge.row], depth[edge.col]) + 1.0, (edge.row, edge.col)), shape=weight.shape)
+    del edge, depth
+    tree = minimum_spanning_tree(passes, overwrite=True).tocoo()
+    order = np.argsort(tree.data, kind="stable")
+    return tree.data[order], tree.row[order], tree.col[order]
+
+
+def arms(rank: np.ndarray, weight, *, device="cpu") -> list[tuple[np.ndarray, float]]:
+    """Cells and excess mass of every arm of an order, if it has at least two.
+
+    Cells are added from the latest to the earliest. Where groups of later cells meet at a cell of rank r, each has the excess mass sum(rank - r) / n.
+    Two arms with one tract of k cells each, side by side, take the last 2k ranks and have the excess mass k * k / n = 1. Two or more groups with at least
+    that much are arms of their own. A group with less is an unevenness of the front that it joins.
     """
-    n = len(potential)
-    scalar = potential if oriented else abs(potential - 0.5)
-    labels, leaders = basins(modes, scalar)
-    count = len(leaders)
-    one = sparse.csr_matrix((np.ones(n), labels, np.arange(n + 1)), shape=(n, count))
-    means = np.asarray(one.T @ (graph.degree * potential)).ravel() / np.asarray(one.T @ graph.degree).ravel()
-    beta = mobility(graph, potential, modes.time)
-    w_coo = graph.weight.tocoo()
-    prob = np.zeros((n, count))
-    mass = np.zeros(count)
-    used = np.zeros(count, bool)
-    signs = (1.0,) if oriented else (-1.0, 1.0)
-    root_basins: set[int] = set()
-    if oriented and root_indices is not None:
-        root_basins = {int(labels[int(r)]) for r in np.atleast_1d(root_indices)}
-    for sign in signs:
-        weight = tilted(graph, potential, sign * beta)
-        s_means = sign * means
-        s_phi = sign * potential
-        posterior = terminal_posterior(weight, one, s_means, modes.time)
-        flux_u = (one.T @ (graph.weight @ one)).toarray()
-        np.fill_diagonal(flux_u, 0.0)
-        flux_tot = flux_u.sum(axis=1)
-        tol_m = EPS * count * max(float(np.max(np.abs(s_means))), 1.0)
-        up_flux = np.sum(flux_u * ((s_means[None, :] - s_means[:, None]) > tol_m), axis=1)
-        up_frac = np.divide(up_flux, flux_tot, out=np.zeros(count), where=flux_tot > 0.0)
-        cand = np.flatnonzero((posterior > 0.5) & (up_frac < 0.5))
-        if not len(cand):
-            cand = np.array([int(np.argmax(posterior))], dtype=int)
-        if len(cand) >= 2:
-            has_higher = np.zeros(n, dtype=bool)
-            if w_coo.nnz:
-                np.logical_or.at(
-                    has_higher,
-                    w_coo.row,
-                    s_means[labels[w_coo.col]] > s_means[labels[w_coo.row]],
-                )
-            tips = {}
-            for k in cand:
-                ki = int(k)
-                in_k = np.flatnonzero(labels == ki)
-                if len(in_k):
-                    interior = in_k[~has_higher[in_k]]
-                    pool = interior if len(interior) else in_k
-                    tips[ki] = int(pool[int(np.argmax(s_phi[pool]))])
-                else:
-                    tips[ki] = int(leaders[ki])
-            bar = _cell_graph_tip_barrier(s_phi, graph.weight, tips, cand)
-            tol = EPS * n * max(float(np.max(np.abs(s_phi))), 1.0)
-            selected = np.array([int(k) for k in cand if bar[int(k)] > tol], dtype=int)
-            if len(selected) == 0:
-                selected = np.array([int(cand[int(np.argmax(s_means[cand]))])], dtype=int)
+    n = len(rank)
+    # Twice a midrank is a whole number, so every sum and comparison is exact.
+    height = np.rint(2 * rank).astype(np.int64)
+    high = int(height.max())
+    depth = high - height
+    edges, row, col = _arm_tree(depth, weight, device)
+    level, first = np.unique(edges, return_index=True)
+    stop = np.append(first[1:], len(edges)).tolist()
+    row, col = row.tolist(), col.tolist()
+    del depth, edges
+    parent, size, total = list(range(n)), [1] * n, height.tolist()
+    # A group is a chain of cells beginning at its representative. A join
+    # only appends to that chain: every earlier group is still an interval
+    # starting at its old representative and of its original length.
+    last, following = parent.copy(), parent.copy()
+    beside = parent.copy()
+    found = {}
+
+    def group(v):
+        while parent[v] != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+
+    for at, begin, end in zip(level.tolist(), first.tolist(), stop):
+        # All passes at this height open at once. First link only the
+        # representatives. Compare the groups as they were before the join.
+        joined = {}
+        for t in range(begin, end):
+            a, b = group(row[t]), group(col[t])
+            if size[a] < size[b]:
+                a, b = b, a
+            beside[joined.pop(a, a)] = b
+            joined[a] = joined.pop(b, b)
+            parent[b] = a
+        low = high + 1 - int(at)
+        for a, tail in joined.items():
+            large, count, mass = [], 0, 0
+            v = a
+            while True:
+                excess = total[v] - size[v] * low
+                if excess >= 2 * n:
+                    known = found.pop(v, None)
+                    large.append(known or (v, size[v], at, excess))
+                count += size[v]
+                mass += total[v]
+                if v == tail:
+                    break
+                following[last[v]] = beside[v]
+                v = beside[v]
+            size[a], total[a], last[a] = count, mass, last[tail]
+            if len(large) > 1:
+                found[a] = large
+            elif large and isinstance(large[0], list):
+                found[a] = large[0]
+
+    # Flatten the tree once. The stable height order also preserves the
+    # order of arms discovered at the same pass.
+    arms_left, intervals = list(reversed(found.values())), []
+    while arms_left:
+        item = arms_left.pop()
+        if isinstance(item, list):
+            arms_left.extend(reversed(item))
         else:
-            selected = cand
-        if root_basins and len(selected) >= 2:
-            sel_nr = np.array([k for k in selected if int(k) not in root_basins], dtype=int)
-            if len(sel_nr) >= 1:
-                selected = sel_nr
-        prob[:, selected] += committors(weight, one[:, selected], modes.time, device=device)
-        mass += posterior
-        used[selected] = True
-    return Absorption(prob[:, used] / len(signs), leaders[used], mass[used] / len(signs), beta)
+            intervals.append(item)
+    out = []
+    for v, length, _, excess in sorted(intervals, key=lambda arm: arm[2]):
+        cells = np.empty(length, dtype=np.int64)
+        for i in range(length):
+            cells[i] = v
+            v = following[v]
+        cells.sort()
+        out.append((cells, excess / (2 * n)))
+    return out
+
+
+def ends(walk: Arrival, rank: np.ndarray, chart: np.ndarray, start) -> list[End]:
+    """Where the order that begins at `start` ends. An arm belongs to the beginning if the start lies in the first third of the way from its tip to the
+    farthest other end: then the order runs through the start, which is an early cell but not the first."""
+    graph = walk.graph
+    edges = graph.structure() if isinstance(graph, Resident) else graph.weight
+    found = [End(cells, int(cells[np.argmax(chart[cells])]), excess)
+             for cells, excess in arms(rank, edges, device=walk.device)]
+    del edges
+    if not found:
+        n = len(rank)
+        return [End(np.arange(n), int(np.argmax(chart)), float((rank - rank.min()).sum() / n))]
+    tips = [end.tip for end in found]
+    depth = walk.depth(tips)
+    way = np.where(np.eye(len(tips), dtype=bool), 0.0, depth[tips]).max(axis=0)
+    early = 3 * depth[start].min(axis=0) < way
+    return found if early.all() else [end for end, drop in zip(found, early) if not drop]
+
+
+def fates(walk: Arrival, clock: np.ndarray, *, root: list[int] | None = None, rank: np.ndarray | None = None, oriented: bool = True, device: str = "cpu") -> Absorption:
+    """The ends of the order, and the chance of every cell to arrive at each of them.
+
+    The order begins at the root (`rank` holds the ranks of arrival from there), otherwise at the earliest cell of the clock. If the direction of the clock
+    is not known, it may as well begin at the latest one: both orders count half, and an end whose latest tract is found in both is one end.
+    """
+    n, graph = walk.n, walk.graph
+    starts = [root] if root is not None else [[int(np.argmin(clock))], [int(np.argmax(clock))]][:1 if oriented else 2]
+    columns, sites, excess, tracts = [], [], [], []
+    for start in starts:
+        if rank is None or root is None:
+            rank = walk.ranks(start)
+        chart = walk.local.average(rank / (n + 1))
+        found = ends(walk, rank, chart, start)
+        accept = np.zeros((n, len(found)))
+        for j, end in enumerate(found):
+            accept[end.cells, j] = 1
+        share = committors(tilted(graph, chart, mobility(graph, chart, graph.life)), sparse.csr_matrix(accept), graph.life, device=device) / len(starts)
+        for end, column in zip(found, share.T):
+            tract = end.cells[np.argsort(-rank[end.cells], kind="stable")[:tract_size(n)]]
+            same = next((j for j, known in enumerate(tracts) if np.isin(tract, known).any()), None)
+            if same is None:
+                columns.append(column)
+                sites.append(end.tip)
+                excess.append(end.excess)
+                tracts.append(tract)
+            else:
+                columns[same] = columns[same] + column
+                excess[same] = max(excess[same], end.excess)
+    return Absorption(np.stack(columns, axis=1), np.array(sites, dtype=np.int64), np.array(excess))

@@ -12,7 +12,7 @@ from scipy.stats import t as student_t
 from .device import action
 from .field import Velocity
 from .geometry import EPS, Projection, blocks, dense
-from .graph import Transfer
+from .graph import Neighborhood, Transfer
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,9 @@ def ordinal_evidence(u, label):
 
 def tangent(graph: Transfer, u, scores, *, device: str = "cpu"):
     """Local sum of clock displacement times coordinate displacement."""
-    p = action(graph.p, device)
+    from ._transit import Final
+
+    p = action(graph.walk if device == 'cuda' and isinstance(graph, Final) else graph.p, device)
     drift = p @ u - u
     out = np.empty_like(scores)
     for sl in blocks(scores.shape[1], len(u)):
@@ -369,15 +371,36 @@ def orientation(
     return float(np.sign(signed)), tests, weight
 
 
-def flow(graph: Transfer, u, beta, projection: Projection, *, factored: bool = False, device: str = "cpu"):
-    """Displacement per jump and source required to sustain the current.
+def flow(
+    graph: Transfer,
+    u,
+    beta,
+    projection: Projection,
+    *,
+    local: Neighborhood | None = None,
+    factored: bool = False,
+    device: str = "cpu",
+):
+    """Displacement per jump and source required to sustain the current, or per as many jumps as `beta` is multiplied by.
 
     J_ij = pi_i P_ij beta (u_j-u_i) is antisymmetric. The source per unit
     stationary mass is its divergence. Each endpoint receives half the
     displacement on the corresponding undirected edge. These are geometric
     drift and source fields, not measured RNA velocity or proliferation.
+    At a single cell they are mostly noise; `local` averages them over tracts.
     """
+    from ._motion import Tracts
+    from ._transit import Final
+
+    if factored and device == 'cuda' and isinstance(graph, Final) and isinstance(local, Tracts):
+        result = graph.displacement(u, projection.scores, projection.order, local)
+        if result is not None:
+            transport, drift = result
+            transport *= beta * float(projection.scale) / 2
+            return Velocity(transport, projection.axes), projection.inverse_rows(beta * drift)
     transport, drift = tangent(graph, u, projection.scores, device=device)
+    if local is not None:
+        transport, drift = local.average(transport), local.average(drift)
     transport *= beta * float(projection.scale) / 2
     growth = projection.inverse_rows(beta * drift)
     if factored:
@@ -435,6 +458,7 @@ def circular_flow(
     *,
     clock=None,
     loop_weight=None,
+    local: Neighborhood | None = None,
     factored: bool = False,
     device: str = "cpu",
 ):
@@ -455,6 +479,8 @@ def circular_flow(
     if w_sum > 0.0:
         rms_dth = float(np.sqrt(max(float(np.dot(w_loop, e2)) / w_sum, 0.0)))
     c_tan, c_drift = circular_tangent(graph, theta, projection.scores)
+    if local is not None:
+        c_tan, c_drift = local.average(c_tan), local.average(c_drift)
     if rms_dth > 0.0:
         c_scale = float(projection.scale) / rms_dth
         v_circ = c_tan * c_scale
@@ -465,6 +491,8 @@ def circular_flow(
 
     if clock is not None and np.any(w_loop < 1.0):
         g_tan, g_drift = tangent(graph, clock, projection.scores, device=device)
+        if local is not None:
+            g_tan, g_drift = local.average(g_tan), local.average(g_drift)
         v_grad = g_tan * (beta * float(projection.scale) / 2.0)
         g_grad = beta * g_drift
         transport = w_loop[:, None] * v_circ + (1.0 - w_loop)[:, None] * v_grad

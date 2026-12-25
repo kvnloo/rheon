@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial.distance import cdist
 
+from .device import cuda_array
 from .geometry import EPS, Projection, blocks, dense, observations, squared_norm
 from .graph import _exact_sqdist_shortlist, nearest, tract_size
 
@@ -50,42 +51,53 @@ class Calibration:
             raise ValueError("Full conformal calibration needs four reference rows")
         error = 8 * EPS * (d + 2) * np.max(squared_norm(x))
         count = min(k + 1, n - 1)
-        indices, distance = nearest(x, count, device=device)
-        high = distance[:, k - 1].copy()
-        previous = distance[:, k - 2].copy()
-        shift = np.empty_like(x)
-        means = np.empty_like(x)
-        equal = np.empty(n)
-        variance = np.empty(n)
-        if device == "cuda" and n > 4096 and d > 0:
-            import torch
-            with torch.no_grad():
-                x_g = torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float64, device="cuda")
-                sub = max(1, (64 * 1024 * 1024) // max(1, k * d * 8))
-                for s0 in range(0, n, sub):
-                    s1 = min(n, s0 + sub)
-                    ix_g = torch.as_tensor(indices[s0:s1, :k], dtype=torch.long, device="cuda")
-                    rows_g = x_g[ix_g]
-                    ctr_g = rows_g.mean(dim=1)
-                    shift[s0:s1] = (x_g[s0:s1] - ctr_g).cpu().numpy()
-                    diff_g = rows_g - ctr_g[:, None, :]
-                    variance[s0:s1] = ((diff_g * diff_g).sum(dim=(1, 2)) / k).cpu().numpy()
-                    means[s0:s1] = rows_g[:, -1, :].cpu().numpy()
-                    equal[s0:s1] = 0.5
-                del x_g
+        cp = cuda_array(device)
+        reduced = None
+        if cp is not None:
+            from ._survey import moments
+
+            reduced = moments(cp, x, k)
+        if reduced is not None:
+            (previous, high, after, variance), (shift, means) = reduced
+            equal = np.full(n, 0.5)
+            ties = (high - previous <= error) | (after - high <= error)
         else:
-            for sl in blocks(n, k * d):
-                ix = indices[sl, :k]
-                rows = x[ix]
-                centers = rows.mean(axis=1)
-                shift[sl] = x[sl] - centers
-                differences = rows - centers[:, None, :]
-                variance[sl] = np.einsum("ijk,ijk->i", differences, differences) / k
-                means[sl] = rows[:, -1]
-                equal[sl] = 0.5
-        ties = high - previous <= error
-        if count > k:
-            ties |= distance[:, k] - high <= error
+            indices, distance = nearest(x, count, device=device)
+            high = distance[:, k - 1].copy()
+            previous = distance[:, k - 2].copy()
+            shift = np.empty_like(x)
+            means = np.empty_like(x)
+            equal = np.empty(n)
+            variance = np.empty(n)
+            if device == "cuda" and n > 4096 and d > 0 and cp is None:
+                import torch
+                with torch.no_grad():
+                    x_g = torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float64, device="cuda")
+                    sub = max(1, (64 * 1024 * 1024) // max(1, k * d * 8))
+                    for s0 in range(0, n, sub):
+                        s1 = min(n, s0 + sub)
+                        ix_g = torch.as_tensor(indices[s0:s1, :k], dtype=torch.long, device="cuda")
+                        rows_g = x_g[ix_g]
+                        ctr_g = rows_g.mean(dim=1)
+                        shift[s0:s1] = (x_g[s0:s1] - ctr_g).cpu().numpy()
+                        diff_g = rows_g - ctr_g[:, None, :]
+                        variance[s0:s1] = ((diff_g * diff_g).sum(dim=(1, 2)) / k).cpu().numpy()
+                        means[s0:s1] = rows_g[:, -1, :].cpu().numpy()
+                        equal[s0:s1] = 0.5
+                    del x_g
+            else:
+                for sl in blocks(n, k * d):
+                    ix = indices[sl, :k]
+                    rows = x[ix]
+                    centers = rows.mean(axis=1)
+                    shift[sl] = x[sl] - centers
+                    differences = rows - centers[:, None, :]
+                    variance[sl] = np.einsum("ijk,ijk->i", differences, differences) / k
+                    means[sl] = rows[:, -1]
+                    equal[sl] = 0.5
+            ties = high - previous <= error
+            if count > k:
+                ties |= distance[:, k] - high <= error
         for row in np.flatnonzero(ties):
             dist = squared_norm(x - x[row])
             dist[row] = np.inf
@@ -141,10 +153,9 @@ class Calibration:
     def pvalues(self, queries, residual2, *, device="cpu"):
         """Full conformal upper-tail p-values with conservative ties.
 
-        On CUDA, runs a single fused certified IEEE-754 FP32 GEMM pass over
-        cached reference coordinates to obtain BOTH each query's exact forward
-        k+1 neighborhood AND every affected reference ball simultaneously,
-        recomputing exact FP64 direct squared differences on every candidate.
+        The CUDA backends can screen forward and reverse neighborhoods
+        in the same product. Candidate distances are then taken directly.
+        Include the residual before testing for ties in every backend.
         """
         m = len(queries)
         if m == 0:
@@ -158,7 +169,7 @@ class Calibration:
         count_nn = min(k + 1, n)
         eps_zero = self.error * EPS * (d + 2)
 
-        if device == "cuda":
+        if device == "cuda" and cuda_array(device) is None:
             import math
             import torch
 
@@ -281,11 +292,13 @@ class Calibration:
                         nn_ix_g = torch.gather(top_ix, 1, ord_s)
 
                     # Compute q_val on GPU directly for all clear (untied) rows!
-                    high_g = nn_sq_g[:, k - 1]
-                    prev_g_q = nn_sq_g[:, k - 2]
+                    # Test ties only after adding the out-of-span distance:
+                    # two previously distinct endpoints may now round together.
+                    high_g = nn_sq_g[:, k - 1] + r2_blk_g
+                    prev_g_q = nn_sq_g[:, k - 2] + r2_blk_g
                     tied_g = (high_g - prev_g_q) <= self.error
                     if count_nn > k:
-                        tied_g |= (nn_sq_g[:, k] - high_g) <= self.error
+                        tied_g |= (nn_sq_g[:, k] + r2_blk_g - high_g) <= self.error
                     tied_mask[sl] = tied_g.cpu().numpy()
 
                     clear_idx = torch.nonzero(~tied_g, as_tuple=False).view(-1)
@@ -299,7 +312,7 @@ class Calibration:
                             pts.sub_(ctr)
                             pts.square_()
                             sp_q = pts.sum(dim=(1, 2)) / k
-                            h_eff = high_g[rc] + r2_blk_g[rc]
+                            h_eff = high_g[rc]
                             h_eff = torch.where(h_eff <= eps_zero, torch.zeros_like(h_eff), h_eff)
                             qv = torch.where(h_eff > 0.0, sp_q / torch.clamp(h_eff, min=1e-300), torch.ones_like(sp_q))
                             q_val_g[sl.start + rc] = torch.clamp(qv, 0.0, 1.0)
@@ -369,13 +382,37 @@ class Calibration:
 
                 return (counts_g.cpu().numpy() + 1.0) / (n + 1.0)
 
-        # CPU path: exact nearest() for forward k+1 + BLAS GEMM screen for reverse balls
+        # An integer product screens both directions. Only the exact
+        # forward contacts and the per-query change in rank survive a slab.
+        cp = cuda_array(device)
+        if cp is not None:
+            from ._survey import moments
+
+            reduced = moments(cp, self.x, k, query=queries, table=self,
+                              residual=residual2, tolerance=tol)
+            if reduced is not None:
+                (previous, high, after, spread), delta, repeat = reduced
+                radius = high + residual2
+                repeat |= (radius - (previous + residual2) <= self.error)
+                repeat |= (after + residual2 - radius <= self.error)
+                value = _relative_spread(spread, np.where(radius <= eps_zero, 0., radius))
+                bounds = value + tol
+                left = self.sorted_score.searchsorted(bounds - tol, side="left")
+                right = self.sorted_score.searchsorted(bounds + tol, side="right")
+                repeat |= left != right
+                count = self.sorted_score.searchsorted(bounds, side="right")
+                probabilities = (count + delta + 1.0) / (n + 1.0)
+                if repeat.any():
+                    probabilities[repeat] = self._pvalues_exact_block(queries[repeat], residual2[repeat], tol)
+                return probabilities
+
+        # Host path: exact forward neighbors and a BLAS screen for reverse balls.
         nn_idx, nn_sq = nearest(self.x, count_nn, query=queries, device=device)
-        high_sq = nn_sq[:, k - 1]
-        prev_sq = nn_sq[:, k - 2]
+        high_sq = nn_sq[:, k - 1] + residual2
+        prev_sq = nn_sq[:, k - 2] + residual2
         tied = (high_sq - prev_sq) <= self.error
         if count_nn > k:
-            tied |= (nn_sq[:, k] - high_sq) <= self.error
+            tied |= (nn_sq[:, k] + residual2 - high_sq) <= self.error
 
         q_val = np.empty(m, dtype=np.float64)
         clear = np.flatnonzero(~tied)
@@ -386,7 +423,7 @@ class Calibration:
             ctr = pts.mean(axis=1, keepdims=True)
             diff = pts - ctr
             spread = np.einsum("ijk,ijk->i", diff, diff) / k
-            h_eff = high_sq[rows_c] + residual2[rows_c]
+            h_eff = high_sq[rows_c]
             h_eff = np.where(h_eff <= eps_zero, 0.0, h_eff)
             q_val[rows_c] = _relative_spread(spread, h_eff)
 

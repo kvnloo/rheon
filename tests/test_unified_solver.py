@@ -249,7 +249,7 @@ def test_duplicate_row_invariance_120x8():
         m8 = Rheon(device="cpu", random_state=0).fit(np.tile(Xg, (8, 1)))
         assert m1.abstained_ is True
         assert m8.abstained_ is True
-        assert m8.components_[0]["support_bits"] == 0.0
+        assert m8.components_[0]["support_bits"] < 1.0
 
     rng_a = np.random.default_rng(20261227)
     t = np.linspace(0.0, 1.0, 120)

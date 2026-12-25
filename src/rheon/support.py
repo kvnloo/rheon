@@ -1,38 +1,40 @@
 """Certification that a trajectory is common to orthogonal views.
 
-Each view defines a heat operator on the shared observation index. Their
-inner product measures the square of the motion shared across both
-coordinate blocks, after subtracting any single common exposure signal.
+In each view walkers move over the shared observation index. From every cell one walker leaves in each of the two views, and what their end points have in
+common measures the order that both coordinate blocks share. What a single common exposure signal explains is taken off, and so is what two views share
+that only have the same centers.
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from functools import cached_property
 
 import numpy as np
-from scipy.special import betainc, ndtri
+from scipy.special import ndtri
 
-from .device import cores
+from ._order_bounds import for_order
+from .device import cores, cuda_array
+from ._cosine import Coordinates, factor
 from .gaps import averaged, groups, together
-from .geometry import EPS, Projection, blocks, midrank, project, squared_norm
-from .graph import lifetime, neighborhood, normalized, reversible, tract_size
-from .spectral import spectrum
+from .geometry import EPS, Projection, blocks, midrank, project, ranks, rows_per_block, squared_norm
+from .graph import lifetime, tract_size
+from .walk import Carried, Modes, Rest, View, Walk, probes
 
 
 @dataclass(frozen=True)
 class Support:
     """Evidence for an order in bits: the largest of any cell, and in `evidence` that of every cell. A cell with less than one bit is static.
 
-    `modes`, `reliability` and the shares below it describe the comparison of the largest group looked at; `groups` counts the groups that are more likely
-    apart than not.
+    The other numbers describe the comparison of the largest group looked at: `common` is the share of what the walkers of both views carry to the end of
+    their lives that they have in common, `effective_rank` the number of motions it is spread over, `nuisance_share` the part of the overlap that exposure
+    explains, `modes` the modes resolved. `groups` counts the groups that are more likely apart than not.
     """
 
     bits: float
     lower: float
     upper: float
     modes: int
-    reliability: float
+    common: float
     exposure_reliability: float
     nuisance_share: float = 0.0
     effective_rank: float = 0.0
@@ -46,51 +48,54 @@ class Support:
 
 @dataclass
 class Instruments:
-    left: np.ndarray
-    right: np.ndarray
+    left: np.ndarray | None
+    right: np.ndarray | None
     inverse: np.ndarray
     baseline: float
-    unmatched_power: float
     reliability: float
     ambiguity: float
     energy_error: float = 0.0
+    table: Coordinates | None = None
 
-    def contraction(self, a, b):
-        """Symmetric overlap with the instrumented exposure projection."""
-        def apply(h, x):
-            y = h.weights[:, None] * (h.columns.T @ x)
-            return h.columns @ y - h.iso * x / (len(x) - 1)
+    @property
+    def contrasts(self):
+        if self.table is not None:
+            return np.column_stack(tuple(self.table.panels()))
+        return np.column_stack((self.left, self.right))
 
-        def inner(x, y):
-            return np.einsum("ij,ij->j", x, y)
+    def contraction(self, a, b, product):
+        """What exposure explains of the overlap of two walks, and how much the modes left out may change that."""
+        size = len(self.inverse)
+        left, right = slice(0, size), slice(size, 2 * size)
 
-        shares = np.empty_like(self.inverse)
-        for sl in blocks(len(shares), len(self.left)):
-            u, v = self.left[:, sl], self.right[:, sl]
-            shares[sl] = (inner(apply(a, u), apply(b, v))
-                          + inner(apply(b, u), apply(a, v))) / 2
-        return float(self.inverse @ shares)
+        def carried(walk):
+            """Every contrast in the kept modes at the end of the walk, less its part in a walk without a direction; its length, and that of what is left out."""
+            onto, flat = walk.modes.onto, walk.flat / walk.room
+            part = walk.weights[:, None] * onto
+            length = np.einsum("ij,ij->j", part, walk.modes.gram @ part - 2 * flat * onto) + flat**2
+            return part, flat, np.sqrt(np.maximum(0.0, length)), np.sqrt(walk.modes.stray.bounds(2 * walk.half)[2]) + walk.more_trace[2] / walk.room
 
-    def mixture(self, fraction, leading):
-        """Upper exposure share under radial ambiguity and unmatched power."""
-        identifiable = (1.0 - fraction) * (1.0 - self.ambiguity * leading)
-        return 1.0 - identifiable / (1.0 + self.unmatched_power)
+        (x, f, wide, off), (y, g, long, out) = carried(a), carried(b)
+        paired = self.table.paired if self.table is not None else np.einsum("ij,ij->j", self.left, self.right)
+        both = f * g * paired
+        value = radius = 0.0
+        for one, other in ((left, right), (right, left)):
+            value += np.einsum("ij,ij->j", x[:, one], product @ y[:, other]) + both
+            value -= g * np.einsum("ij,ij->j", x[:, one], a.modes.onto[:, other]) + f * np.einsum("ij,ij->j", b.modes.onto[:, one], y[:, other])
+            radius += off[one] * (long[other] + out[other]) + wide[one] * out[other]
+        return float(self.inverse @ value) / 2, float(self.inverse @ radius) / 2
+
+    def share(self, explained, overlap):
+        """The part of an overlap that exposure explains, beyond what it would by chance."""
+        return float(np.clip((explained / overlap - self.baseline) / (1 - self.baseline), 0, 1))
 
 
-def _shell_center(scores, values):
-    energy = squared_norm(scores)
-    energy -= energy.mean()
-    return (energy @ scores) / (2 * len(scores) * values)
+def _ambiguity(scores, values, noise):
+    """How surely the cells lie on a sphere in the directions where only noise is left.
 
-
-def _shell_uncertainty(scores, values, noise, *, center=None):
-    """Variance deficit of the observed radial innovation after recentering.
-
-    A translated sphere satisfies ||x||^2 = a + b^T x. Project out the signed
-    linear shift without changing the coordinate basis. Compare the residual
-    squared-radius variance to the Gaussian floor 2 sum(v_j^2) of noise-limited
-    directions. The squared deficit is a continuous diagnostic of a near-shell
-    ambiguity, not a p-value.
+    On a sphere ||x||^2 = a + b'x, as it is for binary counts, and that alone ties the radius in one view to the radius in the other: a single motion that
+    both share may then be no more than exposure. Project out the linear part and compare what varies in the squared radius to the variance 2 sum(v_j^2) of
+    Gaussian noise. The squared deficit is a continuous measure, not a p-value.
     """
     n, d = scores.shape
     variance = np.minimum(values, noise)
@@ -99,11 +104,10 @@ def _shell_uncertainty(scores, values, noise, *, center=None):
         return 0.0
     energy = squared_norm(scores)
     energy -= energy.mean()
-    if center is None:
-        center = _shell_center(scores, values)
+    center = (energy @ scores) / (2 * n * values)
     energy -= scores @ (2 * center)
-    observed = (energy @ energy) / (n - d)
-    return float(max(0.0, 1.0 - observed / floor)**2)
+    deficit = max(0.0, 1.0 - (energy @ energy) / (n - d) / floor)**2
+    return float(deficit / (1.0 + (variance @ (center * center)) / (values.sum() * variance.sum())))
 
 
 def _contrasts(energy, dimension, uncertainty):
@@ -118,7 +122,7 @@ def _contrasts(energy, dimension, uncertainty):
     return u[:, s > n * EPS * s[0]]
 
 
-def _instruments(scores, values, noise, signal, k):
+def _instruments(scores, values, noise, k, *, cp=None):
     """Paired energy instruments from the two coordinate parities.
 
     Under isotropic Gaussian noise, coordinates beyond the leading pair have
@@ -131,7 +135,8 @@ def _instruments(scores, values, noise, signal, k):
     weights = np.minimum(1.0, noise / values)**2 / base
     weights[:2] = 0.0
     a = weights * values
-    power = scores**2 * weights
+    power = scores**2
+    power *= weights
     energy = [power[:, j::2].sum(axis=1) for j in (0, 1)]
     total = sum(energy)
     spread = float(total.var())
@@ -150,245 +155,193 @@ def _instruments(scores, values, noise, signal, k):
     error = (gamma * total.max() + (power @ relative).max()
              + 2 * radius * np.sqrt((power @ weights).max())
              + radius**2 * weights.max())
-    u, v = (_contrasts(z, dimension, error) for z in energy)
-    left, s, right = np.linalg.svd(v.T @ u, full_matrices=False)
+    del power
     # Permuting orthonormal centered contrasts gives variance 1/(n-1)
     # per entry, hence dimension/(n-1) per column of the cross product.
     floor = np.sqrt(dimension / (n - 1))
+    table = None
+    if cp is not None and n > rows_per_block(dimension):
+        table = factor(cp, energy, dimension, error, floor)
+    if table is None:
+        u, v = (_contrasts(z, dimension, error) for z in energy)
+        left, s, right = np.linalg.svd(v.T @ u, full_matrices=False)
+        first, second = u @ right.T, v @ left
+    else:
+        first = second = None
+        s = table.paired
     inverse = np.where(s > floor, s / (s * s + floor * floor), 0.0)
     baseline = float((s * inverse).sum() / (n - 1))
-    # Matched variance across parities is the geometric mean; the surplus
-    # beyond it cannot be shared. That imbalance is linear in standard
-    # covariance; in a squared operator overlap it enters quadratically.
-    a_p, b_p = (np.sqrt(signal[j::2].sum()) for j in (0, 1))
-    unmatched = float((r * (a_p - b_p)**2 / (2 * a_p * b_p))**2)
-    center = _shell_center(scores, values)
-    ambiguity = _shell_uncertainty(scores, values, noise, center=center)
-    variance = np.minimum(values, noise)
-    reference = values.sum() * variance.sum()
-    if reference:
-        ambiguity /= 1.0 + (variance @ (center * center)) / reference
-    instruments = Instruments(u @ right.T, v @ left, inverse, baseline,
-                              unmatched, r, ambiguity, error)
-    return instruments, total
+    return Instruments(first, second, inverse, baseline, r, _ambiguity(scores, values, noise), error, table), total
 
 
-@dataclass
-class _View:
-    operator: object
-    stationary: np.ndarray
-    second_moment: float
-    device: str = "cpu"
-
-    @cached_property
-    def spectrum(self):
-        return spectrum(self.operator, self.stationary, device=self.device)
+def _bits(common, rank):
+    """What `rank` motions tell if both walks have this share in common."""
+    return np.inf if common >= 1 else float(-0.5 * rank * np.log1p(-max(0.0, common)) / np.log(2))
 
 
-def _view(x, k, device, mapped_error=0.0):
-    local = neighborhood(x, k, device=device, mapped_error=mapped_error)
-    local.index = local.squared = None
-    h, degree = normalized(reversible(local), inplace=True)
-    del local
-    v = np.sqrt(degree / degree.sum())
-    return _View(h, v, float(np.dot(h.data, h.data)) - 1, device)
+def _overlap(a, b, product, crossing):
+    """What two walks share beyond chance: at least, best guess and at most; and the last two for the part that the modes left out have in it.
+
+    `product` holds the products of the kept modes, and `crossing` what the modes left out in one view have of those kept in the other. What is left out in
+    both views can only add to that: the largest weight in one times the trace of the other, and no more than the product of the norms. By chance alone two
+    walks overlap as if one had no direction.
+    """
+    seen = float(a.weights @ product**2 @ b.weights)
+    least, guess, most = (float(b.weights @ x + a.weights @ y) for x, y in zip(crossing[0].bounds(a.half), crossing[1].bounds(b.half)))
+    most += min(a.error * b.error, a.top * b.more_trace[2], b.top * a.more_trace[2])
+    chance = [(a.flat + x) * (b.flat + y) / a.room for x, y in zip(a.more_trace, b.more_trace)]
+    return (seen + least - chance[2], seen + guess - chance[1], seen + most - chance[0]), (guess, most)
 
 
-def _eigen(view, count):
-    return view.spectrum(count)
+def _alignment(a, b, overlap):
+    """Cosine between two walks and the number of motions in them, for the same three bounds."""
+    found = []
+    for bound, dot in zip((2, 1, 0), overlap):
+        scale, rank = 1.0, 1.0
+        for walk in (a, b):
+            # The norm is largest with the most power and the least of it flat.
+            scale *= walk.norm(bound, 2 - bound)
+            rank *= (walk.trace + walk.more_trace[2 - bound]) / walk.norm(bound) if walk.norm(bound) else 0.0
+        found.append((min(1.0, dot / scale) if scale else float(bound == 0 and dot > 0), min(a.room, rank)))
+    return found
 
 
-@dataclass
-class _Heat:
-    columns: np.ndarray
-    weights: np.ndarray
-    trace: float
-    norm: float
-    iso: float
-    centered: float
-    error: float
-    trace_error: float
-
-
-def _errors(view, eig, time, base):
-    """Bound omitted exp(t L) - I in Frobenius norm and trace."""
-    n = len(view.stationary)
-    if len(eig) == n:
-        return 0.0, 0.0
-    c = max(0.0, float(eig[-1]))
-    moment = max(0.0, view.second_moment - eig @ eig)
-    if c:
-        ratio = np.exp(time * (c - eig[0]))
-        first = ratio * (-np.expm1(-time * c)) / c
-        second = ((first - base * time) / c if time * c > np.sqrt(EPS)
-                  else 0.5 * time**2 * ratio)
-    else:
-        first = base * time
-        second = 0.5 * first * time
-    error = first * np.sqrt(moment)
-    trace_error = base * time * np.sqrt((n - len(eig)) * moment) + second * moment
-    return error, min(trace_error, np.sqrt(n) * error)
-
-
-def _heat(view, time, count):
-    """Mean-centered heat, stored as a scalar identity plus a low rank term."""
-    e, u = _eigen(view, count)
-    base = np.exp(-time * e[0])
-    weights = np.r_[np.exp(time * (e - e[0])) - base, -base]
-    z = np.column_stack((u, view.stationary))
-    dim = len(z) - 1
-    z -= z.mean(axis=0)
-    gram = z.T @ z
-    iso = float(weights @ gram.diagonal())
-    trace = iso + base * dim
-    square = float(weights @ (gram**2) @ weights)
-    norm2 = square + 2 * base * iso + base**2 * dim
-    centered2 = square - iso**2 / dim
-    error, trace_error = _errors(view, e, time, base)
-    return _Heat(z, weights, trace, np.sqrt(max(0.0, norm2)), iso,
-                 np.sqrt(max(0.0, centered2)), error, trace_error)
-
-
-def _bits(cosine, rank, reliability):
-    fraction = reliability * max(0.0, cosine)
-    if fraction >= 1.0:
-        return np.inf
-    return float(-0.5 * rank * np.log1p(-fraction) / np.log(2))
-
-
-def _dominance(share, size):
-    """Jeffreys effective-count probability that exposure is a minority."""
-    return float(betainc(0.5 + size * share, 0.5 + size * (1 - share), 0.5))
-
-
-def _leading_fraction(a, b, overlap):
-    """Relative power removable by any single shared radial constraint."""
-    u = np.sqrt(np.maximum(0.0, a.weights))
-    v = np.sqrt(np.maximum(0.0, b.weights))
-    product = u[:, None] * overlap * v[None, :]
+def _leading(a, b, product, guess, more):
+    """The share of the overlap that the single motion with the largest part of it holds, for the same three bounds in reverse. Of the overlap the modes left
+    out hold `more` at most."""
+    product = np.sqrt(a.weights)[:, None] * product * np.sqrt(b.weights)
     total = squared_norm(product).sum()
-    top = np.linalg.svd(product, compute_uv=False)[0]**2
-    top = min(top, total)
-    change = a.error * b.norm + b.error * a.norm + a.error * b.error
-    value = top / total if total else 0.0
-    if change == 0.0:
-        return value, value, value
-    return value, top / (total + change), (top + change) / (total + change)
+    if not total:
+        return float(more > 0), 0.0, 0.0
+    top = min(np.linalg.svd(product, compute_uv=False)[0]**2, total)
+    return (top + more) / (total + more), top / (total + guess), top / (total + more)
 
 
-def _compare(a, b, instrument, width, modes):
-    dim = len(a.columns) - 1
-    overlap = a.columns.T @ b.columns
-    leading, lower_mode, upper_mode = _leading_fraction(a, b, overlap)
-    dot = a.weights @ (overlap**2) @ b.weights - a.iso * b.iso / dim
-    scale = a.centered * b.centered
-    cosine = float(np.clip(dot / scale, -1, 1)) if scale else 0.0
-    rank = (a.trace * b.trace / (a.norm * b.norm)) if a.norm * b.norm else 0.0
-    share = 0.0
-    radius = 0.0
+def _compare(modes, lives, instrument, weight, centers, product):
+    """What the end points of two walkers from the same cell, one in each view, have in common.
+
+    For a single motion the squared correlation of the end points is O^2 (e_a e_b)^T, O the product of the two modes and e^(T/2) what is left of each: the
+    cosine of the two walks times the square of how much of the slowest motion survives in both. If exposure explains the share x of the correlation O, which
+    includes the leading motion as far as it may be exposure, then (1 - x)^2 of its square is left.
+    """
+    a, b = (Walk.of(m, life) for m, life in zip(modes, lives))
+    overlap, unseen = _overlap(a, b, product, [m.crossing for m in modes])
+    share = [0.0] * 3
     if len(instrument.inverse):
-        explained = instrument.contraction(a, b)
-        bias = instrument.baseline
-        if dot > 0:
-            share = float(np.clip((explained / dot - bias) / (1 - bias), 0, 1))
-        change = a.error * b.centered + b.error * a.centered + a.error * b.error
-        if dot > change:
-            radius = ((instrument.inverse.max() + abs(explained / dot))
-                      * change / ((1 - bias) * (dot - change)))
-        else:
-            radius = 1.0
-    fraction = instrument.mixture(share, leading)
-    confidence = _dominance(fraction, rank)
-    estimate = _bits(cosine, rank, width * confidence)
-    if a.error == 0 and b.error == 0:
-        lo = hi = estimate
-    else:
-        angle, delta = np.arccos(cosine), 0.0
-        lower = upper = 1.0
-        for heat in (a, b):
-            if heat.error >= heat.centered:
-                delta = np.pi
-            else:
-                delta += np.arcsin(heat.error / heat.centered)
-            lower *= max(0.0, heat.trace - heat.trace_error) / (heat.norm + heat.error)
-            upper *= ((heat.trace + heat.trace_error) / (heat.norm - heat.error)
-                      if heat.norm > heat.error else np.inf)
-        upper = min(dim, upper)
-        small = instrument.mixture(max(0.0, share - radius), lower_mode)
-        large = instrument.mixture(min(1.0, share + radius), upper_mode)
-        p_min = min(_dominance(large, size) for size in (lower, upper))
-        p_max = max(_dominance(small, size) for size in (lower, upper))
-        lo = _bits(np.cos(min(np.pi, angle + delta)), lower, width * p_min)
-        hi = _bits(np.cos(max(0.0, angle - delta)), upper, width * p_max)
-    return Support(estimate, lo, hi, modes, width * confidence,
-                   instrument.reliability, fraction, rank)
+        value, radius = instrument.contraction(a, b, product)
+        # Where there may be no overlap all of it may be exposure, but the best guess is that nothing needs to be explained.
+        share = [instrument.share(e, o) if o > 0 else none for e, o, none in zip((value + radius, value, value - radius), overlap, (1.0, 0.0, 0.0))]
+    leading = _leading(a, b, product, *unseen) if instrument.ambiguity else (0.0,) * 3
+    exposed = [1 - (1 - x) * (1 - instrument.ambiguity * y) for x, y in zip(share, leading)]
+
+    def evidence(a, b, overlap, tops):
+        """Bits, common share and number of motions: at least, best guess and at most."""
+        found = []
+        for x, top, (cosine, rank) in zip(exposed, tops, _alignment(a, b, overlap)):
+            common = weight * top**2 * (1 - x)**2 * cosine
+            found.append((_bits(common, rank), common, rank))
+        return found
+
+    found = evidence(a, b, overlap, (a.slowest * b.slowest,) * 3)
+    _, common, rank = found[1]
+    bits = [b for b, _, _ in found]
+    if centers is not None and centers.weight:
+        first, second = centers.within(a), centers.within(b)
+        overlap, _ = _overlap(first, second, product - modes[0].shadow.T @ modes[1].shadow, [m.inside for m in modes])
+        top = first.slowest * second.slowest
+        tops = top, top, (first.slowest + first.top) * (second.slowest + second.top)
+        bits = [centers.average(x, y) for x, (y, _, _) in zip(bits, evidence(first, second, overlap, tops))]
+    return Support(bits[1], bits[0], bits[2], min(len(a.weights), len(b.weights)), max(0.0, common), instrument.reliability, exposed[1], rank)
 
 
-def _weighted_spacing(x, visits, k, uncertainty=None):
-    """Spacing at each site's mid-probability in the observation measure."""
-    n = len(x)
-    order = np.argsort(x, kind="stable")
-    x = x[order]
-    mass = np.asarray(visits[order], dtype=np.longdouble)
+def _spread(x, probability):
+    mean_x = float(np.sum(probability * x))
+    return np.sqrt(float(np.sum(probability * (x - mean_x) ** 2)))
+
+
+def _spacing_grid(mass, k):
+    """For every site the ends of the window of k visits to both sides of its place in the visit distribution, and the same window in a Gaussian."""
+    n = len(mass)
     total = mass.sum()
-    gamma = EPS * n / (1 - EPS * n)
-    if uncertainty is None:
-        uncertainty = gamma * np.max(abs(x))
-    change = np.diff(x) > 2 * uncertainty
-    if not np.all(change):
-        groups = np.r_[0, np.flatnonzero(change) + 1]
-        size = np.diff(np.r_[groups, n])
-        mass = np.repeat(np.add.reduceat(mass, groups) / size, size)
-        x = np.repeat(np.add.reduceat(x, groups) / size, size)
     end = np.cumsum(mass) / total
     p = end - mass / (2 * total)
     probability = np.asarray(mass / total, dtype=float)
     lo = np.maximum(p[0], p - np.longdouble(k) / n)
     hi = np.minimum(p[-1], p + np.longdouble(k) / n)
 
-    def quantile(w):
+    def indices(w):
         eps = n * np.finfo(end.dtype).eps
         left = np.searchsorted(end, w - eps)
         right = np.minimum(n - 1, np.searchsorted(end, w + eps, side="right"))
+        return left, right
+
+    sigma = _spread(ndtri(np.asarray(p, float)), probability)
+    reference = ndtri(np.asarray(hi, float)) - ndtri(np.asarray(lo, float))
+    return probability, sigma, reference, indices(lo), indices(hi)
+
+
+def _weighted_spacing(x, order, radius, visits, k, grid):
+    """Geometric mean width of these windows on sorted coordinates, relative to a Gaussian.
+
+    A window has no width if rounding cannot tell its two ends apart. Sites that it cannot tell from their neighbors share their visits.
+    """
+    if grid is None:
+        mass = np.asarray(visits[order], dtype=np.longdouble)
+        start = np.flatnonzero(np.r_[True, np.diff(x) > 2 * radius])
+        size = np.diff(np.r_[start, len(x)])
+        grid = _spacing_grid(np.repeat(np.add.reduceat(mass, start) / size, size), k)
+    probability, sigma0, reference, lo, hi = grid
+
+    def quantile(left, right):
         return (x[left] + x[right]) / 2
 
-    def spread(y):
-        mean_y = float(np.sum(probability * y))
-        return np.sqrt(float(np.sum(probability * (y - mean_y) ** 2)))
-
-    sigma = spread(x)
-    if not sigma:
+    span = quantile(*hi) - quantile(*lo)
+    if not np.all(span > 2 * radius):
         return 0.0
-    sigma0 = spread(ndtri(np.asarray(p, float)))
-    reference = ndtri(np.asarray(hi, float)) - ndtri(np.asarray(lo, float))
-    width = (quantile(hi) - quantile(lo)) * sigma0 / (reference * sigma)
-    with np.errstate(divide="ignore"):
-        entropy = float(np.sum(probability * np.log(width)))
+    entropy = float(np.sum(probability * np.log(span * sigma0 / (reference * _spread(x, probability)))))
     return np.exp(min(0.0, entropy))
 
 
-def _width(scores, values, k, visits=None):
-    """Rms supported marginal width relative to a Gaussian at matched variance."""
+def _direction(x):
+    x -= x.mean()
+    length = np.linalg.norm(x)
+    return x / length if length else x
+
+
+def _site_profiles(scores, values, k, visits, energy, uncertainty):
+    """Marginal widths and exposure correlations from one order per coordinate.
+
+    Exposure uses site ranks at scalar precision, spacing uses visit quantiles
+    at the uncertainty of the whole projection. Only the order is common.
+    """
+    n = len(scores)
     if visits is None:
-        visits = np.ones(len(scores), dtype=np.int64)
-    gamma = max(scores.shape) * EPS
-    error = gamma / (1 - gamma) * np.sqrt(squared_norm(scores).max())
-    radius = error * (1 + np.sqrt(len(scores))) * np.sqrt(values.max() / values)
+        visits = np.ones(n, dtype=np.int64)
+    grid = None
+    # Averaging equal integer counts leaves them unchanged. Share the grid
+    # only when even the total is represented exactly in the working type.
+    integer_limit = 1 << (int(np.finfo(np.longdouble).nmant) + 1)
+    if visits.dtype.kind in "iu" and visits.min() == visits.max() and n * int(visits[0]) <= integer_limit:
+        grid = _spacing_grid(np.asarray(visits, dtype=np.longdouble), k)
+    # Rounding errors of a sum of n terms grow as sqrt(n), and an axis turns by no more than the error of the scores relative to its own length.
+    longest = np.sqrt(squared_norm(scores).max())
+    radius = np.sqrt(max(scores.shape)) * EPS * longest * (1 + longest / np.sqrt(values))
+    target = _direction(midrank(energy, uncertainty))
+
+    def axis(column, r):
+        order = np.argsort(column, kind="stable")
+        x = column[order]
+        rank = np.empty(n)
+        rank[order] = ranks(x, n * EPS / (1 - n * EPS) * max(abs(x[0]), abs(x[-1])))
+        return _weighted_spacing(x, order, r, visits, k, grid), float(np.sum(target * _direction(rank)))
+
     with ThreadPoolExecutor(cores()) as pool:
-        return np.array(list(pool.map(lambda x, r: _weighted_spacing(x, visits, k, r), scores.T, radius)))
+        return np.array(list(pool.map(axis, scores.T, radius))).T
 
 
-def _response(scores, power, energy, r, uncertainty=None):
+def _response(response, power, r, n):
     """Rank-one response to exposure measured through noisy energy."""
-    def direction(x, error=None):
-        z = midrank(x, error)
-        z -= z.mean()
-        length = np.linalg.norm(z)
-        return z / length if length else z
-
-    z = direction(energy, uncertainty)
-    response = np.array([z @ direction(x) for x in scores.T])
-    bias = 1.0 / (len(z) - 1)
+    bias = 1.0 / (n - 1)
     fraction = (power @ (response**2 - bias)) / power.max()
     return float(np.clip(fraction * r / (r * r + 2 * bias), 0, 1))
 
@@ -413,6 +366,101 @@ def _posterior_view(projection, cols, exposure, coverage):
     return z, support * np.sqrt(occupied), float(gain.max())
 
 
+def _packet_weights(values, power, tau, j):
+    return np.exp(-(1 / tau) * (values - values[j])**2 / (8 * power[j] * power))
+
+
+def _frequencies(projection, residual):
+    n = len(projection.order)
+    w = projection.reliability
+    if residual:
+        w = 1.0 - w
+    power = projection.values * (w + (1 - w) / n)
+    tau = n**2 / ((n + 1) * (n - 1)**3)
+    return power, tau
+
+
+def _same_packets(projection):
+    """Whether the two frequency maps have identical coefficients."""
+    a, tau = _frequencies(projection, False)
+    b, _ = _frequencies(projection, True)
+    v = projection.values
+    return all(np.array_equal(_packet_weights(v, a, tau, j), _packet_weights(v, b, tau, j))
+               for j in range(len(v)))
+
+
+def _packet_bounds(scores, values, power, tau):
+    """Squared length before projection, an upper bound on every residual length squared."""
+    n, d = scores.shape
+    squares = None
+    for sl in blocks(d, n):
+        weights = np.stack([_packet_weights(values, power, tau, j) for j in range(sl.start, sl.stop)])
+        # A packet only containing its own frequency needs no matrix of
+        # all squared scores. The self weight is exactly exp(0) = 1.
+        if np.count_nonzero(weights) == len(weights) and np.all(np.diag(weights[:, sl]) == 1.):
+            for j, w in enumerate(weights, sl.start):
+                yield w, np.square(scores[:, j])
+        else:
+            if squares is None:
+                squares = scores * scores
+            upper = (weights * weights) @ squares.T
+            yield from zip(weights, upper)
+
+
+def _packet_winner(scores, weight, basis, upper, radius):
+    """Return a pivot only if no other row can reach the original tie interval.
+
+    Squaring the tie test at a peak of length L gives a threshold (L² / (L + 2r))².
+    It increases with L, so even one projected row gives a lower bound on it.
+    """
+    i = upper.argmax()
+    a = scores[i] * weight
+    z = basis @ a
+    trial = a @ a - z @ z
+    # Bound both evaluations using |z|² <= |a|² ||basis||_F². Count a
+    # product of squares (d+2), two weighted dot products followed by
+    # a norm and subtraction (2d+j+4), the reduction over the basis,
+    # and both forms of the tie test (six rounded operations each).
+    j, d = basis.shape
+    unit = ((d + 2) + (2*d + j + 4) + basis.size + 2*6) * EPS
+    margin = 2 * unit / (1 - unit) * upper[i] * (1 + np.sum(basis * basis))
+    lower = trial - margin
+    if lower > 0:
+        threshold = (lower / (np.sqrt(lower) + 2 * radius))**2
+        if np.count_nonzero(upper >= threshold - margin) == 1:
+            return i
+    return None
+
+
+def _packet_keys(x, visits):
+    """The first labels of the registered order, before any orthogonal flag.
+
+    If a single coordinate distinguishes the sites, the unique rows in
+    registration are precisely x in that coordinate's order. Later flags
+    refine these labels but never put one label before a smaller one.
+    Return one common label when distinct sites have not been proved.
+    """
+    from .frame import _radius, _refine
+
+    n, d = x.shape
+    order = np.argsort(x[:, 0])
+    if np.any(np.diff(x[order, 0]) == 0):
+        return np.zeros(n, dtype=np.int64)
+    distance = np.empty(n)
+    for sl in blocks(n, d):
+        ix = order[sl]
+        distance[ix] = np.linalg.norm(x[ix], axis=1)
+    counts = np.ones(n, dtype=np.int64) if visits is None else np.asarray(visits, dtype=float).astype(np.int64)
+    # For contiguous x the same row norm supplies the global radius;
+    # no second matrix of coordinate squares is needed.
+    if x.flags.c_contiguous:
+        unit = max(x.shape) * np.finfo(float).eps
+        radius = unit * distance.max() / (1 - unit)
+    else:
+        radius = _radius(x)
+    return _refine(counts, distance, radius)[0]
+
+
 def _chart(projection, visits, *, residual=False):
     """Resolve frequency packets by one-observation angular uncertainty."""
     from .frame import registered_order
@@ -422,44 +470,49 @@ def _chart(projection, visits, *, residual=False):
     s = np.sqrt(v)
     scores = x / s
     ray = np.empty((d, d))
-    order = None
+    keys = None
     unit = max(n, d, len(projection.center)) * EPS
     gamma = unit / (1 - unit)
-    w = projection.reliability
-    if residual:
-        w = 1.0 - w
-    power = v * (w + (1 - w) / n)
-    tau = n**2 / ((n + 1) * (n - 1)**3)
-    for j in range(d):
-        q = v[j]
-        weight = np.exp(-(1 / tau) * (v - q)**2 / (8 * power[j] * power))
+    power, tau = _frequencies(projection, residual)
+    for j, (weight, upper) in enumerate(_packet_bounds(scores, v, power, tau)):
         basis = ray[:j]
-        active = np.flatnonzero(weight)
-        test = scores[:, active] * weight[active]
-        if j:
-            part = basis[:, active]
-            proj = test @ part.T
-            squared = squared_norm(test) - squared_norm(proj)
-        else:
-            squared = squared_norm(test)
-        length = np.sqrt(np.maximum(0.0, squared))
-        peak = length.max()
         radius = gamma * np.sqrt(n) * (1 + np.sqrt(n)) * s[0] / s[j]
-        hit = length * (1 + 2 * radius / peak) >= peak
-        if np.count_nonzero(hit) == 1:
-            i = hit.argmax()
-        else:
-            if order is None:
-                order, _ = registered_order(x, visits, np.zeros(d, dtype=int))
-            i = order[hit[order].argmax()]
+        i = _packet_winner(scores, weight, basis, upper, radius)
+        if i is None:
+            active = np.flatnonzero(weight)
+            test = scores[:, active] * weight[active]
+            squared = squared_norm(test)
+            if j:
+                part = basis[:, active]
+                if np.any(part):
+                    proj = test @ part.T
+                    squared -= squared_norm(proj)
+            length = np.sqrt(np.maximum(0.0, squared))
+            peak = length.max()
+            hit = length * (1 + 2 * radius / peak) >= peak
+            if np.count_nonzero(hit) == 1:
+                i = hit.argmax()
+            else:
+                if keys is None:
+                    keys = _packet_keys(x, visits)
+                rows = np.flatnonzero(hit)
+                first = keys[rows] == keys[rows].min(initial=n)
+                if np.count_nonzero(first) == 1:
+                    i = rows[first.argmax()]
+                else:
+                    order, _ = registered_order(x, visits, np.zeros(d, dtype=int))
+                    keys[order] = np.arange(n)
+                    i = order[hit[order].argmax()]
         a = scores[i] * weight
         a -= basis.T @ (basis @ a)
         a -= basis.T @ (basis @ a)
         ray[j] = a / np.linalg.norm(a)
-    return replace(projection, scores=(scores @ ray.T) * s)
+    change = scores @ ray.T
+    change *= s
+    return replace(projection, scores=change)
 
 
-def _evidence_observations(projection: Projection, visits=None):
+def _evidence_observations(projection: Projection, visits=None, *, device="cpu"):
     x = projection.scores
     n, dim = x.shape
     if n < 3 or dim < 2 or not projection.concentration:
@@ -472,11 +525,15 @@ def _evidence_observations(projection: Projection, visits=None):
     if any(not len(cols) for cols in parts):
         return None
     residual = _chart(projection, visits, residual=True)
-    projection = _chart(projection, visits)
+    instruments, energy = _instruments(residual.scores, v, projection.noise, k, cp=cuda_array(device))
+    if _same_packets(projection):
+        projection = residual
+    else:
+        del residual
+        projection = _chart(projection, visits)
     x = projection.scores
-    width = _width(x, v, k, visits)
-    instruments, energy = _instruments(residual.scores, v, projection.noise, signal, k)
-    exposure = _response(x, signal, energy, instruments.reliability, instruments.energy_error)
+    width, response = _site_profiles(x, v, k, visits, energy, instruments.energy_error)
+    exposure = _response(response, signal, instruments.reliability, n)
     observations, support, gain = zip(*[
         _posterior_view(projection, cols, exposure, width) for cols in parts
     ])
@@ -487,13 +544,11 @@ def _evidence_observations(projection: Projection, visits=None):
 
 
 def _evidence_inputs(projection: Projection, device, visits=None):
-    prepared = _evidence_observations(projection, visits=visits)
+    prepared = _evidence_observations(projection, visits=visits, device=device)
     if prepared is None:
         return None
     observations, instruments, weight, mapped_errors = prepared
-    k = tract_size(len(observations[0]))
-    views = [_view(y, k, device, mapped_error=me) for y, me in zip(observations, mapped_errors)]
-    return views, instruments, weight
+    return [View.of(y, device, me) for y, me in zip(observations, mapped_errors)], instruments, weight
 
 
 def certify(projection: Projection, *, device="cpu", exact=False, visits=None, tree=None):
@@ -557,24 +612,138 @@ def certify_together(parts, *, device="cpu", exact=False):
 
 
 class _Comparison:
-    """Alignment of the heat operators of two views, resolved with twice as many modes at every call."""
+    """What the walkers of two views have in common, resolved with twice as many modes at every call.
+
+    The other modes are not resolved. What they add is read from vectors that the walks carry along: the kept modes of the other view, the contrasts of
+    exposure and the centers, which tell their part in these exactly, and as many random vectors as there are modes at first, which tell their number. All
+    bounds that rest on the random ones hold together with probability 1 - 1 / n.
+    """
 
     def __init__(self, projection, device, exact=False, visits=None):
         self.device, self.n = device, len(projection.order)
-        self.prepared, self.views = _evidence_observations(projection, visits=visits), None
+        self.prepared, self.views = _evidence_observations(projection, visits=visits, device=device), None
         self.count = self.n if exact else int(np.ceil(tract_size(self.n) / np.sqrt(lifetime(self.n))))
         self.support = Support(0.0, 0.0, 0.0, 0, 0.0, 0.0)
         self.done = self.prepared is None
+        self.centers = None if self.done else for_order(projection, device=device)
+        if self.centers is not None and not self.centers.weight:
+            self.centers = None
+        self.probes, self.carried = self.count, None
+
+    def _others(self):
+        """The exposure contrasts followed by the centers, a panel at a time."""
+        instruments = self.prepared[1]
+        if instruments.table is None:
+            contrasts = instruments.contrasts
+            yield contrasts if self.centers is None else np.column_stack((contrasts, self.centers.basis))
+        else:
+            yield from instruments.table.panels()
+            if self.centers is not None:
+                yield self.centers.basis
+
+    def _sample(self, modes):
+        """Let both walks carry the random vectors to the end of a walker's life, and all others to the resolution that decides how long it is.
+
+        What a vector x has left after half a life is x'P^p x for p = life / 2, which takes a quarter of a life.
+        """
+        z, self.carried = probes(self.n, self.probes), []
+        for m in modes:
+            sample, seen = Carried(m.view, z), m.products(z)
+            self.carried.append((*self._trace(m, sample, seen), []))
+
+    def _trace(self, m, sample, seen):
+        steps = 0
+        while True:
+            steps += 1
+            moments = sample.go(steps)
+            m.rest = self._rest(m, moments, seen)
+            (_, life, _), decisive = m.life()
+            if 4 * steps >= life:
+                break
+        return min(steps, int(np.ceil(decisive / 2))), moments
+
+    def _rest(self, m, moments, seen):
+        """The sums over all modes left out. The moments of both views are asked for."""
+        doubt = np.log(self.n * 2.0 * (len(moments) - 1))
+        return Rest.sampled(m.unseen(moments, seen).mean(axis=1), m.values[-1], self.probes, doubt)
+
+    def _complete(self, modes, whole):
+        """What the walk of each view does with the kept modes of the other one, the contrasts and the centers."""
+        product, size = modes[0].columns.T @ modes[1].columns, 2 * len(self.prepared[1].inverse)
+        first = not whole and self.carried is None
+        if first:
+            self._sample(modes)
+        # Share each contrast panel across both views before releasing it.
+        blocks = [[], []]
+        for others in self._others():
+            for i, m in enumerate(modes):
+                blocks[i].append(m.columns.T @ others)
+                if first:
+                    steps, _, history = self.carried[i]
+                    history.append(m.view.carry(others, steps))
+        if first:
+            self.carried = [(steps, moments, np.column_stack(history)) for steps, moments, history in self.carried]
+        for m, pieces in zip(modes, blocks):
+            onto = np.column_stack(pieces)
+            m.onto, m.shadow = onto[:, :size], onto[:, size:].T
+        if whole:
+            for m, other in zip(modes, modes[::-1]):
+                m.rest, m.crossing, m.stray, m.taken = Rest.nothing(), Rest.nothing(len(other.values)), Rest.nothing(size), Rest.nothing(len(m.shadow))
+                m.inside = m.crossing
+            return product
+        if not first:
+            z = probes(self.n, self.probes)
+            for m, (_, moments, _) in zip(modes, self.carried):
+                m.rest = self._rest(m, moments, m.products(z))
+        for m, other, shared, (steps, _, moments) in zip(modes, modes[::-1], (product, product.T), self.carried):
+            self._stray(m, moments)
+            crossing = m.view.carry(other.columns, steps)
+            inside = None
+            if self.centers is not None:
+                columns = other.columns - self.centers.basis @ other.shadow
+                inside = m.view.carry(columns, steps)
+            self._cross(m, other, shared, crossing, inside)
+        return product
+
+    def _stray(self, m, moments):
+        size = m.onto.shape[1]
+        known = m.unseen(moments, np.column_stack((m.onto, m.shadow.T)))
+        m.stray = Rest(known[:, :size], m.values[-1])
+        m.taken = Rest(known[:, size:], m.values[-1])
+
+    @staticmethod
+    def _cross(m, other, shared, crossing, inside):
+        m.crossing = Rest(m.unseen(crossing, shared), m.values[-1])
+        if inside is not None:
+            m.inside = Rest(m.unseen(inside, shared - m.shadow.T @ other.shadow), m.values[-1])
+
+    def _resolved(self, count):
+        observations, _, _, mapped_errors = self.prepared
+        # Once a mode matrix spans more than one working tile, keep
+        # only one graph and one active basis on the device at a time.
+        if self.views is None and count < self.n and self.n > rows_per_block(count):
+            cp = cuda_array(self.device)
+            if cp is not None:
+                from ._resident import paired
+
+                found = paired(cp, self, count)
+                if found is not None:
+                    modes, product, self.carried = found
+                    return modes, product
+        if self.views is None:
+            self.views = [View.of(y, self.device, me) for y, me in zip(observations, mapped_errors)]
+        modes = [Modes(view, *view.spectrum(count)) for view in self.views]
+        return modes, self._complete(modes, count == self.n)
 
     def refine(self) -> Support:
         if not self.done:
-            observations, instruments, weight, mapped_errors = self.prepared
-            if self.views is None:
-                self.views = [_view(y, tract_size(self.n), self.device, mapped_error=me) for y, me in zip(observations, mapped_errors)]
+            _, instruments, weight, _ = self.prepared
             # The full solution takes less time than an iterative one for more than an eighth of the modes.
             count = self.n if 8 * self.count > self.n else self.count
-            a, b = (_heat(view, lifetime(self.n), count) for view in self.views)
-            resolved = min(len(a.weights), len(b.weights)) - 1
-            self.support = _compare(a, b, instruments, weight, resolved)
+            modes, product = self._resolved(count)
+            # The longer the walk, the less is left of what both views share.
+            shortest, guess, longest = zip(*(m.life()[0] for m in modes))
+            ends = {lives: _compare(modes, lives, instruments, weight, self.centers, product) for lives in {shortest, guess, longest}}
+            self.support = replace(ends[guess], lower=min(e.lower for e in ends.values()), upper=max(e.upper for e in ends.values()))
             self.done, self.count = count == self.n, 2 * count
         return self.support

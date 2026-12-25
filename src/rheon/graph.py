@@ -1,8 +1,10 @@
 """Finite-mass local transfer, including exact ties and component interfaces."""
 from __future__ import annotations
 
+import operator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 from scipy import sparse
@@ -10,7 +12,7 @@ from scipy.sparse import csgraph
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
-from .device import cores
+from .device import cores, cuda_array
 from .geometry import BLOCK_BYTES, EPS, blocks, squared_norm
 
 
@@ -18,6 +20,12 @@ def tract_size(n: int) -> int:
     """Balance the number of tracts n/k with the sample mass k per tract."""
     return min(n - 1, int(np.ceil(np.sqrt(n))))
 
+
+
+def mesh(n: int) -> int:
+    """Neighbors of every cell in the graphs that walkers move on. About log2 n of them keep all cells in one piece; with four times as many, walks do not
+    depend on the number any more. Never more than a tract."""
+    return min(tract_size(n), 4 * int(np.ceil(np.log2(n))))
 
 
 def lifetime(n: int) -> float:
@@ -57,7 +65,8 @@ def _dense_search(x, query, count, leave_out):
 
 
 def _tree_search(x, query, count, leave_out):
-    distance, index = cKDTree(x).query(query, k=count + int(leave_out), workers=cores())
+    tree = x if isinstance(x, cKDTree) else cKDTree(x)
+    distance, index = tree.query(query, k=count + int(leave_out), workers=cores())
     distance = distance.reshape(len(query), -1)
     index = index.reshape(len(query), -1)
     if leave_out:
@@ -273,17 +282,77 @@ def _cuda_search(x, query, count, leave_out, *, indices_only=False):
     return idx, d2
 
 
-def nearest(x, k, query=None, *, device="cpu", indices_only=False):
-    """Squared distances in increasing order. With no query leave self out."""
+def _in_few_dimensions(x):
+    """The tree has exact pruning; dense blocks are cheaper in many dimensions."""
+    return 0 < x.shape[1] and 2 ** min(x.shape[1], len(x).bit_length()) < len(x)
+
+
+def _within_reach(x, rank):
+    """The share of all cells that a tree could not exclude from the neighbors of a cell up to this rank.
+
+    Every level of the tree cuts the cells along one more axis, down to pieces of 16. So it can exclude no cell within that distance along the first axes.
+    """
+    n = len(x)
+    rows = x[np.linspace(0, n - 1, min(n, 64)).astype(np.int64)]
+    far = _dense_search(x, rows, rank + 1, False)[1][:, -1]
+    axes = np.argsort(-x.var(axis=0), kind="stable")[:max(1, n.bit_length() - 4)]
+    rows, found = rows[:, axes], 0
+    for sl in blocks(n, len(rows)):
+        found += np.count_nonzero(cdist(rows, x[sl][:, axes], "sqeuclidean") <= far[:, None])
+    return found / (n * len(rows))
+
+
+def nearest(x, k, query=None, *, device="cpu", indices_only=False, radius_at=None):
+    """Return k neighbors and squared distances in increasing order.
+
+    With no query leave self out. A positive one-based ``radius_at`` asks
+    for a third array: the squared distance at that rank for each query.
+    """
     leave_out = query is None
     if leave_out:
         query = x
-    if not 0 < k <= len(x) - int(leave_out):
+    k = operator.index(k)
+    available = len(x) - int(leave_out)
+    if not 0 < k <= available:
         raise ValueError("Invalid neighborhood size")
+    rank = k if radius_at is None else operator.index(radius_at)
+    if not 0 < rank <= available:
+        raise ValueError("Invalid radius rank")
+    search_device = device
     if device == "cuda":
+        from ._contacts import accelerated
+
+        result = accelerated(x, query, k, rank, leave_out)
+        if result is not None:
+            return result[:2] if radius_at is None else result
+        try:
+            import torch
+
+            has_torch_cuda = bool(torch.cuda.is_available())
+        except ImportError:
+            has_torch_cuda = False
+        if not has_torch_cuda:
+            search_device = "cpu"
+    if radius_at is not None:
+        if not leave_out or rank < k:
+            need = max(k, rank)
+            i, d = nearest(x, need, None if leave_out else query, device=search_device)
+            return i[:, :k].copy(), d[:, :k].copy(), d[:, rank - 1].copy()
+        n = len(x)
+        idx, d2, far = np.empty((n, k), np.int32), np.empty((n, k)), np.empty(n)
+        # The neighbors are the same. To visit a cell in a tree takes about as long as 16 of them in a product of matrices.
+        tree = cKDTree(x) if search_device != "cuda" and (_in_few_dimensions(x) or x.shape[1] and 16 * _within_reach(x, rank) < 1) else None
+        for sl in blocks(n, 2 * rank):
+            i, d = nearest(x, rank + 1, x[sl], device=search_device) if tree is None else _tree_search(tree, x[sl], rank + 1, False)
+            # Drop the row itself. Among more exact copies than neighbors it may be missing: then any of them.
+            own = i == np.arange(sl.start, sl.start + len(i))[:, None]
+            own[~own.any(axis=1), 0] = True
+            i, d = i[~own].reshape(-1, rank), d[~own].reshape(-1, rank)
+            idx[sl], d2[sl], far[sl] = i[:, :k], d[:, :k], d[:, -1]
+        return idx, d2, far
+    if search_device == "cuda":
         return _cuda_search(x, query, k, leave_out, indices_only=indices_only)
-    # The tree has exact pruning; dense blocks are cheaper in many dimensions.
-    if 2 ** min(x.shape[1], len(x).bit_length()) < len(x) and x.shape[1]:
+    if _in_few_dimensions(x):
         return _tree_search(x, query, k, leave_out)
     return _dense_search(x, query, k, leave_out)
 
@@ -306,31 +375,97 @@ class Neighborhood:
     directed: sparse.csr_matrix
     tied: np.ndarray
     tie_mass: sparse.csr_matrix | None
+    stride: float = 1.0
 
     def average(self, field):
-        """Integrate over the empirical tract including every tied neighbor."""
+        """Average over a tract: over the neighbors, as many times as steps between them lead to its edge."""
+        whole = int(self.stride)
+        for _ in range(whole):
+            field = self._mean(field)
+        part = self.stride - whole
+        return (1 - part) * field + part * self._mean(field) if part else field
+
+    def _mean(self, field):
+        """Integrate over the neighbors including every tied one."""
         n, k = self.index.shape
-        field = np.asarray(field)
+        field, threads = np.asarray(field), cores()
         out = np.empty(field.shape, dtype=float)
-        for sl in blocks(n, k * (field.size // n)):
-            out[sl] = field[self.index[sl]].mean(axis=1)
+
+        def part(sl):
+            np.mean(np.take(field, self.index[sl], axis=0), axis=1, out=out[sl])
+
+        with ThreadPoolExecutor(threads) as pool:
+            list(pool.map(part, blocks(n, threads * k * (field.size // n))))
         if len(self.tied):
             out[self.tied] = self.tie_mass @ field
         return out
 
 
-def neighborhood(x, k, *, device="cpu", mapped_error=0.0) -> Neighborhood:
-    """A fractional last shell gives exactly k observations before weighting."""
+@dataclass
+class Contacts:
+    """The nearest others of every cell, the closest first: those on the mesh and one more. `far` holds the squared distance to the edge of a tract, if a
+    tract reaches farther."""
+
+    index: np.ndarray | None
+    squared: np.ndarray | None
+    far: np.ndarray | None
+    packed: object | None = None
+
+    @property
+    def width(self):
+        return self.packed.width if self.packed is not None else self.index.shape[1]
+
+    def prefix(self, x, count):
+        if self.packed is not None:
+            return self.packed.prefix(x, count)
+        return self.index[:, :count], self.squared[:, :count]
+
+    @classmethod
+    def shared(cls, x, *, device):
+        """Store only neighbor IDs between uses, when the search supports it."""
+        cp = cuda_array(device)
+        if cp is not None:
+            from ._mesh import Packed
+
+            table = Packed.of(cp, x)
+            if table is not None:
+                return cls(None, None, table.far, table)
+        return cls.of(x, device=device)
+
+    @classmethod
+    def of(cls, x, *, device="cpu"):
+        n = len(x)
+        k, tract = mesh(n), tract_size(n)
+        count = min(k + 1, n - 1)
+        return cls(*(nearest(x, count, device=device, radius_at=tract) if k < tract else (*nearest(x, count, device=device), None)))
+
+
+def neighborhood(x, k=None, *, device="cpu", mapped_error=0.0, near=None) -> Neighborhood:
+    """A fractional last shell gives exactly k observations before weighting.
+
+    Without k these are the neighbors on the mesh. Then `stride` is the number of steps between them that lead as far as one step to the cells of a whole
+    tract: a walk covers ground with the square of its steps. `near` holds the contacts of these cells if they have been found already.
+    """
     n, d = x.shape
-    count = min(k + 1, n - 1)
-    idx, d2 = nearest(x, count, device=device)
+    far, count = None, min((mesh(n) if k is None else k) + 1, n - 1)
+    if k is None and near is None:
+        near = Contacts.of(x, device=device)
+    if near is not None and near.width >= count:
+        idx, d2 = near.prefix(x, count)
+        far = near.far if k is None else None
+    else:
+        idx, d2 = nearest(x, count, device=device)
+    k = mesh(n) if k is None else k
     # Projection can map distinct observations to the same point. Before
     # normalizing by a local radius, collapse distances below the combined
     # error of the two coordinates (each a length-max(n,d) reduction).
     err = max(n, d) * EPS * np.sqrt(np.max(squared_norm(x))) + mapped_error
     zero = (2 * err) ** 2
     d2[d2 <= zero] = 0.0
-    radius = np.sqrt(d2[:, k - 1])
+    radius, stride = np.sqrt(d2[:, k - 1]), 1.0
+    if far is not None and np.any(radius):
+        near = radius > 0
+        stride = float(np.exp(np.mean(np.log(far[near] / d2[near, k - 1]))))
     # A squared distance is at most 4 times the largest squared radius.
     # Compare *two* of them, allowing for subtraction, squaring and the
     # dimension-d reduction in the usual floating point gamma bound.
@@ -342,7 +477,7 @@ def neighborhood(x, k, *, device="cpu", mapped_error=0.0) -> Neighborhood:
     wt = np.empty((n, k), dtype=np.float64)
     idx_csr = None
     pre_sorted = False
-    if device == "cuda" and n * k > 1_000_000:
+    if device == "cuda" and n * k > 1_000_000 and cuda_array(device) is None:
         import torch
         sort_on_gpu = len(ambiguous) == 0 and n < (1 << 31)
         if sort_on_gpu:
@@ -406,7 +541,7 @@ def neighborhood(x, k, *, device="cpu", mapped_error=0.0) -> Neighborhood:
         edges.eliminate_zeros()
     if not edges.has_sorted_indices:
         edges.sort_indices()
-    return Neighborhood(idx, d2, radius, edges, ambiguous, ties)
+    return Neighborhood(idx, d2, radius, edges, ambiguous, ties, stride)
 
 
 def _closest_pair(x, a, b):
@@ -477,81 +612,88 @@ def _pairs_within(x, a, b, cap, hint):
 def _interfaces(x, labels, groups, local):
     """All nearest outgoing pairs of each component, including ties.
 
-    Ignore rows whose known neighbors already certify no shorter external
-    edge exists. When an unknown neighbor could share a minimum, prune
-    candidate components by enclosing-ball triangle inequality before
-    collecting all tied pairs within the floating-point error shell.
+    A contact i -> j is a candidate for *both* components. A still
+    unknown pair must be absent from both lists: its distance must be
+    at least the last listed distance at each end. Consequently only
+    those rows, on both sides of a cut, need a geometric pair search.
     """
+    n = len(x)
+
+    def nominations(cap=None):
+        for sl in blocks(n, local.index.shape[1], item_bytes=32):
+            other = labels[local.index[sl]] != labels[sl, None]
+            row, rank = np.nonzero(other)
+            i = row + sl.start
+            yield i, local.index[i, rank], local.squared[i, rank]
+
+    best = np.full(groups, np.inf)
+    for i, j, dist in nominations():
+        np.minimum.at(best, labels[i], dist)
+        np.minimum.at(best, labels[j], dist)
+    return _complete_interfaces(x, labels, local.squared[:, -1], best, nominations)
+
+
+def _complete_interfaces(x, labels, kth, best, nominations):
+    """Expand the shortlist by every other pair that can set an outgoing radius."""
+    groups = len(best)
     n, d = x.shape
     error = 2 * max(n, d) * EPS * np.sqrt(np.max(squared_norm(x)))
-    outside = labels[local.index] != labels[:, None]
-    crosses = outside.any(axis=1)
-    rank = np.argmax(outside, axis=1)
-    cost = np.where(crosses, local.squared[np.arange(n), rank], np.inf)
-    best = np.full(groups, np.inf)
-    np.minimum.at(best, labels, cost)
 
     def limit(distance):
         # Each of two distances can move by the error of both endpoints.
         return (np.sqrt(distance) + 2 * error) ** 2
 
-    boundary = limit(best)[labels]
-    unknown = local.squared[:, -1] <= boundary
-    need_mask = np.zeros(groups, dtype=bool)
-    need_mask[labels[unknown]] = True
-    keep = outside & (~need_mask[labels])[:, None] & (local.squared <= boundary[:, None])
-    i_k, rk_k = np.nonzero(keep)
-    source = [i_k]
-    target = [local.index[i_k, rk_k]]
-    values = [local.squared[i_k, rk_k]]
-    need = np.flatnonzero(need_mask)
+    cap = limit(best)
+    source, target, values = [], [], []
+
+    def collect(i, j, dist):
+        keep = dist <= cap[labels[i]]
+        source.append(i[keep])
+        target.append(j[keep])
+        values.append(dist[keep])
+
+    for i, j, dist in nominations(cap):
+        collect(i, j, dist)
+        collect(j, i, dist)
+
+    least = np.full(groups, np.inf)
+    np.minimum.at(least, labels, kth)
+    first = np.argmin(least)
+    opposite = np.full(groups, least[first])
+    opposite[first] = np.min(least[np.arange(groups) != first], initial=np.inf)
+    # Expand once more for comparison of a listed and a recomputed distance.
+    reach = limit(cap)
+    need = np.flatnonzero(np.maximum(least, opposite) <= reach)
     if len(need):
-        order_all = np.argsort(labels, kind="stable")
-        members = np.split(order_all, np.flatnonzero(np.diff(labels[order_all])) + 1)
-        centers = np.array([x[m].mean(axis=0) for m in members])
-        radii = np.array([float(np.sqrt(squared_norm(x[m] - c).max())) for m, c in zip(members, centers)])
-        margin = 1.0 - float(np.sqrt(EPS))
-        floor = np.maximum(0.0, cdist(centers, centers, "euclidean") - radii[:, None] - radii[None, :]) * margin
-        known = {}
-        # Pass 1: discover exact minimum outgoing distance for every needing component.
-        for g in need.tolist():
-            for h in np.argsort(floor[g], kind="stable").tolist():
-                if h == g:
-                    continue
-                if floor[g, h] * floor[g, h] > limit(best[g]):
-                    break
-                key = (g, h) if g < h else (h, g)
-                if key not in known:
-                    known[key] = _closest_pair(x, members[key[0]], members[key[1]])
-                dist = known[key][0]
-                if dist < best[g]:
-                    best[g] = dist
-                if dist < best[h]:
-                    best[h] = dist
-        # Pass 2: collect all tied pairs within limit(best[g]) across all candidate components.
-        for g in need.tolist():
-            cap = float(limit(best[g]))
-            for h in np.argsort(floor[g], kind="stable").tolist():
-                if h == g:
-                    continue
-                if floor[g, h] * floor[g, h] > cap:
-                    break
-                key = (g, h) if g < h else (h, g)
-                if key not in known:
-                    known[key] = _closest_pair(x, members[key[0]], members[key[1]])
-                d2_min, u, v = known[key]
-                if d2_min > cap:
-                    continue
-                hint = (d2_min, u, v) if g < h else (d2_min, v, u)
-                pi, pj, pv = _pairs_within(x, members[g], members[h], cap, hint)
-                if len(pi):
-                    source.append(pi)
-                    target.append(pj)
-                    values.append(pv)
+        by_radius = np.argsort(kth, kind="stable")
+        radii = kth[by_radius]
+        for g in need:
+            rows = by_radius[:np.searchsorted(radii, reach[g], side="right")]
+            inside = labels[rows] == g
+            a, b = rows[inside], rows[~inside]
+            hint = _closest_pair(x, a, b)
+            best[g] = min(best[g], hint[0])
+            cap[g] = limit(best[g])
+            collect(*_pairs_within(x, a, b, cap[g], hint))
     i, j, dist = map(np.concatenate, (source, target, values))
-    mask = dist <= limit(best)[labels[i]]
-    order = np.argsort(labels[i[mask]], kind="stable")
-    return i[mask][order], j[mask][order], dist[mask][order]
+    keep = dist <= cap[labels[i]]
+    i, j, dist = i[keep], j[keep], dist[keep]
+    # A pair may be listed at both ends, or also found by the pair search.
+    # It contributes exactly once to each component's outgoing mass.
+    order = np.lexsort((dist, j, i, labels[i]))
+    new = np.ones(len(order), dtype=bool)
+    new[1:] = (np.diff(i[order]) != 0) | (np.diff(j[order]) != 0)
+    take = order[new]
+    return i[take], j[take], dist[take]
+
+
+def _bridging(pairs, labels, groups, radius):
+    a, b, dist = pairs
+    length = np.sqrt(dist)
+    wt = _kernel(dist, np.maximum(radius[a], length), np.maximum(radius[b], length))
+    # One unit of bridge mass per component, divided over the shell.
+    wt /= np.bincount(labels[a], minlength=groups)[labels[a]]
+    return a, b, wt
 
 
 def connected(x, matrix, local):
@@ -560,13 +702,9 @@ def connected(x, matrix, local):
     groups, labels = csgraph.connected_components(graph)
     initial = groups
     while groups > 1:
-        a, b, dist = _interfaces(x, labels, groups, local)
-        length = np.sqrt(dist)
-        wt = _kernel(dist, np.maximum(local.radius[a], length),
-                     np.maximum(local.radius[b], length))
-        # One unit of bridge mass per component, divided over the shell.
+        pairs = _interfaces(x, labels, groups, local)
+        a, b, wt = _bridging(pairs, labels, groups, local.radius)
         # Reciprocal nominations describe one edge, not two bridges.
-        wt /= np.bincount(labels[a], minlength=groups)[labels[a]]
         edge = sparse.csr_matrix((wt, (a, b)), shape=graph.shape)
         graph = graph + edge.maximum(edge.T)
         previous = groups
@@ -633,6 +771,18 @@ class Transfer:
     symmetric: sparse.csr_matrix
     degree: np.ndarray
     components: int
+    stride: float = 1.0
+
+    def for_modes(self, device):
+        return self.symmetric
+
+    def for_flow(self):
+        return self
+
+    @property
+    def life(self):
+        """Steps that a walker lives."""
+        return self.stride * lifetime(len(self.degree))
 
 
 def transport(x, local, *, consume_directed: bool = False) -> Transfer:
@@ -642,8 +792,17 @@ def transport(x, local, *, consume_directed: bool = False) -> Transfer:
         local.directed = None
     w, components = connected(x, mutual, local)
     del mutual
+    return _transfer(w, components, local.stride)
+
+
+def _transfer(w, components, stride):
     w, _ = normalized(w, inplace=True)
     h, degree = normalized(w)
+    p = _transition(w, degree)
+    return Transfer(w, p, h, degree, components, stride)
+
+
+def _transition(w, degree):
     p = sparse.csr_matrix(
         (w.data.astype(np.float64, copy=True), w.indices, w.indptr),
         shape=w.shape,
@@ -651,4 +810,65 @@ def transport(x, local, *, consume_directed: bool = False) -> Transfer:
     )
     if p.nnz:
         scale_csr_rows_inplace(p.data, p.indptr, 1.0 / degree)
-    return Transfer(w, p, h, degree, components)
+    return p
+
+
+class StagedTransfer(Transfer):
+    """An owned connected graph. Retain one host matrix until flow.
+
+    The density-corrected affinity suffices for all three products. A
+    fallback that needs a host transition or symmetric operator can
+    materialize it on demand. Once the last affinity consumer finishes,
+    reuse its storage for the transition saved with the fitted model.
+    """
+
+    def __init__(self, weight, components, stride):
+        self.weight, _ = normalized(weight, inplace=True)
+        self.degree = np.asarray(self.weight.sum(axis=1)).ravel()
+        if np.any(self.degree <= 0):
+            raise ValueError("Zero degree in transfer operator")
+        self.components = components
+        self.stride = stride
+
+    @cached_property
+    def symmetric(self):
+        return normalized(self.weight)[0]
+
+    @cached_property
+    def p(self):
+        return _transition(self.weight, self.degree)
+
+    def for_modes(self, device):
+        from ._cosine import _workspace
+        from .device import Connected, cuda_array, device_product
+
+        cp, w = cuda_array(device), self.weight
+        if cp is not None and device_product(w.data.nbytes + w.indices.nbytes):
+            try:
+                with _workspace(cp):
+                    return Connected(cp, w, self.degree)
+            except cp.cuda.memory.OutOfMemoryError:
+                pass
+        return self.symmetric
+
+    def for_flow(self):
+        """Consume the last affinity, reusing it as a Markov matrix."""
+        if "p" not in self.__dict__:
+            w = self.weight
+            scale_csr_rows_inplace(w.data, w.indptr, 1.0 / self.degree)
+            self.p = w
+        self.weight = None
+        return Transfer(None, self.p, None, self.degree, self.components, self.stride)
+
+
+def edge_blocks(w, width):
+    """Contiguous row ranges, bounded by an edge block or one long row."""
+    from .geometry import rows_per_block
+
+    count, ptr = rows_per_block(width), w.indptr
+    lo = 0
+    while lo < w.shape[0]:
+        cap = int(ptr[lo]) + count
+        hi = max(lo + 1, int(np.searchsorted(ptr, cap, side="right")) - 1)
+        yield slice(lo, hi), slice(ptr[lo], ptr[hi])
+        lo = hi

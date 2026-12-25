@@ -16,9 +16,10 @@ def test_no_resolved_motion_is_not_a_single_observation(gap, d):
     assert model.abstained_
     assert model.support_["bits"] == 0
     assert model.support_["upper"] == 0
+    # Without a resolved direction the measured distances themselves make the graph, not an empty map in which all cells are one.
     distance = np.linalg.norm(z - z[0], axis=1)
-    distance /= distance.max()
-    np.testing.assert_allclose(model.root_distance_, distance, atol=1.e-12, rtol=0.)
+    assert len(np.unique(model.root_distance_)) > len(z) / 2
+    assert np.corrcoef(model.root_distance_, distance)[0, 1] > .5
     np.testing.assert_array_equal(model.transform(z)["root_distance"], model.root_distance_)
 
 
