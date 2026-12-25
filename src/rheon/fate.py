@@ -8,6 +8,7 @@ from scipy import sparse
 from scipy.special import xlogy
 
 from .arrival import _gpu_batched_cg
+from .device import action
 from .geometry import EPS, squared_norm
 from .graph import Transfer, scale_csr_cols_inplace, scale_csr_rows_inplace, normalized
 from .kinetic import Harmonics
@@ -137,118 +138,116 @@ def terminals(mass):
 
 
 def _cell_graph_tip_barrier(phi: np.ndarray, graph_csr: sparse.csr_matrix, tips: dict[int, int], cand: np.ndarray) -> dict[int, float]:
-    """Exact 0-D superlevel persistence barrier of candidate basin tips on the sparse cell graph.
+    """How far the potential falls from every candidate tip to the pass that leads to a higher one (superlevel persistence on the cell graph).
 
-    Runs in O(nnz + n log n) time with zero magic constants. Any internal stage basin
-    sitting on a monotone uphill ramp into a strictly higher downstream terminal has
-    barrier == 0.0 identically; true terminal branches separated by a fork saddle have
-    strictly positive barrier > 0.0.
+    An internal stage on a monotone way up to a higher terminal has the barrier zero; a branch of its own has a positive one. The highest tip falls to the
+    lowest potential. Every cell climbs to its highest neighbor, which leads to one summit. Between two summits only the highest pass matters.
     """
-    n = len(phi)
+    lowest = float(np.min(phi)) if len(phi) else 0.0
+    barrier = {int(k): float(phi[tips[int(k)]]) - lowest if len(cand) > 1 else float(np.max(phi)) - lowest if len(phi) else 0.0 for k in cand}
     if len(cand) <= 1:
-        span = float(np.max(phi) - np.min(phi)) if n > 0 else 0.0
-        return {int(k): span for k in cand}
-    indptr, indices = graph_csr.indptr, graph_csr.indices
+        return barrier
+    n, start, index = len(phi), graph_csr.indptr, graph_csr.indices
     tol = EPS * n * max(float(np.max(np.abs(phi))), 1.0)
-    order = np.argsort(-phi, kind="mergesort")
-    parent = np.arange(n, dtype=np.int32)
-    best_c = np.full(n, -1, dtype=np.int32)
-    v_to_ks: dict[int, list[int]] = {}
-    barrier: dict[int, float] = {}
-    p_min = float(np.min(phi))
-    for k in cand:
-        ki = int(k)
-        vk = int(tips[ki])
-        best_c[vk] = vk
-        v_to_ks.setdefault(vk, []).append(ki)
-        barrier[ki] = float(phi[vk] - p_min)
-    active = np.zeros(n, dtype=bool)
-    for u in order:
-        ui = int(u)
-        active[ui] = True
-        s0, s1 = int(indptr[ui]), int(indptr[ui + 1])
-        if s0 == s1:
+    # Among equal potentials the lower index is higher, so that no two cells are equal.
+    height = np.empty(n, dtype=np.int64)
+    height[np.argsort(-phi, kind="stable")] = np.arange(n)[::-1]
+    summit = np.arange(n)
+    rows = np.flatnonzero(np.diff(start))
+    best = np.maximum.reduceat(height[index], start[rows])
+    cell = np.empty(n, dtype=np.int64)
+    cell[height] = np.arange(n)
+    summit[rows] = np.where(best > height[rows], cell[best], rows)
+    while np.any(summit[summit] != summit):
+        summit = summit[summit]
+    # The highest pass between any two summits.
+    row = np.repeat(np.arange(n), np.diff(start))
+    cross = summit[row] != summit[index]
+    a, b, level = summit[row[cross]], summit[index[cross]], np.minimum(height[row[cross]], height[index[cross]])
+    order = np.argsort(-level, kind="stable")
+    pair = np.minimum(a, b)[order] * n + np.maximum(a, b)[order]
+    first = np.sort(order[np.unique(pair, return_index=True)[1]])
+    first = first[np.argsort(-level[first], kind="stable")]
+    passes = [(int(level[t]), 0, int(a[t]), int(b[t])) for t in first]
+    # From the top down: a tip that appears where a higher one can be reached has the barrier zero.
+    events = sorted(passes + [(int(height[tips[int(k)]]), 1, int(k), int(summit[tips[int(k)]])) for k in cand], reverse=True)
+    parent, leader = {}, {}
+
+    def root(v):
+        while parent.setdefault(v, v) != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+    for at, is_tip, u, v in events:
+        if is_tip:
+            v = root(v)
+            top = leader.setdefault(v, [u])[0]
+            if top != u:
+                if tips[top] == tips[u]:
+                    leader[v].append(u)
+                elif phi[tips[u]] < phi[tips[top]] - tol:
+                    barrier[u] = 0.0
             continue
-        ru = ui
-        while parent[ru] != ru:
-            parent[ru] = parent[parent[ru]]
-            ru = int(parent[ru])
-        roots = [ru]
-        for idx_nb in range(s0, s1):
-            v = int(indices[idx_nb])
-            if not active[v] or v == ui:
-                continue
-            rv = v
-            while parent[rv] != rv:
-                parent[rv] = parent[parent[rv]]
-                rv = int(parent[rv])
-            if rv not in roots:
-                roots.append(rv)
-        if len(roots) <= 1:
+        u, v = root(u), root(v)
+        if u == v:
             continue
-        with_c = [r for r in roots if best_c[r] >= 0]
-        if len(with_c) <= 1:
-            winner = with_c[0] if with_c else roots[0]
-            for r in roots:
-                if r != winner:
-                    parent[r] = winner
-        else:
-            with_c.sort(key=lambda r: (-float(phi[best_c[r]]), int(best_c[r])))
-            winner = with_c[0]
-            top_v = int(best_c[winner])
-            for r in roots:
-                if r == winner:
-                    continue
-                if best_c[r] >= 0 and float(phi[best_c[r]]) < float(phi[top_v]) - tol:
-                    bv = int(best_c[r])
-                    bar = float(phi[bv] - phi[ui])
-                    for kk in v_to_ks.get(bv, []):
-                        if bar < barrier[kk]:
-                            barrier[kk] = bar
-                parent[r] = winner
+        if u in leader and v in leader:
+            if (-phi[tips[leader[u][0]]], tips[leader[u][0]]) > (-phi[tips[leader[v][0]]], tips[leader[v][0]]):
+                u, v = v, u
+            low, high = tips[leader[v][0]], tips[leader[u][0]]
+            if phi[low] < phi[high] - tol:
+                for k in leader[v]:
+                    barrier[k] = min(barrier[k], float(phi[low] - phi[cell[at]]))
+        elif v in leader:
+            u, v = v, u
+        parent[v] = u
     return barrier
 
 
-def _safe_norm(v: np.ndarray) -> float:
-    scale = float(np.max(np.abs(v))) if v.size else 0.0
-    if scale == 0.0 or not np.isfinite(scale):
-        return scale
-    return scale * float(np.linalg.norm(v / scale))
+def _norms(x: np.ndarray) -> np.ndarray:
+    """Lengths of columns whose squares may leave the range of floating point numbers."""
+    scale = np.max(np.abs(x), axis=0, initial=0.0)
+    usable = np.isfinite(scale) & (scale > 0)
+    return np.where(usable, scale * np.sqrt(squared_norm((x / np.where(usable, scale, 1.0)).T)), scale)
 
 
-def _normalized_cg(op, rhs: np.ndarray, tol: float, maxiter: int) -> tuple[np.ndarray, bool]:
-    """Scale-free conjugate gradient keeping unit residual and direction vectors."""
-    x = np.zeros_like(rhs, dtype=np.float64)
-    gamma = _safe_norm(rhs)
-    if not np.isfinite(gamma):
-        return x, False
-    if gamma <= tol:
-        return x, True
-    r_hat = rhs / gamma
-    q_hat = r_hat.copy()
-    rho = 1.0
+def _normalized_cg(op, rhs: np.ndarray, tol: np.ndarray, maxiter: int) -> tuple[np.ndarray, np.ndarray]:
+    """Conjugate gradients for several right sides at once, keeping unit residuals and directions. Returns the solutions and which of them converged."""
+    solution = np.zeros_like(rhs, dtype=np.float64)
+    converged = np.zeros(rhs.shape[1], dtype=bool)
+    gamma = _norms(rhs)
+    converged[gamma <= tol] = True
+    column = np.flatnonzero(np.isfinite(gamma) & ~converged)
+    gamma, x = gamma[column], np.zeros((len(rhs), len(column)))
+    r_hat = rhs[:, column] / gamma
+    q_hat, rho = r_hat.copy(), np.ones(len(column))
     for _ in range(maxiter):
+        if not len(column):
+            break
         aq = op @ q_hat
-        delta = float(q_hat @ aq)
-        if not np.isfinite(delta) or delta <= 0.0:
-            return x, False
-        step = rho / delta
+        delta = np.einsum("ij,ij->j", q_hat, aq)
+        go = np.isfinite(delta) & (delta > 0)
+        step = np.divide(rho, delta, out=np.zeros_like(rho), where=go)
         x += (gamma * step) * q_hat
-        w = r_hat - step * aq
-        eta = _safe_norm(w)
-        if not np.isfinite(eta):
-            return x, False
-        gamma *= eta
-        if gamma <= tol or eta == 0.0:
-            return x, True
-        r_hat = w / eta
+        aq *= step
+        w = r_hat - aq
+        eta = _norms(w)
+        go &= np.isfinite(eta)
+        gamma = gamma * np.where(go, eta, 1.0)
+        ready = go & ((gamma <= tol[column]) | (eta == 0.0))
+        converged[column[ready]] = True
+        r_hat = w / np.where(eta > 0, eta, 1.0)
         u = rho * r_hat + eta * q_hat
-        nu = _safe_norm(u)
-        if not np.isfinite(nu) or nu == 0.0:
-            return x, False
-        q_hat = u / nu
-        rho /= nu
-    return x, False
+        nu = _norms(u)
+        go &= ~ready & np.isfinite(nu) & (nu > 0)
+        q_hat = u / np.where(nu > 0, nu, 1.0)
+        rho = rho / np.where(nu > 0, nu, 1.0)
+        if not go.all():
+            solution[:, column[~go]] = x[:, ~go]
+            column, gamma, rho = column[go], gamma[go], rho[go]
+            x, r_hat, q_hat = x[:, go], r_hat[:, go], q_hat[:, go]
+    solution[:, column] = x
+    return solution, converged
 
 
 def committors(weight, accept, time, *, device: str = "cpu"):
@@ -278,52 +277,41 @@ def committors(weight, accept, time, *, device: str = "cpu"):
 
     lu = positive_factor(op)
     if lu is not None:
-        answer = lu.solve(rhs) / root[:, None]
+        answer = lu.solve(rhs)
     else:
-        if device == "cuda" and n > 4096:
-            answer, ok = _gpu_batched_cg(op, rhs, tol=EPS)
-            for j in np.flatnonzero(~ok):
-                tol_j = EPS * root_min * max(_safe_norm(rates[:, j]), 1.0)
-                field, conv = _normalized_cg(op, rhs[:, j], tol_j, maxiter)
-                if not conv:
-                    raise ArithmeticError("Absorption equation did not converge")
-                answer[:, j] = field
-        else:
-            answer = np.empty_like(rhs)
-            for j in range(targets):
-                tol_j = EPS * root_min * max(_safe_norm(rates[:, j]), 1.0)
-                field, conv = _normalized_cg(op, rhs[:, j], tol_j, maxiter)
-                if not conv:
-                    raise ArithmeticError("Absorption equation did not converge")
-                answer[:, j] = field
-        answer /= root[:, None]
+        answer, ok = _gpu_batched_cg(op, rhs, tol=EPS) if device == "cuda" and n > 4096 else (np.zeros_like(rhs), np.zeros(targets, dtype=bool))
+        op = action(op, "cpu")
+        rest = np.flatnonzero(~ok)
+        if len(rest):
+            answer[:, rest], ok = _normalized_cg(op, rhs[:, rest], EPS * root_min * np.maximum(_norms(rates[:, rest]), 1.0), maxiter)
+            if not ok.all():
+                raise ArithmeticError("Absorption equation did not converge")
+    answer /= root[:, None]
 
     # Physical-unit backward residual refinement (acts only when residual exceeds
     # floating-point roundoff for the longest row, repeating only while strictly decreasing).
+    def state(field, j):
+        """Residual, its largest entry, and the largest that rounding explains."""
+        residual = rates[:, j] - diag_phys * field + q_mat @ field
+        scale = float(np.max(diag_phys * np.abs(field) + (q_mat @ np.abs(field)) + np.abs(rates[:, j])))
+        return residual, float(np.max(np.abs(residual))), gamma_row * max(scale, 1.0)
+
     for j in range(targets):
-        f = answer[:, j]
-        res = rates[:, j] - diag_phys * f + q_mat @ f
-        scale_eq = float(np.max(diag_phys * np.abs(f) + (q_mat @ np.abs(f)) + np.abs(rates[:, j])))
-        err = float(np.max(np.abs(res)))
-        thresh = gamma_row * max(scale_eq, 1.0)
+        residual, err, thresh = state(answer[:, j], j)
         while err > thresh:
-            corr_rhs = res * root
+            target = residual * root
             if lu is not None:
-                dy = lu.solve(corr_rhs)
+                change = lu.solve(target)
             else:
-                tol_c = EPS * root_min * max(_safe_norm(res), EPS)
-                dy, conv = _normalized_cg(op, corr_rhs, tol_c, maxiter)
-                if not conv:
+                change, ok = _normalized_cg(op, target[:, None], EPS * root_min * np.maximum(_norms(residual[:, None]), EPS), maxiter)
+                if not ok[0]:
                     break
-            cand = f + dy / root
-            cand_res = rates[:, j] - diag_phys * cand + q_mat @ cand
-            cand_err = float(np.max(np.abs(cand_res)))
-            if not np.isfinite(cand_err) or cand_err >= err:
+                change = change[:, 0]
+            better = answer[:, j] + change / root
+            residual, new, bound = state(better, j)
+            if not np.isfinite(new) or new >= err:
                 break
-            f, res, err = cand, cand_res, cand_err
-            scale_eq = float(np.max(diag_phys * np.abs(f) + (q_mat @ np.abs(f)) + np.abs(rates[:, j])))
-            thresh = gamma_row * max(scale_eq, 1.0)
-        answer[:, j] = f
+            answer[:, j], err, thresh = better, new, bound
 
     tol = np.sqrt(EPS)
     if (not np.isfinite(answer).all() or answer.min() < -tol

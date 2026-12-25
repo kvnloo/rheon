@@ -151,7 +151,9 @@ class _Curve:
                 live, pull = live[closer], pull[closer]
                 u[live], best[live] = new[live], np.abs(pull)
                 curved = _power(bend[live], u[live])
-                area[sl.start + live] = curved / np.maximum(_power(self.pace[k[live]], u[live]), np.finfo(float).tiny)
+                pace_v = _power(self.pace[k[live]], u[live])
+                safe_p = pace_v > np.abs(curved) / np.finfo(float).max
+                area[sl.start + live] = np.divide(curved, pace_v, out=np.full_like(curved, np.inf), where=safe_p)
                 step = np.where(curved > 0, pull / np.where(curved > 0, curved, 1.0), np.sign(pull))
                 new[live] = np.clip(u[live] - step, -1 / GRID, 1 / GRID)
             share[sl], squared[sl] = _power(self.way[k], u) % 1.0, np.maximum(2 * _power(series, u), 0.0)
@@ -286,7 +288,7 @@ def _crest(y, corner, birth, tube, dims, noise):
     # The curve must still lead once around the hole, as the way that it started from does.
     place = curve.along(corner)[0]
     turns = np.sum((np.roll(place, -1) - place + 0.5) % 1.0 - 0.5)
-    return (curve, scatter, share, at) if round(abs(turns)) == 1 else None
+    return (curve, scatter, share, at, squared, reach) if round(abs(turns)) == 1 else None
 
 
 def _parted(place, label, at, blur):
@@ -313,13 +315,15 @@ def _parted(place, label, at, blur):
     return logsumexp(odds) > np.log(len(odds))
 
 
-def detect_cycles(projection, *, tree=None, device="cpu"):
+def detect_cycles(projection, *, tree=None, device="cpu", return_weight: bool = False):
     """Number of closed loops, and the phase on the most evident one of every cell in a group that holds a loop (nan elsewhere).
 
-    `tree` holds the groups of the cells, if they are known.
+    `tree` holds the groups of the cells, if they are known. When ``return_weight=True``, also
+    returns the continuous loop-tube membership weight in ``[0, 1]`` derived from each cell's
+    squared orthogonal distance to the certified loop spline relative to its tube radius ``reach``.
     """
     n, w = len(projection.order), projection.reliability
-    none = 0, np.full(n, np.nan)
+    none = (0, np.full(n, np.nan), np.zeros(n, dtype=np.float64)) if return_weight else (0, np.full(n, np.nan))
     w = w[w > 0]
     if len(w) < 2:
         return none
@@ -337,7 +341,7 @@ def detect_cycles(projection, *, tree=None, device="cpu"):
     # Noise along the ring blurs a gap; across the ring it has this many dimensions of the same size, where it can be measured if it is not known.
     top = w.max()**2
     dims, noise = w @ w / top - 1, projection.noise * top
-    count, phase, through = 0, None, np.zeros(n, dtype=bool)
+    count, phase, loop_w, through = 0, None, None, np.zeros(n, dtype=bool)
     for birth, death, _ in holes:
         path = _ring(d, birth)
         if path is None:
@@ -346,7 +350,7 @@ def detect_cycles(projection, *, tree=None, device="cpu"):
         fit = _crest(y, y[pick[path]], birth, max(birth, death / 2), dims, noise)
         if fit is None:
             continue
-        curve, scatter, share, at = fit
+        curve, scatter, share, at, squared, reach = fit
         if tree is None:
             tree = groups(projection, device=device)
         group = tree.likely()
@@ -357,4 +361,15 @@ def detect_cycles(projection, *, tree=None, device="cpu"):
         count += 1
         if phase is None:
             phase = 2 * np.pi * share
-    return (count, np.where(through, phase[copy.reshape(-1)], np.nan)) if count else none
+            if reach > 0.0:
+                loop_w = np.where(squared <= reach, 1.0, np.exp(-0.5 * (squared - reach) / reach))
+            else:
+                loop_w = np.ones_like(squared, dtype=np.float64)
+    if not count:
+        return none
+    flat_copy = copy.reshape(-1)
+    ph_out = np.where(through, phase[flat_copy], np.nan)
+    if return_weight:
+        lw_out = np.where(through, loop_w[flat_copy], 0.0)
+        return count, ph_out, lw_out
+    return count, ph_out

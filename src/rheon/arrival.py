@@ -6,9 +6,10 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import dijkstra
-from scipy.sparse.linalg import cg
+from scipy.sparse.linalg import LinearOperator, cg
 from scipy.special import softmax
 
+from .device import action, to_cuda_csr
 from .geometry import EPS, midrank, precision_groups, squared_norm
 from .graph import Neighborhood, Transfer, tract_size
 from .kinetic import Harmonics, lifetime
@@ -87,46 +88,120 @@ def _log_resolvent(p, index, decay):
 
 
 def _scaled_green(matrix, index, gap):
-    """Log of a column of the positive inverse, including subnormals."""
+    """Log of columns of the positive inverse, including subnormals; one column for a single index. A column that fails is nan."""
+    poles = np.atleast_1d(np.asarray(index, dtype=np.int64))
     n = matrix.shape[0]
-    x = np.zeros(n)
-    result = np.empty(n)
-    live = np.ones(n, dtype=bool)
-    r = np.zeros(n)
-    r[index] = 1.0
+    result = np.full((n, len(poles)), np.nan)
+    column = np.arange(len(poles))                                                      # the poles that are still solved
+    x, live = np.zeros((n, len(poles))), np.ones((n, len(poles)), dtype=bool)
+    r = np.zeros((n, len(poles)))
+    r[poles, column] = 1.0
     p = r.copy()
-    amplitude = correction = 0.0
+    amplitude, correction = np.zeros(len(poles)), np.zeros(len(poles))
     for step in range(1, n + 1):
-        action = matrix @ p
-        gain = 1.0 / (p @ action)
+        image = matrix @ p
+        gain = 1.0 / np.einsum("ij,ij->j", p, image)
         x += gain * p
-        residual = r - gain * action
-        c = np.linalg.norm(residual)
-        done = live if step == n or c == 0 else live & (x > c / (EPS * gap))
-        if np.any(done):
-            if np.any(x[done] <= 0):
-                return None
-            result[done] = np.log(x[done]) + amplitude
-            live[done] = False
-            if not np.any(live):
-                return result
+        image *= gain
+        r -= image
+        c = np.sqrt(squared_norm(r.T))
+        with np.errstate(divide="ignore"):
+            done = live & (x > np.where((c == 0) | (step == n), -np.inf, c / (EPS * gap)))
+        if done.any():
+            lost = np.any(done & (x <= 0), axis=0)
+            row, at = np.nonzero(done & ~lost)
+            result[row, column[at]] = np.log(x[row, at]) + amplitude[at]
+            live &= ~done
+            go = live.any(axis=0) & ~lost
+            result[:, column[lost]] = np.nan
+            if not go.all():
+                column, amplitude, correction, c = column[go], amplitude[go], correction[go], c[go]
+                x, r, p, live = x[:, go], r[:, go], p[:, go], live[:, go]
+                if not len(column):
+                    break
         increment = np.log(c) - correction
         total = amplitude + increment
         correction = (total - amplitude) - increment
         amplitude = total
         x[~live] = 0.0
         x /= c
-        r = residual / c
-        p = r + c * p
-    return None
+        r /= c
+        p *= c
+        p += r
+    return result if np.ndim(index) else result[:, 0]
 
 
-def _log_error(p, index, decay, z):
+
+
+def _scaled_green_cuda(a_gpu, index, gap):
+    """Exact GPU-resident dynamically rescaled CG for log columns of the positive inverse (handles subnormals)."""
+    import torch
+
+    poles = np.atleast_1d(np.asarray(index, dtype=np.int64))
+    n = int(a_gpu.shape[0])
+    m = len(poles)
+    result = np.full((n, m), np.nan, dtype=np.float64)
+    column = np.arange(m, dtype=np.int64)
+    with torch.no_grad():
+        x = torch.zeros((n, m), dtype=torch.float64, device="cuda")
+        r = torch.zeros((n, m), dtype=torch.float64, device="cuda")
+        r[torch.as_tensor(poles, dtype=torch.long, device="cuda"), torch.arange(m, device="cuda")] = 1.0
+        p = r.clone()
+        live = torch.ones((n, m), dtype=torch.bool, device="cuda")
+        amplitude = torch.zeros(m, dtype=torch.float64, device="cuda")
+        correction = torch.zeros(m, dtype=torch.float64, device="cuda")
+        inv_eps_gap = 1.0 / (EPS * gap)
+
+        for step in range(1, n + 1):
+            image = torch.sparse.mm(a_gpu, p)
+            p_im = (p * image).sum(dim=0)
+            gain = 1.0 / p_im
+            x.add_(p * gain[None, :])
+            r.sub_(image * gain[None, :])
+            c = torch.sqrt((r * r).sum(dim=0))
+            thresh = torch.where((c == 0.0) | (step == n), torch.full_like(c, -torch.inf), c * inv_eps_gap)
+            done = live & (x > thresh[None, :])
+            if bool(done.any()):
+                lost = (done & (x <= 0.0)).any(dim=0)
+                good_mask = done & (~lost[None, :])
+                if bool(good_mask.any()):
+                    rows_g, at_g = torch.nonzero(good_mask, as_tuple=True)
+                    vals_g = torch.log(x[rows_g, at_g]) + amplitude[at_g]
+                    result[rows_g.cpu().numpy(), column[at_g.cpu().numpy()]] = vals_g.cpu().numpy()
+                live.logical_and_(~done)
+                go = live.any(dim=0) & (~lost)
+                if bool(lost.any()):
+                    result[:, column[lost.cpu().numpy()]] = np.nan
+                if not bool(go.all()):
+                    go_cpu = go.cpu().numpy()
+                    column = column[go_cpu]
+                    if not len(column):
+                        break
+                    x = x[:, go]
+                    r = r[:, go]
+                    p = p[:, go]
+                    live = live[:, go]
+                    amplitude = amplitude[go]
+                    correction = correction[go]
+                    c = c[go]
+            increment = torch.log(c) - correction
+            total = amplitude + increment
+            correction = (total - amplitude) - increment
+            amplitude = total
+            x.masked_fill_(~live, 0.0)
+            x.div_(c[None, :])
+            r.div_(c[None, :])
+            p.mul_(c[None, :])
+            p.add_(r)
+    return result if np.ndim(index) else result[:, 0]
+
+
+def _log_error(p, index, decay, z, *, p_op=None):
     """Largest log-relative mismatch of the killed walk equation."""
     height = z.max()
     if z.min() - height >= np.log(np.finfo(float).tiny):
         u = np.exp(z - height)
-        expected = np.exp(-decay) * (p @ u)
+        expected = np.exp(-decay) * ((p_op if p_op is not None else p) @ u)
         expected[index] += np.exp(-height)
         return float(np.max(abs(np.log(expected / u))))
     value = np.log(p.data) - decay + z[p.indices]
@@ -145,66 +220,47 @@ class Arrival:
         self.n = len(graph.degree)
         self.decay = 1.0 / lifetime(self.n)
         self.alpha = np.exp(-self.decay)
-        self.matrix = sparse.eye(self.n, format="csr") - self.alpha * graph.symmetric
+        self.matrix = (sparse.eye(self.n, format="csr") - self.alpha * graph.symmetric).tocsr()
         self.scale = np.sqrt(graph.degree)
         self.log_scale = np.log(self.scale)
         # A single memory-accounted sparse elimination serves every arrival query.
         self.factor = positive_factor(self.matrix)
+        self._a_gpu = None
+        self._p_op = None
 
-    def _fallback_log_green(self, index: int) -> np.ndarray:
-        shift = self.log_scale[index] - self.log_scale
-        value = _scaled_green(self.matrix, index, 1.0 - self.alpha)
-        if value is not None:
-            z = value + shift
-            if _log_error(self.graph.p, index, self.decay, z) <= np.sqrt(EPS):
-                return z
-        return _log_resolvent(self.graph.p, index, self.decay)
-
-    def _check_and_log(self, u: np.ndarray, index: int) -> np.ndarray:
-        if np.all(u > 0):
-            z = np.log(u) - self.log_scale
-            if _log_error(self.graph.p, index, self.decay, z) <= np.sqrt(EPS):
-                return z
-        return self._fallback_log_green(index)
+    def _resolved(self, z, index):
+        if self._p_op is None:
+            self._p_op = action(self.graph.p, self.device)
+        return np.all(np.isfinite(z)) and _log_error(self.graph.p, index, self.decay, z, p_op=self._p_op) <= np.sqrt(EPS)
 
     def log_green(self, index: int) -> np.ndarray:
-        if self.factor is not None:
-            rhs = np.zeros(self.n)
-            rhs[index] = 1.0
-            u = self.factor.solve(rhs)
-            if np.all(u > 0):
-                z = np.log(u) + (self.log_scale[index] - self.log_scale)
-                if _log_error(self.graph.p, index, self.decay, z) <= np.sqrt(EPS):
-                    return z
-            return self._fallback_log_green(index)
-        if self.device == "cuda" and self.n > 4096:
-            rhs = np.zeros(self.n)
-            rhs[index] = self.scale[index]
-            U, ok = _gpu_batched_cg(self.matrix, rhs[:, None], tol=EPS)
-            if ok[0]:
-                return self._check_and_log(U[:, 0], index)
-        return self._fallback_log_green(index)
+        return self.log_green_batch([index])[:, 0]
 
     def log_green_batch(self, indices: np.ndarray) -> np.ndarray:
-        """Solve log-Green's functions for multiple poles simultaneously (batched GPU CG for large n)."""
-        m = len(indices)
-        if m == 0:
-            return np.empty((self.n, 0))
-        if self.factor is None and self.device == "cuda" and self.n > 4096 and m >= 2:
-            rhs_mat = np.zeros((self.n, m), dtype=np.float64)
-            for j, idx in enumerate(indices):
-                rhs_mat[int(idx), j] = self.scale[int(idx)]
-            U_mat, ok = _gpu_batched_cg(self.matrix, rhs_mat, tol=EPS)
-            out = np.empty((self.n, m), dtype=np.float64)
-            for j, idx in enumerate(indices):
-                if ok[j]:
-                    out[:, j] = self._check_and_log(U_mat[:, j], int(idx))
-                else:
-                    out[:, j] = self._fallback_log_green(int(idx))
+        """Log Green's functions of several poles: by the factor if there is one, otherwise by conjugate gradients for all of them at once. What fails the
+        equation of the killed walk is summed on the logarithmic scale."""
+        poles = np.asarray(indices, dtype=np.int64)
+        out = np.full((self.n, len(poles)), np.nan)
+        if not len(poles):
             return out
-        out = np.empty((self.n, m), dtype=np.float64)
-        for j, idx in enumerate(indices):
-            out[:, j] = self.log_green(int(idx))
+        shift = self.log_scale[poles] - self.log_scale[:, None]
+        if self.factor is not None:
+            for j, index in enumerate(poles):
+                rhs = np.zeros(self.n)
+                rhs[index] = 1.0
+                u = self.factor.solve(rhs)
+                if np.all(u > 0):
+                    out[:, j] = np.log(u) + shift[:, j]
+        elif self.device == "cuda" and self.n > 4096:
+            if self._a_gpu is None:
+                self._a_gpu = to_cuda_csr(self.matrix)
+            out = _scaled_green_cuda(self._a_gpu, poles, 1.0 - self.alpha) + shift
+        failed = np.array([j for j, index in enumerate(poles) if not self._resolved(out[:, j], index)], dtype=np.int64)
+        if len(failed):
+            out[:, failed] = _scaled_green(action(self.matrix, "cpu"), poles[failed], 1.0 - self.alpha) + shift[:, failed]
+            for j in failed:
+                if not self._resolved(out[:, j], poles[j]):
+                    out[:, j] = _log_resolvent(self.graph.p, poles[j], self.decay)
         return out
 
     def distance(self, index: int) -> np.ndarray:
@@ -218,7 +274,9 @@ class Arrival:
         p = self.graph.p
         row = slice(p.indptr[index], p.indptr[index + 1])
         source[index] = np.logaddexp.reduce(z[p.indices[row]] + np.log(p.data[row]))
-        work = self.graph.p @ (np.max(source) - source)
+        if self._p_op is None:
+            self._p_op = action(self.graph.p, self.device)
+        work = self._p_op @ (np.max(source) - source)
         mass = midrank(work) / (self.n + 1)
         return distance, self.local.average(mass), float(work.mean())
 
@@ -240,7 +298,7 @@ class Arrival:
             U, ok = _gpu_batched_cg(self.matrix, rhs[:, None], tol=EPS)
             u, status = U[:, 0], (0 if ok[0] else 1)
         else:
-            u, status = cg(self.matrix, rhs, rtol=EPS)
+            u, status = cg(LinearOperator(self.matrix.shape, matvec=action(self.matrix, "cpu").__matmul__, dtype=float), rhs, rtol=EPS)
         if not status and np.all(u > 0):
             residual = self.matrix @ u - rhs
             if np.max(np.abs(residual) / u) <= np.sqrt(EPS):

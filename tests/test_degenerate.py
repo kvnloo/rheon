@@ -18,17 +18,27 @@ def test_transitive_action(n, root):
     b = Rheon().fit(x[p] @ rotation * 3.7 + 8,
                     root=None if root is None else inverse[root])
     assert a.n_cycles_ == b.n_cycles_ == 1
+    sgn_vel = 1.0
     if root is None:
-        # Every scalar invariant under this transitive action is constant.
+        # Every scalar invariant under this transitive action is constant, while
+        # the circulating Hodge velocity has constant non-zero tangential speed
+        # (unique modulo overall +/- orientation matching cyclic_phase_).
         assert np.ptp(a.pseudotime_) == 0
-        assert not np.any(a.velocity_)
+        sp = np.linalg.norm(a.velocity_, axis=1)
+        assert float(np.median(sp)) > 0.05
+        assert float(np.ptp(sp)) < 1e-12
+        assert float(np.max(np.abs(np.sum(a.velocity_ * x, axis=1)))) < 1e-12
+        c, d_ph = a.cyclic_phase_, b.cyclic_phase_[inverse]
+        wave = np.exp(1j * (c[:, None] + d_ph[:, None] * np.array([-1, 1])))
+        if np.max(abs(wave - wave[0]), axis=0)[1] < np.max(abs(wave - wave[0]), axis=0)[0]:
+            sgn_vel = -1.0
     else:
         assert spearmanr(a.pseudotime_, 1 - x[:, 0]).statistic > .98
         np.testing.assert_allclose(a.root_distance_, b.root_distance_[inverse], atol=1e-12)
     for key in ["pseudotime_", "fate_probs_", "growth_rate_"]:
         np.testing.assert_allclose(getattr(a, key), getattr(b, key)[inverse],
                                    atol=1e-12, rtol=0)
-    np.testing.assert_allclose(a.velocity_ @ rotation, b.velocity_[inverse] / 3.7,
+    np.testing.assert_allclose(a.velocity_ @ rotation, sgn_vel * b.velocity_[inverse] / 3.7,
                                rtol=0, atol=1e-12)
     # Angle itself is observable only modulo phase and reflection.
     for cyclic in [a.cyclic_phase_, b.cyclic_phase_[inverse]]:

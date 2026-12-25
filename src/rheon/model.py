@@ -13,15 +13,17 @@ from scipy.sparse.csgraph import connected_components
 
 from .arrival import Arrival, boundary_order, conditioned, midrank, unit_interval
 from .counts_null import _is_poisson_compositional_null, resolve_counts_matrix
+from .device import action
 from .drivers import rank_driver_genes, score_switch_genes
 from .fate import fates
+from .field import Velocity
 from .gaps import Groups, groups
 from .geometry import BLOCK_BYTES, EPS, Projection, dense, observations, project, squared_norm
-from .graph import Transfer, neighborhood, tract_size, transport
+from .graph import Transfer, nearest, neighborhood, tract_size, transport
 from .kinetic import harmonics
 from .locations import locations
-from .online import Calibration, interpolation, projected_queries
-from .orientation import flow, ordinal_evidence, orientation, tangent, velocity_evidence
+from .online import Calibration, interpolation, projected_queries, shares
+from .orientation import circular_flow, flow, orientation
 from .support import Support, certify_together
 from .topology import detect_cycles
 
@@ -152,7 +154,12 @@ def _pool_duplicates(result: dict, dup_idx: np.ndarray, y: np.ndarray, order: np
             fp[orig_members] = np.mean(fp[orig_members], axis=0, keepdims=True)
         vel = result.get("velocity_")
         if vel is not None and vel.shape[1] > 0:
-            vel[orig_members] = np.mean(vel[orig_members], axis=0, keepdims=True)
+            if isinstance(vel, Velocity):
+                v_left = np.array(vel.left if vel.rows is None else vel.left[vel.rows], dtype=np.float64, copy=True)
+                v_left[orig_members] = np.mean(v_left[orig_members], axis=0, keepdims=True)
+                result["velocity_"] = Velocity(v_left, vel.right)
+            else:
+                vel[orig_members] = np.mean(vel[orig_members], axis=0, keepdims=True)
         cp = result.get("cyclic_phase_")
         if cp is not None and np.all(np.isfinite(cp[orig_members])):
             w = np.full(len(orig_members), 1.0 / len(orig_members), dtype=np.float64)
@@ -184,15 +191,22 @@ def _partition_components(X, population: Projection, *, device: str = "cpu") -> 
         comp_labels = np.arange(n_sites, dtype=np.int64)
         n_comp = n_sites
     else:
-        local = neighborhood(p_all.scores, k_sites, device=device)
-        idx_mat = local.index[need_sites]
-        rows = np.repeat(need_sites, idx_mat.shape[1])
-        cols = idx_mat.ravel()
-        adj = sparse.csr_matrix(
-            (np.ones(len(rows), dtype=np.int8), (rows, cols)),
-            shape=(n_sites, n_sites),
-        )
-        n_comp, comp_labels = connected_components(adj + adj.T, directed=False)
+        idx_all, _ = nearest(p_all.scores, k_sites, device=device, indices_only=True)
+        if len(need_sites) == n_sites:
+            indptr = np.arange(0, n_sites * k_sites + 1, k_sites, dtype=np.int64)
+            adj = sparse.csr_matrix(
+                (np.ones(n_sites * k_sites, dtype=np.int8), idx_all.ravel(), indptr),
+                shape=(n_sites, n_sites),
+            )
+        else:
+            idx_mat = idx_all[need_sites]
+            rows = np.repeat(need_sites, idx_mat.shape[1])
+            cols = idx_mat.ravel()
+            adj = sparse.csr_matrix(
+                (np.ones(len(rows), dtype=np.int8), (rows, cols)),
+                shape=(n_sites, n_sites),
+            )
+        n_comp, comp_labels = connected_components(adj, directed=False)
     if n_comp == 1:
         return [np.arange(n, dtype=np.int64)]
     # Map site component labels back to original cell indices
@@ -295,7 +309,8 @@ class Rheon:
         comp_id: int,
         part: _Part,
         support: Support,
-        loops: tuple[int, np.ndarray] | None = None,
+        loops: tuple[int, np.ndarray, np.ndarray] | None = None,
+        factored_velocity: bool | None = None,
     ) -> dict:
         """Solve the active cells of a component.
 
@@ -307,15 +322,16 @@ class Rheon:
         root_set = set(root_local) if root_local is not None else set()
         pop_c, p, site_index_map, representatives = part.cells, part.places, part.index, part.representatives
         if loops is None:
-            n_cyc, cyc_phase = detect_cycles(p, tree=part.tree, device=device)
+            n_cyc, cyc_phase, loop_weight = detect_cycles(p, tree=part.tree, device=device, return_weight=True)
             # A closed loop has no first cell, so the certificate for an order can miss it. It counts by its own evidence.
             live = (support.evidence >= 1) | np.isfinite(cyc_phase)
             if live.any() and root_local is not None:
                 group, start = part.tree.likely(), root_local if site_index_map is None else site_index_map[root_local]
                 live |= np.isin(group, group[np.isin(p.order, start)])
         else:
-            n_cyc, phase_c = loops
+            n_cyc, phase_c, lw_c = loops
             cyc_phase = (phase_c if representatives is None else phase_c[representatives])[p.order]
+            loop_weight = (lw_c if representatives is None else lw_c[representatives])[p.order]
             live = np.ones(len(p.order), dtype=bool)
         static_reason = (
             "structured_manifold" if live.any()
@@ -393,9 +409,10 @@ class Rheon:
             branchpoints=np.empty(0, dtype=np.int64),
             n_cycles=0,
             cyclic_phase=np.full(n_c, np.nan, dtype=np.float64),
-            velocity=np.zeros((n_c, d), dtype=np.float64),
+            velocity=Velocity(np.empty((n_c, 0), dtype=np.float64), p.axes[:, :0]) if ((n_c * d * 8 > BLOCK_BYTES) if factored_velocity is None else factored_velocity) else np.zeros((n_c, d), dtype=np.float64),
             growth_rate=np.zeros(n_c, dtype=np.float64),
             orientation_identifiable=False,
+            circ_oriented=False,
             orientation_pvalues={},
             orientation_weights={},
             vel_prior_weight=0.0,
@@ -459,23 +476,52 @@ class Rheon:
                             else:
                                 clock = conditioned(arrival_f, clock, anchor_list)
 
-                        direction, tests, weight = orientation(graph, clock, p, lbl_s, pot_s, vel_s)
+                        direction, tests, weight, circ_oriented = orientation(
+                            graph, clock, p, lbl_s, pot_s, vel_s,
+                            cyclic_phase=cyc_phase if n_cyc > 0 else None,
+                            loop_weight=loop_weight if n_cyc > 0 else None,
+                            return_circ=True,
+                        )
                         del walk, local
                         if anchor_list is None and direction < 0:
                             clock = 1.0 - clock
                         clock = unit_interval(clock)
-                        oriented = anchor_list is not None or direction != 0
 
-                        fate = fates(graph, modes, clock, oriented=oriented, root_indices=anchor_list, device=device)
+                        w_grad_v = float(weight.get("velocity", 0.0))
+                        w_circ_v = float(weight.get("velocity_circular", 0.0))
+                        if vel_s is not None and n_cyc > 0:
+                            if circ_oriented:
+                                if tests["velocity_circular"].sign < 0:
+                                    fin_c = np.isfinite(cyc_phase)
+                                    cyc_phase = cyc_phase.copy()
+                                    cyc_phase[fin_c] = np.mod(-cyc_phase[fin_c], 2.0 * np.pi)
+                            elif w_grad_v > 0.0:
+                                n_cyc = 0
+                                cyc_phase = np.full(n_sites, np.nan, dtype=np.float64)
+
+                        clock_oriented = bool(anchor_list is not None or direction != 0)
+                        oriented = bool(clock_oriented)
+                        fate = fates(graph, modes, clock, oriented=clock_oriented, root_indices=anchor_list, device=device)
                         kinetic_rank = int(modes.rank)
                         del modes, order
-                        velocity_site, growth_site = flow(graph, clock, fate.rate, p)
+
+                        use_circular_vel = bool(n_cyc > 0 and (circ_oriented or (anchor_list is None and vel_s is None)))
+                        factored_v = (n_c * d * 8 > BLOCK_BYTES) if factored_velocity is None else bool(factored_velocity)
+                        if use_circular_vel:
+                            blend_clock = clock
+                            velocity_site, growth_site = circular_flow(
+                                graph, cyc_phase, fate.rate, p, clock=blend_clock, loop_weight=loop_weight, factored=factored_v, device=device
+                            )
+                        else:
+                            blend_clock = clock
+                            velocity_site, growth_site = flow(graph, clock, fate.rate, p, factored=factored_v, device=device)
 
                         fp_site = p.inverse_rows(fate.probabilities)
                         fe_site = p.inverse_rows(fate.entropy)
                         sites_site = p.order[fate.sites]
                         sites_local = sites_site if representatives is None else representatives[sites_site]
                         sites_out = orig_idx[sites_local]
+                        fate_support_out = fate.terminal_mass
                         bp_local = _extract_branchpoints(graph, fp_site, fe_site, p.order, representatives)
                         bp_out = orig_idx[bp_local] if len(bp_local) else np.empty(0, dtype=np.int64)
 
@@ -491,26 +537,31 @@ class Rheon:
                             fate_probs=_expand(fp_site),
                             fate_entropy=_expand(fe_site),
                             fate_sites=sites_out,
-                            fate_support=fate.terminal_mass,
+                            fate_support=fate_support_out,
                             roots=roots_out,
                             terminals=sites_out,
                             branchpoints=bp_out,
-                            velocity=_expand(velocity_site),
+                            velocity=(Velocity(velocity_site.left, velocity_site.right, site_index_map) if isinstance(velocity_site, Velocity) else _expand(velocity_site)),
                             growth_rate=_expand(growth_site),
                             orientation_identifiable=bool(oriented),
+                            circ_oriented=bool(circ_oriented),
                             orientation_pvalues={k: float(v.pvalue) for k, v in tests.items()},
                             orientation_weights={k: float(v) for k, v in weight.items()},
-                            vel_prior_weight=float(weight.get("velocity", 0.0)),
+                            vel_prior_weight=float(max(w_grad_v, w_circ_v)),
                             n_cycles=int(n_cyc),
                             cyclic_phase=_expand(p.inverse_rows(cyc_phase)),
                             kinetic_rank=kinetic_rank,
                             vel_graph=dict(
                                 orig_idx=orig_idx,
                                 p=graph.p.tocsr(),
-                                clock=clock,
+                                clock=blend_clock,
+                                cyc_phase=cyc_phase if use_circular_vel else None,
+                                loop_weight=loop_weight if use_circular_vel else None,
                                 beta=float(fate.rate),
                                 order=p.order,
                                 site_index_map=site_index_map,
+                                is_circular=bool(use_circular_vel),
+                                _proj=p,
                             ),
                         )
                         if site_index_map is None:
@@ -524,6 +575,7 @@ class Rheon:
                                 "cyclic_phase_": comp_out["cyclic_phase"],
                             }
                             _pool_duplicates(tmp_res, dup_idx, y, p.order, root_set)
+                            comp_out["velocity"] = tmp_res["velocity_"]
                         graph = Transfer(None, graph.p, None, graph.degree, graph.components)
                         if n_sites > 4096:
                             gc.collect()
@@ -545,13 +597,25 @@ class Rheon:
                 comp_id=comp_id,
                 part=_part(X_c[cells]),
                 support=replace(support, evidence=None),
-                loops=(n_cyc, _expand(p.inverse_rows(cyc_phase))[cells]),
+                loops=(n_cyc, _expand(p.inverse_rows(cyc_phase))[cells], _expand(p.inverse_rows(loop_weight))[cells]),
+                factored_velocity=isinstance(comp_out["velocity"], Velocity),
             )
-            for name in ("pseudotime", "fate_entropy", "cyclic_phase", "velocity", "growth_rate"):
+            for name in ("pseudotime", "fate_entropy", "cyclic_phase", "growth_rate"):
                 comp_out[name][cells] = solved[name]
+            s_vel = solved["velocity"]
+            if isinstance(comp_out["velocity"], Velocity) or isinstance(s_vel, Velocity):
+                if isinstance(s_vel, Velocity):
+                    s_left = s_vel.left if s_vel.rows is None else s_vel.left[s_vel.rows]
+                    left_full = np.zeros((n_c, s_left.shape[1]), dtype=np.float64)
+                    left_full[cells] = s_left
+                    comp_out["velocity"] = Velocity(left_full, s_vel.right)
+                else:
+                    comp_out["velocity"][cells] = s_vel
+            else:
+                comp_out["velocity"][cells] = s_vel
             comp_out["fate_probs"] = np.zeros((n_c, solved["fate_probs"].shape[1]), dtype=np.float64)
             comp_out["fate_probs"][cells] = solved["fate_probs"]
-            for name in ("fate_sites", "fate_support", "roots", "terminals", "branchpoints", "n_cycles", "orientation_identifiable", "orientation_pvalues",
+            for name in ("fate_sites", "fate_support", "roots", "terminals", "branchpoints", "n_cycles", "orientation_identifiable", "circ_oriented", "orientation_pvalues",
                          "orientation_weights", "vel_prior_weight", "kinetic_rank", "vel_graph"):
                 comp_out[name] = solved[name]
             if root_local is not None:
@@ -664,12 +728,13 @@ class Rheon:
                 velocity_=np.zeros((n, 0), dtype=np.float64),
                 growth_rate_=np.zeros(n, dtype=np.float64),
                 orientation_identifiable_=False,
+                circulation_identifiable_=False,
                 vel_prior_weight_=0.0,
                 orientation_pvalues_={},
                 orientation_weights_={},
                 kinetic_rank_=0,
                 converged_={"kinetic": True, "absorption": True},
-                components_=[{"component_id": 0, "n_cells": int(n), "is_static": True, "static_reason": "empty_latent", "regime": "static", "n_cycles": 0, "n_terminals": 0, "orientation_identifiable": False}],
+                components_=[{"component_id": 0, "n_cells": int(n), "is_static": True, "static_reason": "empty_latent", "regime": "static", "n_cycles": 0, "n_terminals": 0, "orientation_identifiable": False, "circulation_identifiable": False}],
                 site_rows_=None,
             )
             return self
@@ -726,6 +791,7 @@ class Rheon:
                 comp_id=cid,
                 part=parts[cid],
                 support=supports[cid],
+                factored_velocity=(n * d * 8 > BLOCK_BYTES),
             )
             if r_loc is not None and np.all(c_out["is_static"][r_loc]):
                 rooted_static_warn = True
@@ -745,7 +811,34 @@ class Rheon:
         root_distance = np.full(n, np.nan, dtype=np.float64) if root_list is not None else None
         fate_entropy = np.full(n, np.nan, dtype=np.float64)
         cyclic_phase = np.full(n, np.nan, dtype=np.float64)
-        velocity = np.zeros((n, d), dtype=np.float64)
+        use_factored_all = (n * d * 8 > BLOCK_BYTES) and any(isinstance(c["velocity"], Velocity) for c in comp_results)
+        if use_factored_all:
+            if len(comp_results) == 1 and isinstance(comp_results[0]["velocity"], Velocity):
+                velocity = comp_results[0]["velocity"]
+            else:
+                right_blocks = []
+                total_r = 0
+                for c in comp_results:
+                    if c["is_active"] and isinstance(c["velocity"], Velocity) and c["velocity"].left.shape[1] > 0:
+                        right_blocks.append(c["velocity"].right)
+                        total_r += c["velocity"].right.shape[1]
+                if total_r >= d:
+                    use_factored_all = False
+                    velocity = np.zeros((n, d), dtype=np.float64)
+                else:
+                    left_all = np.zeros((n, total_r), dtype=np.float64)
+                    right_all = np.hstack(right_blocks) if right_blocks else np.empty((d, 0), dtype=np.float64)
+                    r_off = 0
+                    for c in comp_results:
+                        if c["is_active"] and isinstance(c["velocity"], Velocity) and c["velocity"].left.shape[1] > 0:
+                            v_c = c["velocity"]
+                            s_l = v_c.left if v_c.rows is None else v_c.left[v_c.rows]
+                            r_c = s_l.shape[1]
+                            left_all[c["orig_idx"], r_off:r_off + r_c] = s_l
+                            r_off += r_c
+                    velocity = Velocity(left_all, right_all)
+        else:
+            velocity = np.zeros((n, d), dtype=np.float64)
         growth_rate = np.zeros(n, dtype=np.float64)
 
         total_fates = sum(c["fate_probs"].shape[1] for c in comp_results if c["is_active"])
@@ -756,6 +849,7 @@ class Rheon:
         col_off = 0
         any_active = False
         any_oriented = False
+        any_circ_oriented = False
         best_support = comp_results[0]["support"]
         best_pvals: dict = {}
         best_weights: dict = {}
@@ -774,7 +868,7 @@ class Rheon:
                 pseudotime[ix] = c["pseudotime"]
                 fate_entropy[ix] = c["fate_entropy"]
                 cp_c = c["cyclic_phase"]
-                if len(comp_results) > 1 and c["n_cycles"] > 0 and population.scores.shape[1] >= 2:
+                if len(comp_results) > 1 and c["n_cycles"] > 0 and population.scores.shape[1] >= 2 and not c["circ_oriented"]:
                     fin_cp = np.isfinite(cp_c)
                     if int(np.count_nonzero(fin_cp)) >= 3:
                         inv_pop = np.empty(n, dtype=np.int64)
@@ -796,10 +890,50 @@ class Rheon:
                             cp_c = cp_c.copy()
                             if abs(beta) > abs(alpha):
                                 cp_c[fin_cp] = np.mod(-phi_f + float(np.angle(beta)), 2.0 * np.pi)
+                                vg_c = c["vel_graph"]
+                                if vg_c is not None and vg_c.get("is_circular"):
+                                    c_ph_old = vg_c["cyc_phase"]
+                                    fin_vg = np.isfinite(c_ph_old)
+                                    c_ph_new = c_ph_old.copy()
+                                    c_ph_new[fin_vg] = np.mod(-c_ph_old[fin_vg], 2.0 * np.pi)
+                                    vg_c["cyc_phase"] = c_ph_new
+                                    g_re = Transfer(None, vg_c["p"], None, None, None)
+                                    p_re = vg_c["_proj"]
+                                    is_fac = isinstance(c["velocity"], Velocity)
+                                    v_new_site, g_new_site = circular_flow(
+                                        g_re, c_ph_new, vg_c["beta"], p_re, clock=vg_c["clock"], loop_weight=vg_c.get("loop_weight"), factored=is_fac, device="cpu"
+                                    )
+                                    s_map = vg_c.get("site_index_map")
+                                    act_sub = np.flatnonzero(~c["is_static"])
+                                    g_exp = g_new_site if s_map is None else g_new_site[s_map]
+                                    if len(act_sub) == len(ix):
+                                        c["growth_rate"] = g_exp
+                                    else:
+                                        g_full = np.zeros(len(ix), dtype=np.float64)
+                                        g_full[act_sub] = g_exp
+                                        c["growth_rate"] = g_full
+                                    if is_fac:
+                                        v_loc = Velocity(v_new_site.left, v_new_site.right, s_map)
+                                        if len(act_sub) == len(ix):
+                                            c["velocity"] = v_loc
+                                        else:
+                                            s_l = v_loc.left if v_loc.rows is None else v_loc.left[v_loc.rows]
+                                            lf = np.zeros((len(ix), s_l.shape[1]), dtype=np.float64)
+                                            lf[act_sub] = s_l
+                                            c["velocity"] = Velocity(lf, v_loc.right)
+                                    else:
+                                        v_exp = v_new_site if s_map is None else v_new_site[s_map]
+                                        if len(act_sub) == len(ix):
+                                            c["velocity"] = v_exp
+                                        else:
+                                            v_full = np.zeros((len(ix), d), dtype=np.float64)
+                                            v_full[act_sub] = v_exp
+                                            c["velocity"] = v_full
                             else:
                                 cp_c[fin_cp] = np.mod(phi_f + float(np.angle(alpha)), 2.0 * np.pi)
                 cyclic_phase[ix] = cp_c
-                velocity[ix] = c["velocity"]
+                if not use_factored_all:
+                    velocity[ix] = c["velocity"].toarray() if isinstance(c["velocity"], Velocity) else c["velocity"]
                 growth_rate[ix] = c["growth_rate"]
                 nf_c = c["fate_probs"].shape[1]
                 if nf_c > 0:
@@ -814,6 +948,8 @@ class Rheon:
                     bp_list.append(c["branchpoints"])
                 if c["orientation_identifiable"]:
                     any_oriented = True
+                if c["circ_oriented"]:
+                    any_circ_oriented = True
                 if c["support"].bits >= best_support.bits:
                     best_support = c["support"]
                 if c["vel_prior_weight"] >= max_vel_w:
@@ -825,7 +961,8 @@ class Rheon:
                 total_cycles += int(c["n_cycles"])
                 max_kr = max(max_kr, int(c["kinetic_rank"]))
                 if c["vel_graph"] is not None:
-                    vel_graphs.append(c["vel_graph"])
+                    vg_save = {k: v for k, v in c["vel_graph"].items() if k != "_proj"}
+                    vel_graphs.append(vg_save)
 
             n_term_c = int(c["fate_probs"].shape[1]) if c["is_active"] else 0
             regime_c = (
@@ -843,6 +980,7 @@ class Rheon:
                 "n_cycles": int(c["n_cycles"]),
                 "n_terminals": n_term_c,
                 "orientation_identifiable": bool(c["orientation_identifiable"]),
+                "circulation_identifiable": bool(c["circ_oriented"]),
                 "support_bits": float(c["support"].bits),
                 "support_lower": float(c["support"].lower),
                 **{k: float(v) for k, v in c["poisson_meta"].items() if isinstance(v, (int, float))},
@@ -923,6 +1061,7 @@ class Rheon:
             velocity_=velocity,
             growth_rate_=growth_rate,
             orientation_identifiable_=bool(any_oriented),
+            circulation_identifiable_=bool(any_circ_oriented),
             vel_prior_weight_=float(max_vel_w),
             orientation_pvalues_=best_pvals,
             orientation_weights_=best_weights,
@@ -954,14 +1093,24 @@ class Rheon:
                 is_static=np.ones(n, dtype=bool),
                 p_id=np.ones(n, dtype=np.float64),
             )
-        if self._calibration is None:
-            self._calibration = Calibration.fit(p.scores, device=self.device_)
-        probability = self._calibration.pvalues(scores, residual)
+        n_ref = len(p.scores)
+        k_cal = tract_size(n_ref + 1)
+        if k_cal >= n_ref or k_cal < 2:
+            probability = np.full(n, np.nan, dtype=np.float64)
+        else:
+            if self._calibration is None:
+                self._calibration = Calibration.fit(p.scores, device=self.device_)
+            probability = self._calibration.pvalues(scores, residual, device=self.device_)
+        factored_q = isinstance(self.velocity_, Velocity) and (n * self.n_features_in_ * 8 > BLOCK_BYTES)
         out = dict(
             pseudotime=np.full(n, np.nan, dtype=np.float64),
             root_distance=None if self.root_distance_ is None else np.full(n, np.nan, dtype=np.float64),
             fate_probs=np.zeros((n, self.fate_probs_.shape[1]), dtype=np.float64),
-            velocity=np.zeros((n, self.n_features_in_), dtype=np.float64),
+            velocity=(
+                Velocity(np.empty((n, 0), dtype=np.float64), p.axes[:, :0])
+                if factored_q
+                else np.zeros((n, self.n_features_in_), dtype=np.float64)
+            ),
             growth_rate=np.zeros(n, dtype=np.float64),
             cyclic_phase=np.full(n, np.nan, dtype=np.float64),
             is_static=np.full(n, self.abstained_, dtype=bool),
@@ -969,41 +1118,88 @@ class Rheon:
         )
         if self.abstained_ and self.root_distance_ is None:
             return out
-        y_ref = p.scores if (self.abstained_ or len(self.components_) > 1) else p.metric()
-        y_q = scores if (self.abstained_ or len(self.components_) > 1) else p.metric(scores)
-        if y_ref.shape[1] == 0:
-            if self.root_distance_ is not None:
-                out["root_distance"] = np.full(n, float(np.nanmean(self.root_distance_)), dtype=np.float64)
-            return out
-        for j, near, mass in interpolation(y_ref, y_q):
-            site_rows = getattr(self, "site_rows_", None)
-            ix = p.order[near] if site_rows is None else site_rows[p.order[near]]
-            is_st_j = bool(self.is_static_[ix[int(np.argmax(mass))]])
-            out["is_static"][j] = is_st_j
-            if self.root_distance_ is not None:
-                rd_vals = self.root_distance_[ix]
-                fin_rd = np.isfinite(rd_vals)
-                if np.any(fin_rd):
-                    w_rd = mass[fin_rd]
-                    out["root_distance"][j] = float((w_rd / np.sum(w_rd)) @ rd_vals[fin_rd])
-            if not is_st_j:
-                pt_vals = self.pseudotime_[ix]
-                fin_pt = np.isfinite(pt_vals)
-                if np.any(fin_pt):
-                    w_pt = mass[fin_pt]
-                    w_pt = w_pt / np.sum(w_pt)
-                    ix_a = ix[fin_pt]
-                    out["pseudotime"][j] = float(w_pt @ pt_vals[fin_pt])
-                    out["velocity"][j] = w_pt @ self.velocity_[ix_a]
-                    out["growth_rate"][j] = float(w_pt @ self.growth_rate_[ix_a])
-                    if self.fate_probs_.shape[1] > 0:
-                        out["fate_probs"][j] = w_pt @ self.fate_probs_[ix_a]
-                    if self.n_cycles_ > 0:
-                        angles = self.cyclic_phase_[ix_a]
-                        out["cyclic_phase"][j] = (
-                            float(angles[0]) if len(ix_a) == 1 else _phase_mean(angles, w_pt)
-                        )
+        fields = self._extended(scores)
+        out.update({k: fields[k] for k in out if k in fields})
         return out
+
+    def _extended(self, scores) -> dict:
+        """Fields of new rows via blocked inverse-squared-distance interpolation over nearest fitted sites."""
+        p, n = self._projection, len(scores)
+        whole = self.abstained_ or len(self.components_) > 1
+        metric, queries = (p.scores, scores) if whole else (p.metric(), p.metric(scores))
+        site_rows = getattr(self, "site_rows_", None)
+        rows = p.order if site_rows is None else site_rows[p.order]
+        order = self.pseudotime_[rows]
+        ordered = np.isfinite(order)
+        phase = self.cyclic_phase_[rows]
+        on_ring = ordered & np.isfinite(phase)
+        distance = np.full(len(rows), np.nan) if self.root_distance_ is None else self.root_distance_[rows]
+        reached = np.isfinite(distance)
+        vel_is_factored = isinstance(self.velocity_, Velocity)
+        if vel_is_factored:
+            v_left = self.velocity_.left if self.velocity_.rows is None else self.velocity_.left[self.velocity_.rows]
+            vel_table = v_left[rows]
+        else:
+            vel_table = self.velocity_[rows]
+        table = np.column_stack((
+            reached,
+            np.where(reached, distance, 0.0),
+            ordered,
+            np.where(ordered, order, 0.0),
+            np.where(on_ring, np.cos(phase), 0.0),
+            np.where(on_ring, np.sin(phase), 0.0),
+            np.where(ordered, self.growth_rate_[rows], 0.0),
+            np.where(ordered[:, None], self.fate_probs_[rows], 0.0),
+            np.where(ordered[:, None], vel_table, 0.0),
+        ))
+        mean = np.zeros((n, table.shape[1]), dtype=np.float64)
+        closest = np.zeros(n, dtype=np.int64)
+        share = np.ones(n, dtype=np.float64)
+        if not metric.shape[1] or len(rows) <= 1:
+            mean[:] = table.mean(axis=0)
+        elif len(rows) < 4:
+            for row, near, mass in interpolation(metric, queries):
+                mean[row], closest[row], share[row] = mass @ table[near], near[int(np.argmax(mass))], float(mass.max())
+        else:
+            for sl, index, weight in shares(metric, queries, device=self.device_):
+                size = index.shape[1]
+                clear = np.isfinite(weight[:, 0])
+                sums = sparse.csr_matrix(
+                    (np.where(clear[:, None], weight, 0.0).ravel(), index.ravel(), np.arange(0, index.size + 1, size)),
+                    shape=(len(index), len(rows)),
+                )
+                mean[sl] = action(sums, "cpu") @ table
+                best = weight.argmax(axis=1)
+                closest[sl], share[sl] = index[np.arange(len(index)), best], weight[np.arange(len(index)), best]
+                rest = sl.start + np.flatnonzero(~clear)
+                for row, near, mass in interpolation(metric, queries[rest]):
+                    row = rest[row]
+                    mean[row], closest[row], share[row] = mass @ table[near], near[int(np.argmax(mass))], float(mass.max())
+        static = self.is_static_[rows[closest]]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            root_distance = mean[:, 1] / mean[:, 0]
+            mean[:, 3:] /= mean[:, [2]]
+        free = static | (mean[:, 2] == 0)
+        mean[free, 3], mean[free, 6:] = np.nan, 0.0
+        angle = np.where(np.hypot(mean[:, 4], mean[:, 5]) < 1e-15, np.nan, np.arctan2(mean[:, 5], mean[:, 4]) % (2.0 * np.pi))
+        angle = np.where(share == 1.0, phase[closest], angle)
+        fates_k = self.fate_probs_.shape[1]
+        vel_out = mean[:, 7 + fates_k:]
+        if vel_is_factored:
+            v_right = self.velocity_.right
+            if n * self.n_features_in_ * 8 > BLOCK_BYTES:
+                vel_out = Velocity(vel_out, v_right)
+            else:
+                vel_out = vel_out @ v_right.T
+        return dict(
+            pseudotime=mean[:, 3],
+            root_distance=None if self.root_distance_ is None else root_distance,
+            cyclic_phase=np.where(free, np.nan, angle),
+            growth_rate=mean[:, 6],
+            fate_probs=mean[:, 7:7 + fates_k],
+            velocity=vel_out,
+            is_static=static,
+        )
 
     def driver_genes(
         self,
@@ -1050,6 +1246,7 @@ class Rheon:
             "static_exit": ["none" if not c.get("is_static") else str(c.get("static_reason") or "static") for c in self.components_],
             "converged": {str(k): bool(v) for k, v in self.converged_.items()},
             "orientation_identifiable": bool(self.orientation_identifiable_),
+            "circulation_identifiable": bool(self.circulation_identifiable_),
             "vel_prior_weight": float(self.vel_prior_weight_),
             "count_mode": str(self.count_mode_),
             "support": dict(self.support_),
@@ -1063,6 +1260,13 @@ class Rheon:
         skip = {"_projection", "_calibration", "_graph", "_clock", "_beta", "_vel_graphs"}
         values = {k: v for k, v in vars(self).items() if k not in skip and not k.startswith("_")}
         values.update({"map_" + k: v for k, v in vars(projection).items()})
+        if isinstance(self.velocity_, Velocity):
+            v_field = values.pop("velocity_")
+            values["velocity_left"] = v_field.left
+            values["velocity_right"] = v_field.right
+            if v_field.rows is not None:
+                values["velocity_rows"] = v_field.rows
+            values["_vel_factored"] = True
         arrays = {k: v for k, v in values.items() if isinstance(v, np.ndarray)}
         meta = {k: v for k, v in values.items() if k not in arrays}
 
@@ -1075,7 +1279,15 @@ class Rheon:
             arrays[pref + "data"] = np.asarray(p_csr.data, dtype=np.float64)
             arrays[pref + "indices"] = np.asarray(p_csr.indices, dtype=np.int64)
             arrays[pref + "indptr"] = np.asarray(p_csr.indptr, dtype=np.int64)
-            arrays[pref + "clock"] = np.asarray(vg["clock"], dtype=np.float64)
+            has_clock = vg.get("clock") is not None
+            if has_clock:
+                arrays[pref + "clock"] = np.asarray(vg["clock"], dtype=np.float64)
+            has_cyc = vg.get("cyc_phase") is not None
+            if has_cyc:
+                arrays[pref + "cyc_phase"] = np.asarray(vg["cyc_phase"], dtype=np.float64)
+            has_lw = vg.get("loop_weight") is not None
+            if has_lw:
+                arrays[pref + "loop_weight"] = np.asarray(vg["loop_weight"], dtype=np.float64)
             arrays[pref + "order"] = np.asarray(vg["order"], dtype=np.int64)
             has_sim = vg.get("site_index_map") is not None
             if has_sim:
@@ -1084,6 +1296,10 @@ class Rheon:
                 "shape": [int(p_csr.shape[0]), int(p_csr.shape[1])],
                 "beta": float(vg["beta"]),
                 "has_sim": has_sim,
+                "has_clock": has_clock,
+                "has_cyc": has_cyc,
+                "has_lw": has_lw,
+                "is_circular": bool(vg.get("is_circular", False)),
             })
         meta["_vg_meta"] = vg_meta
 
@@ -1108,15 +1324,26 @@ class Rheon:
             vel_graphs.append(dict(
                 orig_idx=arrs.pop(pref + "orig_idx"),
                 p=p_csr,
-                clock=arrs.pop(pref + "clock"),
+                clock=arrs.pop(pref + "clock") if vm.get("has_clock", True) and (pref + "clock") in arrs else None,
+                cyc_phase=arrs.pop(pref + "cyc_phase") if vm.get("has_cyc", False) and (pref + "cyc_phase") in arrs else None,
+                loop_weight=arrs.pop(pref + "loop_weight") if vm.get("has_lw", False) and (pref + "loop_weight") in arrs else None,
                 beta=float(vm["beta"]),
                 order=arrs.pop(pref + "order"),
                 site_index_map=sim,
+                is_circular=bool(vm.get("is_circular", False)),
             ))
         state.update(arrs)
         mapping = {k[4:]: state.pop(k) for k in list(state) if k.startswith("map_")}
+        if state.pop("_vel_factored", False):
+            v_left = state.pop("velocity_left")
+            v_right = state.pop("velocity_right", None)
+            if v_right is None:
+                v_right = mapping["axes"][:, :v_left.shape[1]]
+            v_rows = state.pop("velocity_rows", None)
+            state["velocity_"] = Velocity(v_left, v_right, v_rows)
         obj = cls(device=state.get("device", "auto"), random_state=state.get("random_state", 0))
         obj.__dict__.update(state)
+        obj.__dict__.setdefault("circulation_identifiable_", False)
         obj._projection = Projection(**mapping)
         obj._calibration = None
         obj._vel_graphs = vel_graphs

@@ -23,7 +23,7 @@ def _canonical_norm_subsample(
     d = arr - mu
     r2 = np.einsum("ij,ij->i", d, d)
     # Deterministic quantile spacing along centered squared norms (stable mergesort order)
-    order = np.argsort(r2, kind="mergesort")
+    order = np.argsort(r2, kind="stable")
     pos = np.floor((np.arange(max_rows, dtype=np.float64) + 0.5) * n_tot / max_rows).astype(np.int64)
     pos = np.clip(pos, 0, n_tot - 1)
     chosen = order[pos]

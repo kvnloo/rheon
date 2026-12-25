@@ -66,19 +66,28 @@ def _equivalent(x, root):
     else:
         assert a.support_["lower"] <= b.support_["upper"] + 1e-12
         assert b.support_["lower"] <= a.support_["upper"] + 1e-12
-    for key in ("pseudotime_", "root_distance_", "growth_rate_", "fate_entropy_"):
+    sgn_vel = np.ones(len(x), dtype=np.float64)
+    if a.n_cycles_:
+        c, d = a.cyclic_phase_, b.cyclic_phase_[inv]
+        wave = np.exp(1j * (c[:, None] + d[:, None] * np.array([-1, 1])))
+        errs = np.max(abs(wave - wave[0]), axis=0)
+        assert float(np.min(errs)) < 1e-12
+        if errs[1] < errs[0]:
+            # Unoriented circular components transform with chiral sign -1 under reflection;
+            # rooted components use gradient flow (+1).
+            for vg in getattr(a, "_vel_graphs", []) or []:
+                if vg.get("is_circular"):
+                    sgn_vel[vg["orig_idx"]] = -1.0
+    for key in ("pseudotime_", "root_distance_", "fate_entropy_"):
         first, second = getattr(a, key), getattr(b, key)
         if first is not None:
             np.testing.assert_allclose(first, second[inv], atol=1e-12, rtol=0)
-    np.testing.assert_allclose(a.velocity_ @ q, b.velocity_[inv] / scale, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(a.growth_rate_, sgn_vel * b.growth_rate_[inv], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(a.velocity_ @ q, sgn_vel[:, None] * b.velocity_[inv] / scale, atol=1e-12, rtol=0)
     left, right = a.fate_probs_, b.fate_probs_[inv]
     assert left.shape == right.shape
     i, j = linear_sum_assignment(cdist(left.T, right.T, "sqeuclidean"))
     np.testing.assert_allclose(left[:, i], right[:, j], atol=1e-12, rtol=0)
-    if a.n_cycles_:
-        c, d = a.cyclic_phase_, b.cyclic_phase_[inv]
-        wave = np.exp(1j * (c[:, None] + d[:, None] * np.array([-1, 1])))
-        assert np.min(np.max(abs(wave - wave[0]), axis=0)) < 1e-12
 
 
 @pytest.mark.parametrize("n, d", [(61, 2), (131, 4), (239, 15)])

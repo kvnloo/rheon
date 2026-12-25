@@ -1,6 +1,7 @@
 """Finite-mass local transfer, including exact ties and component interfaces."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -9,6 +10,7 @@ from scipy.sparse import csgraph
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
+from .device import cores
 from .geometry import BLOCK_BYTES, EPS, blocks, squared_norm
 
 
@@ -26,22 +28,36 @@ def lifetime(n: int) -> float:
     return float(k / np.log(k))
 
 def _dense_search(x, query, count, leave_out):
-    idx = np.empty((len(query), count), np.int32)
-    d2 = np.empty((len(query), count))
-    for sl in blocks(len(query), len(x), item_bytes=16):
-        cost = cdist(query[sl], x, "sqeuclidean")
-        if leave_out:
-            np.fill_diagonal(cost[:, sl], np.inf)
-        sel = np.argpartition(cost, count - 1, axis=1)[:, :count]
-        values = np.take_along_axis(cost, sel, axis=1)
-        rank = np.argsort(values, axis=1)
-        idx[sl] = np.take_along_axis(sel, rank, axis=1)
-        d2[sl] = np.take_along_axis(values, rank, axis=1)
+    """Matrix products on all cores find the neighbors; their distances are then taken directly, since a product loses those of near matches."""
+    from sklearn.neighbors import NearestNeighbors
+
+    n = len(query)
+    if not x.shape[1]:
+        x, query = np.zeros((len(x), 1)), np.zeros((n, 1))
+    search = NearestNeighbors(n_neighbors=count + int(leave_out), algorithm="brute", metric="sqeuclidean").fit(x)
+    idx = search.kneighbors(query, return_distance=False).astype(np.int32)
+    if leave_out:
+        # Among more exact copies than neighbors the row itself may be missing.
+        own = idx == np.arange(n)[:, None]
+        own[~own.any(axis=1), -1] = True
+        idx = idx[~own].reshape(n, count)
+    idx.sort(axis=1)
+    d2 = np.empty(idx.shape)
+    threads = cores()
+
+    def measure(sl):
+        near = x[idx[sl]]
+        near -= query[sl, None]
+        d = np.einsum("ijk,ijk->ij", near, near)
+        rank = np.argsort(d, axis=1, kind="stable")
+        idx[sl], d2[sl] = np.take_along_axis(idx[sl], rank, axis=1), np.take_along_axis(d, rank, axis=1)
+    with ThreadPoolExecutor(threads) as pool:
+        list(pool.map(measure, blocks(n, threads * count * x.shape[1])))
     return idx, d2
 
 
 def _tree_search(x, query, count, leave_out):
-    distance, index = cKDTree(x).query(query, k=count + int(leave_out))
+    distance, index = cKDTree(x).query(query, k=count + int(leave_out), workers=cores())
     distance = distance.reshape(len(query), -1)
     index = index.reshape(len(query), -1)
     if leave_out:
@@ -52,38 +68,212 @@ def _tree_search(x, query, count, leave_out):
     return index.astype(np.int32), distance**2
 
 
-def _cuda_search(x, query, count, leave_out):
+
+_SHORTLIST_SQDIST_KERNEL = None
+
+
+def _exact_sqdist_shortlist(ref, q64, top_cand):
+    """Exact FP64 direct squared Euclidean distances for shortlisted (m, K) candidates without 3D VRAM allocation."""
     import torch
 
-    # The score matrix is tiled; no row is dropped. Recompute the returned
-    # distances directly on the host to avoid cancellation in near matches.
+    m_sl, k_cand = top_cand.shape
+    d = ref.shape[1]
+    if torch.version.cuda and d <= 128 and m_sl * k_cand >= 16384:
+        try:
+            import triton
+            import triton.language as tl
+
+            global _SHORTLIST_SQDIST_KERNEL
+            if _SHORTLIST_SQDIST_KERNEL is None:
+                @triton.jit
+                def _sqdist_kernel(
+                    q_ptr, ref_ptr, idx_ptr, out_ptr,
+                    M, K, D,
+                    sq_m, sq_d, sr_n, sr_d, si_m, si_k, so_m, so_k,
+                    BLOCK_K: tl.constexpr, BLOCK_D: tl.constexpr,
+                ):
+                    row = tl.program_id(0)
+                    blk = tl.program_id(1)
+                    offs_k = blk * BLOCK_K + tl.arange(0, BLOCK_K)
+                    mask_k = offs_k < K
+                    offs_d = tl.arange(0, BLOCK_D)
+                    mask_d = offs_d < D
+                    q_row = tl.load(q_ptr + row * sq_m + offs_d * sq_d, mask=mask_d, other=0.0).to(tl.float64)
+                    c_idx = tl.load(idx_ptr + row * si_m + offs_k * si_k, mask=mask_k, other=0).to(tl.int64)
+                    r_blk = tl.load(
+                        ref_ptr + c_idx[:, None] * sr_n + offs_d[None, :] * sr_d,
+                        mask=mask_k[:, None] & mask_d[None, :],
+                        other=0.0,
+                    ).to(tl.float64)
+                    diff = r_blk - q_row[None, :]
+                    acc = tl.sum(diff * diff, axis=1)
+                    tl.store(out_ptr + row * so_m + offs_k * so_k, acc, mask=mask_k)
+
+                _SHORTLIST_SQDIST_KERNEL = _sqdist_kernel
+
+            block_d = 1 << max(4, (d - 1).bit_length())
+            block_k = 32 if block_d >= 64 else 64
+            out = torch.empty((m_sl, k_cand), dtype=torch.float64, device=ref.device)
+            grid = (m_sl, (k_cand + block_k - 1) // block_k)
+            _SHORTLIST_SQDIST_KERNEL[grid](
+                q64, ref, top_cand, out,
+                m_sl, k_cand, d,
+                q64.stride(0), q64.stride(1),
+                ref.stride(0), ref.stride(1),
+                top_cand.stride(0), top_cand.stride(1),
+                out.stride(0), out.stride(1),
+                BLOCK_K=block_k, BLOCK_D=block_d,
+            )
+            return out
+        except (ImportError, RuntimeError, ValueError, TypeError) as _triton_err:
+            if isinstance(_triton_err, MemoryError) or "out of memory" in str(_triton_err).lower():
+                raise
+
+    sub_step = max(1, (128 * 1024 * 1024) // max(1, k_cand * d * 8))
+    sq_cand = torch.empty((m_sl, k_cand), dtype=torch.float64, device=ref.device)
+    for s0 in range(0, m_sl, sub_step):
+        s1 = min(m_sl, s0 + sub_step)
+        diff = ref[top_cand[s0:s1]] - q64[s0:s1, None, :]
+        diff.square_()
+        sq_cand[s0:s1] = diff.sum(dim=2)
+        del diff
+    return sq_cand
+
+
+def _cuda_search(x, query, count, leave_out, *, indices_only=False):
+    import math
+    import torch
+
+    # Use certified boxed Triton self-search when all-pair distances exceed one work block (bails out if high-D boxes don't prune).
+    if query is x and len(x) ** 2 * 8 > BLOCK_BYTES and torch.version.cuda:
+        try:
+            import triton
+        except ImportError:
+            pass
+        else:
+            if int(triton.__version__.split(".")[0]) >= 3:
+                from .frontier import search
+
+                result = search(x, count, leave_out)
+                if result is not None:
+                    return result
+
+    # Certified IEEE-754 FP32-screened -> FP64-exact CUDA search:
+    # Uses fast FP32 cuBLAS GEMM (30+ TFLOPS on consumer/L4 GPUs vs 0.47 TFLOPS FP64) with a rigorous
+    # worst-case rounding interval to shortlist candidates, verifies every row's separation certificate
+    # (falling back to exact FP64 GEMM on any uncertain row), and computes direct FP64 squared differences
+    # on the shortlisted candidates. Zero approximation; exact FP64 distances returned.
     device = torch.device("cuda")
-    idx = np.empty((len(query), count), np.int32)
-    d2 = np.empty((len(query), count))
+    n_ref, d = x.shape
+    n_q = len(query)
+    idx = np.empty((n_q, count), np.int32)
+    d2 = np.empty((n_q, count), dtype=np.float64)
+
+    # Check if power-of-two scaling fits safely inside float32 normal range
+    max_abs = float(max(np.max(np.abs(x), initial=0.0), 0.0 if query is x else np.max(np.abs(query), initial=0.0)))
+    use_f32_screen = False
+    if d > 0 and max_abs > 0.0 and np.isfinite(max_abs):
+        exp_sc = int(np.frexp(max_abs)[1])
+        f32 = np.finfo(np.float32)
+        g32 = (d + 4) * float(f32.eps)
+        if 2.0 * g32 < 0.25 and abs(exp_sc) < 900:
+            use_f32_screen = True
+
     with torch.no_grad():
-        ref = torch.as_tensor(x, dtype=torch.float64, device=device)
-        norm = (ref * ref).sum(dim=1)
-        for sl in blocks(len(query), len(x)):
-            q = ref[sl] if leave_out else torch.as_tensor(
-                query[sl], dtype=torch.float64, device=device)
-            costs = torch.addmm(norm[None, :], q, ref.T, alpha=-2)
-            if leave_out:
-                costs[:, sl].diagonal().fill_(torch.inf)
-            top_idx = torch.topk(costs, count, largest=False, dim=1).indices
-            m_sl = q.shape[0]
-            sub_step = max(1, (32 * 1024 * 1024) // max(1, count * x.shape[1] * 8))
-            sq_all = torch.empty((m_sl, count), dtype=torch.float64, device=device)
-            for s0 in range(0, m_sl, sub_step):
-                s1 = min(m_sl, s0 + sub_step)
-                diff = ref[top_idx[s0:s1]] - q[s0:s1, None, :]
-                sq_all[s0:s1] = (diff * diff).sum(dim=2)
-            sq_sorted, order = torch.sort(sq_all, dim=1)
-            idx[sl] = torch.gather(top_idx, 1, order).cpu().numpy()
-            d2[sl] = sq_sorted.cpu().numpy()
+        ref = torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float64, device=device)
+        norm64 = (ref * ref).sum(dim=1)
+        if use_f32_screen:
+            ref_sc = torch.as_tensor(np.ascontiguousarray(np.ldexp(x, -exp_sc)), dtype=torch.float32, device=device)
+            ref_sc_T = ref_sc.T.contiguous()
+            norm32 = (ref_sc * ref_sc).sum(dim=1)
+            # Worst-case additive bound on float32 squared distance (scaled coordinates bounded by 1):
+            # Each cast introduces <= eps32/2; GEMM of length d introduces <= g32*(||q||^2 + ||x||^2);
+            # total squared distance error <= err_coeff * (||q||^2 + ||x||^2) + err_abs
+            err_coeff = float(4.0 * g32 / (1.0 - g32))
+            err_abs = float(8.0 * d * float(f32.eps))
+            avail = n_ref - int(leave_out)
+            keep_base = min(avail, count + max(16, math.isqrt(count) + 1))
+
+        # Tile size: float32 costs matrix is half the bytes of float64 (8 bytes/item for safety)
+        for sl in blocks(n_q, n_ref, item_bytes=8 if use_f32_screen else 16):
+            q64 = ref[sl] if leave_out else torch.as_tensor(np.ascontiguousarray(query[sl]), dtype=torch.float64, device=device)
+            m_sl = q64.shape[0]
+            if use_f32_screen and keep_base < avail:
+                q32 = ref_sc[sl] if leave_out else torch.as_tensor(np.ascontiguousarray(np.ldexp(query[sl], -exp_sc)), dtype=torch.float32, device=device)
+                qn32 = (q32 * q32).sum(dim=1)
+                costs32 = torch.addmm(norm32[None, :], q32, ref_sc_T, alpha=-2.0)
+                costs32.add_(qn32[:, None])
+                if leave_out:
+                    costs32[:, sl].diagonal().fill_(torch.inf)
+                span = min(keep_base + 1, n_ref)
+                vals, pos = torch.topk(costs32, span, largest=False, dim=1)
+                # Conservative per-row upper bound on k-th distance vs lower bound on (keep_base)-th omitted distance
+                max_ref_norm = float(norm32.max().item())
+                row_err = err_coeff * (qn32 + max_ref_norm) + err_abs
+                uncertain = (vals[:, keep_base] - row_err) <= (vals[:, count - 1] + row_err)
+                if indices_only:
+                    unc_set = (vals[:, count] - row_err) <= (vals[:, count - 1] + row_err)
+                    if float(unc_set.float().mean().item()) < 0.05:
+                        idx_sl = pos[:, :count].to(torch.int32)
+                        del costs32, vals, pos
+                        unc_rows = torch.nonzero(unc_set, as_tuple=False).view(-1)
+                        if len(unc_rows):
+                            q_u = q64[unc_rows]
+                            costs64 = torch.addmm(norm64[None, :], q_u, ref.T, alpha=-2.0)
+                            if leave_out:
+                                orig_u = sl.start + unc_rows
+                                costs64[torch.arange(len(unc_rows), device=device), orig_u] = torch.inf
+                            idx_sl[unc_rows] = torch.topk(costs64, count, largest=False, dim=1).indices.to(torch.int32)
+                            del costs64
+                        idx[sl] = idx_sl.cpu().numpy()
+                        continue
+                top_cand = pos[:, :keep_base]
+                del costs32, vals, pos
+
+                # Direct exact FP64 squared differences on shortlisted candidates (zero-alloc Triton kernel when available)
+                sq_cand = _exact_sqdist_shortlist(ref, q64, top_cand)
+                sq_best, ord_b = torch.topk(sq_cand, count, largest=False, dim=1)
+                sq_sorted, ord_s = torch.sort(sq_best, dim=1)
+                idx_sl = torch.gather(torch.gather(top_cand, 1, ord_b), 1, ord_s)
+                d2_sl = sq_sorted
+                del top_cand, sq_cand, sq_best, ord_b, ord_s
+
+                # Exact FP64 fallback for any uncertified rows
+                unc_rows = torch.nonzero(uncertain, as_tuple=False).view(-1)
+                if len(unc_rows):
+                    q_u = q64[unc_rows]
+                    costs64 = torch.addmm(norm64[None, :], q_u, ref.T, alpha=-2.0)
+                    if leave_out:
+                        orig_u = sl.start + unc_rows
+                        costs64[torch.arange(len(unc_rows), device=device), orig_u] = torch.inf
+                    top_u = torch.topk(costs64, count, largest=False, dim=1).indices
+                    del costs64
+                    diff_u = ref[top_u] - q_u[:, None, :]
+                    sq_u = (diff_u * diff_u).sum(dim=2)
+                    sq_us, ord_u = torch.sort(sq_u, dim=1)
+                    idx_sl[unc_rows] = torch.gather(top_u, 1, ord_u)
+                    d2_sl[unc_rows] = sq_us
+                idx[sl] = idx_sl.cpu().numpy()
+                d2[sl] = d2_sl.cpu().numpy()
+            else:
+                costs = torch.addmm(norm64[None, :], q64, ref.T, alpha=-2.0)
+                if leave_out:
+                    costs[:, sl].diagonal().fill_(torch.inf)
+                top_idx = torch.topk(costs, count, largest=False, dim=1).indices
+                del costs
+                sub_step = max(1, (32 * 1024 * 1024) // max(1, count * d * 8))
+                sq_all = torch.empty((m_sl, count), dtype=torch.float64, device=device)
+                for s0 in range(0, m_sl, sub_step):
+                    s1 = min(m_sl, s0 + sub_step)
+                    diff = ref[top_idx[s0:s1]] - q64[s0:s1, None, :]
+                    sq_all[s0:s1] = (diff * diff).sum(dim=2)
+                sq_sorted, order = torch.sort(sq_all, dim=1)
+                idx[sl] = torch.gather(top_idx, 1, order).cpu().numpy()
+                d2[sl] = sq_sorted.cpu().numpy()
     return idx, d2
 
 
-def nearest(x, k, query=None, *, device="cpu"):
+def nearest(x, k, query=None, *, device="cpu", indices_only=False):
     """Squared distances in increasing order. With no query leave self out."""
     leave_out = query is None
     if leave_out:
@@ -91,7 +281,7 @@ def nearest(x, k, query=None, *, device="cpu"):
     if not 0 < k <= len(x) - int(leave_out):
         raise ValueError("Invalid neighborhood size")
     if device == "cuda":
-        return _cuda_search(x, query, k, leave_out)
+        return _cuda_search(x, query, k, leave_out, indices_only=indices_only)
     # The tree has exact pruning; dense blocks are cheaper in many dimensions.
     if 2 ** min(x.shape[1], len(x).bit_length()) < len(x) and x.shape[1]:
         return _tree_search(x, query, k, leave_out)
@@ -150,12 +340,42 @@ def neighborhood(x, k, *, device="cpu", mapped_error=0.0) -> Neighborhood:
                  if k < count else np.empty(0, dtype=np.int64))
     idx, d2 = np.ascontiguousarray(idx[:, :k]), np.ascontiguousarray(d2[:, :k])
     wt = np.empty((n, k), dtype=np.float64)
-    for sl in blocks(n, k):
-        wt[sl] = _kernel(d2[sl], radius[sl, None], radius[idx[sl]])
+    idx_csr = None
+    pre_sorted = False
+    if device == "cuda" and n * k > 1_000_000:
+        import torch
+        sort_on_gpu = len(ambiguous) == 0 and n < (1 << 31)
+        if sort_on_gpu:
+            idx_csr = np.empty((n, k), dtype=np.int32)
+        with torch.no_grad():
+            r2_g = torch.as_tensor(radius * radius, dtype=torch.float64, device="cuda")
+            for sl in blocks(n, k, item_bytes=32):
+                d2_g = torch.as_tensor(d2[sl], dtype=torch.float64, device="cuda")
+                ix_g = torch.as_tensor(idx[sl], dtype=torch.long, device="cuda")
+                sc_g = 0.5 * (r2_g[sl, None] + r2_g[ix_g])
+                cost_g = torch.where(sc_g > 0.0, d2_g / torch.clamp(sc_g, min=1e-300), torch.full_like(d2_g, torch.inf))
+                cost_g.masked_fill_(d2_g == 0.0, 0.0)
+                w_g = torch.exp(-cost_g)
+                if sort_on_gpu:
+                    ix_s, ord_s = torch.sort(ix_g.to(torch.int32), dim=1)
+                    idx_csr[sl] = ix_s.cpu().numpy()
+                    wt[sl] = torch.gather(w_g, 1, ord_s).cpu().numpy()
+                    del ix_s, ord_s
+                else:
+                    wt[sl] = w_g.cpu().numpy()
+                del d2_g, ix_g, sc_g, cost_g, w_g
+            del r2_g
+        pre_sorted = sort_on_gpu
+    else:
+        for sl in blocks(n, k):
+            wt[sl] = _kernel(d2[sl], radius[sl, None], radius[idx[sl]])
     wt[ambiguous] = 0.0
-    idx_csr = idx.astype(np.int32, copy=True) if n < (1 << 31) else idx.copy()
+    if idx_csr is None:
+        idx_csr = idx.astype(np.int32, copy=True) if n < (1 << 31) else idx.copy()
     indptr = np.arange(0, n * k + 1, k, dtype=np.int64 if n * k >= (1 << 31) else np.int32)
     edges = sparse.csr_matrix((wt.ravel(), idx_csr.ravel(), indptr), shape=(n, n))
+    if pre_sorted:
+        edges._has_sorted_indices = True
     del wt
     ties = None
     if len(ambiguous):
@@ -182,8 +402,10 @@ def neighborhood(x, k, *, device="cpu", mapped_error=0.0) -> Neighborhood:
         starts = np.cumsum([0] + list(map(len, jj)))
         ties = sparse.csr_matrix((np.concatenate(shell_mass), ids, starts),
                                  shape=(len(ambiguous), n))
-    edges.eliminate_zeros()
-    edges.sort_indices()
+    if len(ambiguous) or (edges.nnz and not np.all(edges.data)):
+        edges.eliminate_zeros()
+    if not edges.has_sorted_indices:
+        edges.sort_indices()
     return Neighborhood(idx, d2, radius, edges, ambiguous, ties)
 
 

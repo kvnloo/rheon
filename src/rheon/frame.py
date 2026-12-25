@@ -40,14 +40,14 @@ class _Witnesses:
         # No property of that probe is taken as evidence of equality.
         self.probe = np.sin(np.arange(1, x.shape[1]+1, dtype=float))
         self.key = x @ self.probe
-        self.order = np.argsort(self.key)
+        self.order = np.argsort(self.key, kind="stable")
 
     def reflection(self, a, b, labels):
         delta = self.x[a] - self.x[b]
         delta /= np.linalg.norm(delta)
         shift = 2 * (self.x @ delta)
         left = self.order
-        right = np.argsort(self.key - shift * (self.probe @ delta))
+        right = np.argsort(self.key - shift * (self.probe @ delta), kind="stable")
         if left[np.argmax(right == a)] != b:
             return False
         if not np.array_equal(labels[left], labels[right]):

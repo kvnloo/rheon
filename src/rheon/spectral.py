@@ -1,18 +1,12 @@
 """Leading modes of a symmetric transfer, retaining boundary multiplicities."""
 from __future__ import annotations
 
-from functools import cache, partial
-
 import numpy as np
-from scipy import sparse
 from scipy.linalg import eigh
 from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import ArpackError, LinearOperator, eigsh
 
-from .device import action as sparse_action
-from .geometry import BLOCK_BYTES, EPS, blocks, squared_norm
-from .graph import lifetime
-from .solve import positive_factor
+from .device import action
+from .geometry import EPS, blocks, squared_norm
 
 
 def _dense(h, stationary):
@@ -23,22 +17,19 @@ def _dense(h, stationary):
     return e[::-1], u[:, ::-1]
 
 
-def _blocks(h, count, stationary, labels, device):
+def _blocks(h, count, stationary, members, solvers):
     """Eigenvectors of a direct sum, followed by one global deflation."""
     n = h.shape[0]
     precision = n * EPS
-    perm = np.argsort(labels, kind="stable")
-    groups = np.split(perm, np.cumsum(np.bincount(labels))[:-1])
     # Lowering a single eigenvalue can remove at most one leading mode.
     requested = count + int(stationary is not None)
     parts, spectrum = [], []
-    for ix in groups:
-        block = h[ix][:, ix].tocsr()
-        values, vectors = leading(block, requested, device=device)
+    for ix, solve in zip(members, solvers):
+        values, vectors = solve(requested)
         parts.append((ix, vectors))
         spectrum.append(values)
     values = np.concatenate(spectrum)
-    order = np.argsort(-values)
+    order = np.argsort(-values, kind="stable")
     e = values[order]
     needed = e >= e[requested - 1] - precision
     e = e[needed]
@@ -73,172 +64,249 @@ def _blocks(h, count, stationary, labels, device):
                 basis[:, sl] -= np.outer(normal, coeff[sl])
             basis[:, idx[0]] = stationary
             e[idx[0]] = value - 1.
-            order = np.argsort(-e)
+            order = np.argsort(-e, kind="stable")
             e, basis = e[order], basis[:, order]
     return e, basis
 
 
-def _lanczos(operator, count, offset):
-    """Widen the restart basis on stagnation without changing the operator."""
-    n = operator.shape[0]
-    i = np.arange(1, n + 1, dtype=float)
-    # A stationary or constant probe can annihilate the entire Krylov space.
-    # Irrational turns on consecutive rows give a reproducible mixed probe.
-    probe = np.sin(i * (i + offset))
-    width = min(n, 1 + 2 * max(count, int(np.ceil(np.log(n)))))
-    while True:
-        try:
-            # Widen once a restart sequence has traversed the ambient size.
-            restarts = int(np.ceil(n / (width - count)))
-            return eigsh(operator, k=count, which="LA", ncv=width,
-                         v0=probe, maxiter=restarts)
-        except ArpackError:
-            if width == n:
-                raise
-            width = min(n, 2 * width)
-
-
-def _resolvent(h):
-    n = h.shape[0]
-    time = lifetime(n)
-    # A shift above [-1, 1] limits gain to the order of a length-n
-    # reduction. Check the actual residual in the original coordinates.
-    # Budget at most the contact working set or one dense work block,
-    # and require the triangular pass to cost at most a conditioning
-    # length of plain matrix-vector products.
-    shift = 1.0 + 1.0 / n
-    storage = h.data.nbytes + h.indices.nbytes
-    budget = min(max(BLOCK_BYTES, 5 * storage), int(np.sqrt(time) * storage))
-    factor = positive_factor(shift * sparse.eye(n, format="csr") - h, budget)
-    return shift, factor
-
-
-def spectrum(h, stationary=None, *, device="cpu"):
-    """Successively wider requests on one fixed symmetric operator.
-
-    Keep at most one factorization for the duration of this calculation.
-    Each requested slice still gets an independent complement check.
-    """
-    cached = cache(partial(_resolvent, h))
-    solve = partial(_slice, resolvent=cached, device=device)
-    return partial(leading, h, stationary=stationary, solver=solve)
-
-
-def _slice_with(h, count, stationary, *, factor=None, shift=1.0, device="cpu"):
-    n = h.shape[0]
-    z = normalizer = None
-    if factor is not None and stationary is not None:
-        z = factor.solve(stationary)
-        normalizer = 1.0 + stationary @ z
-    apply = sparse_action(h, device) if factor is None else None
-    e = np.empty(0)
-    basis = np.empty((n, 0))
-
-    def action(x):
-        if factor is None:
-            y = apply @ x
-            if stationary is not None:
-                y -= stationary * (stationary @ x)
-            if len(e):
-                y -= basis @ ((2.0 + e) * (basis.T @ x))
-        else:
-            y = factor.solve(x)
-            if stationary is not None:
-                # Sherman-Morrison update of shift*I - H + vv^T.
-                y -= z * ((z @ x) / normalizer)
-            if len(e):
-                y -= basis @ ((1.0 + 1.0 / (shift - e)) * (basis.T @ x))
-        return y
-
-    op = LinearOperator((n, n), matvec=action, dtype=float)
-
-    def extract(size, offset):
-        w, q = _lanczos(op, size, offset)
-        if factor is not None:
-            w = shift - 1.0 / w
-        return w, q
-
-    e, basis = extract(count, 0)
-    e = e[::-1].copy()
-    basis = np.ascontiguousarray(basis[:, ::-1])
-    # Small residuals alone do not detect missed copies. Search for the
-    # largest remaining mode after moving the current subspace below the
-    # admissible spectrum. Augment until the next independent solve lies
-    # below the requested boundary. This is a numerical check, not a proof.
-    extra = 1
-    while True:
-        if 2 * (extra + len(e)) >= n:
-            return _dense(h, stationary)
-        w, q = extract(extra, len(e))
-        selected = w >= e[count - 1] - n * EPS
-        if not np.any(selected):
-            return e, basis
-        basis = np.column_stack((basis, q[:, selected]))
-        basis, _ = np.linalg.qr(basis)
-        gram = basis.T @ (h @ basis)
-        if stationary is not None:
-            p = stationary @ basis
-            gram -= np.outer(p, p)
-        w, u = np.linalg.eigh(gram)
-        e = w[::-1].copy()
-        basis = basis @ u[:, ::-1]
-        extra *= 2
-
-
-def _slice(h, count, stationary, *, resolvent=None, device="cpu"):
-    n = h.shape[0]
-    # Neither a full Krylov basis nor compressed storage exceeding the
-    # original array can save memory over a dense symmetric decomposition.
-    if 2 * count >= n or h.data.nbytes + h.indices.nbytes >= n*n*h.dtype.itemsize:
-        return _dense(h, stationary)
-    groups, labels = connected_components(h, directed=False)
-    if groups > 1:
-        return _blocks(h, count, stationary, labels, device)
-    # Try direct sparse Lanczos first; construct the shift-invert resolvent
-    # only if plain Lanczos stagnates or leaves a residual above n * EPS.
+def _tall_qr(x):
+    """QR of a block of columns through its Gram matrix, which is much faster; by reflections if the columns are nearly dependent."""
     try:
-        e, basis = _slice_with(h, count, stationary, device=device)
-        if len(e) == n:
-            return e, basis
-        keep = e >= e[count - 1] - n * EPS
-        x = basis[:, keep]
-        residual = h @ x - x * e[keep]
-        if stationary is not None:
-            residual -= np.outer(stationary, stationary @ x)
-        if np.max(squared_norm(residual.T)) <= (n * EPS)**2:
-            return e, basis
-    except ArpackError:
+        r = np.linalg.cholesky(x.T @ x).T
+        if np.diag(r).min() > EPS**0.25 * np.diag(r).max():
+            return x @ np.linalg.inv(r), r
+    except np.linalg.LinAlgError:
         pass
-    shift, factor = _resolvent(h) if resolvent is None else resolvent()
-    if factor is None:
-        return _slice_with(h, count, stationary, device=device)
-    return _slice_with(h, count, stationary, factor=factor, shift=shift, device=device)
+    return np.linalg.qr(x)
 
 
-def leading(h, count, stationary=None, *, solver=None, device="cpu"):
-    """Descending symmetric spectrum, optionally subtracting the stationary mode.
+def _tall_qr_cuda(x):
+    """GPU Cholesky QR with fallback to torch.linalg.qr for nearly dependent columns."""
+    import torch
 
-    Inspect accuracy on the original, unshifted eigenproblem. On a cut
-    through a multiple eigenvalue, return an entire numerical eigenspace.
-    Only a request spanning half the ambient space returns all modes
-    unconditionally. A dense numerical fallback keeps the same boundary.
+    g = x.T @ x
+    r_lo, info = torch.linalg.cholesky_ex(g)
+    if int(info.item()) == 0:
+        r = r_lo.T
+        diag = torch.diagonal(r)
+        if float(diag.min().item()) > (EPS ** 0.25) * float(diag.max().item()):
+            q = torch.linalg.solve_triangular(r_lo, x.T, upper=False).T
+            return q, r
+    return torch.linalg.qr(x, mode="reduced")
+
+
+class _Krylov:
+    """A growing orthonormal basis for the leading modes of one symmetric operator.
+
+    A block of vectors is multiplied at once, which costs little more than a single product. A request for more modes goes on where the last one ended. The
+    basis never takes more memory than the operator: then it is contracted to its best approximations.
     """
+
+    def __init__(self, h, stationary, device, width=8):
+        self.stationary, self.n = stationary, h.shape[0]
+        self.capacity = (h.data.nbytes + h.indices.nbytes) // (8 * self.n)
+        self.product = action(h, device)
+        self.use_cuda = self.product.csr is not None
+        if self.use_cuda:
+            import torch
+
+            self.torch = torch
+            self.stationary_g = (
+                torch.as_tensor(np.ascontiguousarray(stationary), dtype=torch.float64, device="cuda")
+                if stationary is not None
+                else None
+            )
+        self.begin(width)
+
+    def begin(self, width):
+        self.width, self.size, self.recent = width, 0, 0
+        self.projected = np.empty((0, 0))
+        if self.use_cuda:
+            torch = self.torch
+            with torch.no_grad():
+                self.basis = torch.empty((self.n, 4 * width), dtype=torch.float64, device="cuda")
+                self.next, self.link = self.orthonormal(self.probe_cuda(width, 0))[0], None
+        else:
+            self.basis = np.empty((self.n, 4 * width), order="F")
+            self.next, self.link = self.orthonormal(self.probe(width, 0))[0], None
+
+    def probe(self, width, offset):
+        # Irrational turns give a reproducible start to which no mode of the operator is orthogonal.
+        i = np.arange(1, self.n + 1, dtype=float)
+        return np.sin(np.outer(i, np.arange(offset, offset + width)) + (i * i)[:, None])
+
+    def probe_cuda(self, width, offset):
+        torch = self.torch
+        i = torch.arange(1, self.n + 1, dtype=torch.float64, device="cuda")
+        cols = torch.arange(offset, offset + width, dtype=torch.float64, device="cuda")
+        return torch.sin(i[:, None] * cols[None, :] + (i * i)[:, None])
+
+    def orthonormal(self, x, first=0):
+        """Orthonormal q, orthogonal to the basis, with x = basis @ c + q @ r."""
+        if self.use_cuda:
+            torch = self.torch
+            with torch.no_grad():
+                k_col = x.shape[1]
+                total = torch.zeros((self.size, k_col), dtype=torch.float64, device="cuda")
+                r = torch.eye(k_col, dtype=torch.float64, device="cuda")
+                for start in (first, 0):
+                    if start < self.size:
+                        near = self.basis[:, start:self.size]
+                        c = near.T @ x
+                        x = x - near @ c
+                        total[start:] += c @ r
+                    if self.stationary_g is not None:
+                        s_dot = self.stationary_g @ x
+                        x = x - self.stationary_g[:, None] * s_dot[None, :]
+                    x, step = _tall_qr_cuda(x)
+                    r = step @ r
+                return x, r.cpu().numpy(), total.cpu().numpy()
+
+        total, r = np.zeros((self.size, x.shape[1])), np.eye(x.shape[1])
+        for start in (first, 0):
+            near = self.basis[:, start:self.size]
+            c = near.T @ x
+            x = x - near @ c
+            if self.stationary is not None:
+                x -= np.outer(self.stationary, self.stationary @ x)
+            total[start:] += c @ r
+            x, step = _tall_qr(x)
+            r = step @ r
+        return x, r, total
+
+    def grow(self):
+        """Append the next block, and find the one after it."""
+        if self.use_cuda:
+            torch = self.torch
+            with torch.no_grad():
+                old, self.size = self.size, self.size + self.next.shape[1]
+                if self.size > self.basis.shape[1]:
+                    wider = torch.empty((self.n, self.size + self.size // 2), dtype=torch.float64, device="cuda")
+                    wider[:, :old] = self.basis[:, :old]
+                    self.basis = wider
+                self.basis[:, old:self.size] = self.next
+                prod = torch.sparse.mm(self.product.csr, self.next)
+                after, self.link, column = self.orthonormal(prod, self.recent)
+                self.recent = old
+                ended = np.abs(np.diag(self.link)) <= self.n * EPS
+                if ended.any():
+                    self.link[ended] = 0.0
+                    keep_idx = torch.as_tensor(np.flatnonzero(~ended), dtype=torch.long, device="cuda")
+                    repl = self.probe_cuda(int(ended.sum()), self.size)
+                    comb = torch.cat((after[:, keep_idx], repl), dim=1)
+                    after = self.orthonormal(comb)[0]
+                self.next = after
+        else:
+            old, self.size = self.size, self.size + self.next.shape[1]
+            if self.size > self.basis.shape[1]:
+                wider = np.empty((self.n, self.size + self.size // 2), order="F")
+                wider[:, :old] = self.basis[:, :old]
+                self.basis = wider
+            self.basis[:, old:self.size] = self.next
+            after, self.link, column = self.orthonormal(self.product @ self.next, self.recent)
+            self.recent = old
+            ended = np.abs(np.diag(self.link)) <= self.n * EPS
+            if ended.any():
+                self.link[ended] = 0.0
+                after[:, ended] = self.probe(int(ended.sum()), self.size)
+                after = self.orthonormal(np.column_stack((after[:, ~ended], after[:, ended])))[0]
+            self.next = after
+
+        projected = np.empty((self.size, self.size))
+        projected[:old, :old] = self.projected
+        projected[:, old:], projected[old:, :old] = column, column[:old].T
+        projected[old:, old:] = (column[old:] + column[old:].T) / 2
+        self.projected = projected
+
+    def leading(self, count):
+        """At least `count` leading modes and all that cannot be told from the last of them; None if the basis would have to span half the space."""
+        precision = self.n * EPS
+        check = max(self.size, 2 * (count + self.width))
+        while True:
+            limit = max(4 * (count + self.width), self.capacity)
+            while self.size < check or self.link is None:
+                self.grow()
+            if 2 * (self.size + self.width) >= self.n:
+                return None
+            values, vectors = np.linalg.eigh(self.projected)
+            values, vectors = values[::-1], vectors[:, ::-1]
+            error = np.sqrt(squared_norm((self.link @ vectors[-self.link.shape[1]:]).T))
+            lower = values + error < values[count - 1] - precision
+            last = count + int(np.argmax(lower[count:])) if lower[count:].any() else self.size
+            if np.all(error[:last] <= precision / 2):
+                together = np.split(np.arange(last), np.flatnonzero(-np.diff(values[:last]) > np.sqrt(precision)) + 1)
+                if max(map(len, together)) < self.width:
+                    if self.use_cuda:
+                        torch = self.torch
+                        with torch.no_grad():
+                            v_g = torch.as_tensor(np.ascontiguousarray(vectors[:, :last]), dtype=torch.float64, device="cuda")
+                            out = (self.basis[:, :self.size] @ v_g).cpu().numpy()
+                        return values[:last].copy(), np.ascontiguousarray(out)
+                    return values[:last].copy(), np.ascontiguousarray(self.basis[:, :self.size] @ vectors[:, :last])
+                self.begin(2 * self.width)
+                check = 2 * (count + self.width)
+            elif self.size + self.width > limit:
+                kept = (limit + count) // 2
+                if self.use_cuda:
+                    torch = self.torch
+                    with torch.no_grad():
+                        v_g = torch.as_tensor(np.ascontiguousarray(vectors[:, :kept]), dtype=torch.float64, device="cuda")
+                        self.basis[:, :kept] = self.basis[:, :self.size] @ v_g
+                else:
+                    self.basis[:, :kept] = self.basis[:, :self.size] @ vectors[:, :kept]
+                self.size, self.recent, self.projected = kept, 0, np.diag(values[:kept])
+                check = limit
+            else:
+                check = min(limit, self.size + max(self.width, self.size // 5))
+
+
+def spectrum(h, stationary=None, *, device="cpu", connected=False):
+    """Leading modes of one fixed symmetric operator, for one request after another."""
     n = h.shape[0]
-    size = count
-    if solver is None:
-        solver = partial(_slice, device=device)
-    while True:
-        e, x = solver(h, size, stationary)
-        if len(e) == n:
-            if 2 * count >= n:
-                return e, x
-            keep = e >= e[count - 1] - n * EPS
-            return e[keep], x[:, keep]
-        keep = e >= e[count - 1] - n * EPS
-        e, x = e[keep], x[:, keep]
-        residual = h @ x - x * e
-        if stationary is not None:
-            residual -= np.outer(stationary, stationary @ x)
-        if np.max(squared_norm(residual.T)) <= (n * EPS)**2:
-            return e, x
-        size *= 2
+    # Compressed storage that exceeds the original array saves nothing over a dense decomposition.
+    compressed = h.data.nbytes + h.indices.nbytes < n * n * h.dtype.itemsize
+    kept = {}
+
+    def request(count):
+        if compressed and 2 * count < n:
+            if "members" not in kept:
+                if connected:
+                    kept["members"] = [np.arange(n, dtype=np.int64)]
+                else:
+                    labels = connected_components(h, directed=False)[1]
+                    kept["members"] = np.split(np.argsort(labels, kind="stable"), np.cumsum(np.bincount(labels))[:-1])
+                if len(kept["members"]) > 1:
+                    kept["solvers"] = [spectrum(h[ix][:, ix].tocsr(), device=device) for ix in kept["members"]]
+                else:
+                    kept["basis"] = _Krylov(h, stationary, device)
+            if len(kept["members"]) > 1:
+                return _whole_modes(*_blocks(h, count, stationary, kept["members"], kept["solvers"]), count, n)
+            found = kept["basis"].leading(count)
+            # The stationary mode has the value zero now and is not in the basis.
+            if found is not None and (stationary is None or found[0][-1] > 0):
+                # Inspect the accuracy on the original eigenproblem.
+                e, x = _whole_modes(*found, count, n)
+                residual = kept["basis"].product @ x - x * e
+                if stationary is not None:
+                    residual -= np.outer(stationary, stationary @ x)
+                if np.max(squared_norm(residual.T)) <= (n * EPS)**2:
+                    return e, x
+        if "all" not in kept:
+            kept["all"] = _dense(h, stationary)
+        return kept["all"] if 2 * count >= n else _whole_modes(*kept["all"], count, n)
+    return request
+
+
+def _whole_modes(e, x, count, n):
+    """The leading modes without a cut through a multiple eigenvalue."""
+    keep = e >= e[count - 1] - n * EPS
+    return e[keep], x[:, keep]
+
+
+def leading(h, count, stationary=None, *, device="cpu"):
+    """Descending symmetric spectrum, optionally without the stationary mode.
+
+    On a cut through a multiple eigenvalue return the entire numerical eigenspace. Only a request spanning half the ambient space returns all modes
+    unconditionally.
+    """
+    return spectrum(h, stationary, device=device)(count)

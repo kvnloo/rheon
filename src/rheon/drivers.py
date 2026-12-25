@@ -16,6 +16,10 @@ from typing import Optional, Sequence
 import warnings
 import numpy as np
 import scipy.sparse as sp
+import operator
+from .geometry import EPS, blocks, dense, observations
+from .graph import tract_size
+from .variance import Noise, observable
 from scipy.stats import t as student_t
 
 
@@ -29,7 +33,7 @@ def _benjamini_hochberg(pvals: np.ndarray) -> np.ndarray:
         if m == 0:
             return q
         pf = p[fin]
-        order = np.argsort(pf)
+        order = np.argsort(pf, kind="stable")
         ranked = pf[order] * (float(m) / np.arange(1, m + 1, dtype=np.float64))
         q_ord = np.minimum.accumulate(ranked[::-1])[::-1]
         qf = np.empty(m, dtype=np.float64)
@@ -167,15 +171,39 @@ def score_switch_genes(
         q_std = np.sqrt(q_var + 1e-12)
         scores[:, k] = cov_k / q_std
         if return_stats:
-            g_var = np.sum(wk[:, None] * (gp_k ** 2), axis=0)
-            r_k = np.clip(cov_k / (q_std * np.sqrt(g_var + 1e-12)), -1.0 + 1e-12, 1.0 - 1e-12)
-            # Subtract weighted Hastie-Tibshirani smoother degrees of freedom tr(2K - KK^T)
-            dof_sm = float(np.sum(wk * (2.0 * diag_k - row_sq)) * n_eff)
-            dof_sm = max(1.0, dof_sm)
-            df = n_eff - dof_sm - 1.0
-            if df >= 1.0:
-                t_stat = np.abs(r_k) * np.sqrt(df / np.maximum(1.0 - r_k ** 2, 1e-12))
-                pvals[:, k] = np.clip(2.0 * student_t.sf(t_stat, df=df), 0.0, 1.0)
+            # Exact heteroscedasticity-robust (HC3-style) sandwich variance for cov_k = sum_i a_i * gp_{i,g}
+            # with Satterthwaite effective degrees of freedom (immune to unequal variance across pseudotime/fates).
+            a_k = wk * qp_k
+            # Fit per-gene slope beta_g = cov_k / q_var and compute orthogonalized residuals e_{i,g} = gp_{i,g} - beta_g * qp_i
+            beta_g = cov_k / q_var
+            # Leverage of the 1-DOF contrast h_i = a_i * qp_i / q_var (bounded strictly below 1)
+            lev_k = np.clip((a_k * qp_k) / q_var, 0.0, 1.0 - 1e-6)
+            hc_scale = a_k / (1.0 - lev_k)
+            # Compute sandwich variance V_g = sum_i (hc_scale_i * e_{i,g})^2 and fourth-moment Satterthwaite df in O(n) blocks
+            sand_v = np.zeros(G, dtype=np.float64)
+            sand_4 = np.zeros(G, dtype=np.float64)
+            for i0 in range(0, m_val, blk):
+                i1 = min(i0 + blk, m_val)
+                res_b = gp_k[i0:i1] - qp_k[i0:i1, None] * beta_g[None, :]
+                term2 = (hc_scale[i0:i1, None] * res_b) ** 2
+                sand_v += term2.sum(axis=0)
+                sand_4 += (term2 * term2).sum(axis=0)
+            # Subtract smoother degrees of freedom on the homoscedastic effective sample size
+            dof_sm = max(1.0, float(np.sum(wk * (2.0 * diag_k - row_sq)) * n_eff))
+            df_hom = max(1.0, n_eff - dof_sm - 1.0)
+            # Satterthwaite df for the sandwich variance estimator (bounded above by df_hom)
+            df_sw = np.divide(sand_v * sand_v, sand_4, out=np.full(G, df_hom), where=sand_4 > 1e-30)
+            df_eff = np.clip(np.minimum(df_sw, df_hom), 1.0, df_hom)
+            se_k = np.sqrt(np.maximum(sand_v, 0.0))
+            valid_se = se_k > 1e-15
+            exact_fit = (~valid_se) & (np.abs(cov_k) > 1e-15)
+            t_stat = np.zeros(G, dtype=np.float64)
+            t_stat[valid_se] = np.abs(cov_k[valid_se]) / se_k[valid_se]
+            pvals[:, k] = np.where(
+                valid_se,
+                np.clip(2.0 * student_t.sf(t_stat, df=df_eff), 0.0, 1.0),
+                np.where(exact_fit, 0.0, 1.0),
+            )
 
     if return_stats:
         if np.any(bad_g):
@@ -412,7 +440,7 @@ def _find_cmin_euclidean(
         return None
     du_pos = du[keep]
     tol_pos = du_tol[keep]
-    order = np.argsort(du_pos)
+    order = np.argsort(du_pos, kind="stable")
     g = float(du_pos[order[0]])
     g_tol = float(tol_pos[order[0]])
     k_max = max(2, int(round(1.0 / math.sqrt(eps_row))))
@@ -1128,3 +1156,222 @@ def shannon_transcriptional_entropy(counts, chunk_size: int = 16384) -> np.ndarr
                 if np.any(valid):
                     out[s0:s1][valid] = np.clip(1.0 - num[valid] / den[valid], 0.0, 1.0)
     return out
+
+
+def _span(matrix, scale, against=None, *, observations=None):
+    """Orthonormal complement with a backward-error rank test."""
+    if against is not None:
+        matrix = matrix - against @ (against.T @ matrix)
+    u, singular, _ = np.linalg.svd(matrix, full_matrices=False)
+    dimension = max(*matrix.shape, observations or 0)
+    basis = u[:, singular > EPS * dimension * scale]
+    if against is None or not basis.shape[1]:
+        return basis
+    # Normalizing a weak residual amplifies its component in the old
+    # span by the reciprocal singular value. Remove that tilt as well.
+    basis -= against @ (against.T @ basis)
+    return np.linalg.qr(basis, mode="reduced")[0]
+
+
+def _center(y):
+    """Remove a common offset before estimating a small contrast."""
+    z = y.astype(np.longdouble)
+    z -= z[0].copy()
+    z -= z.mean(axis=0)
+    return z
+
+
+def _register(t, p):
+    """Use a common sign, row order and simplex coordinates for both models.
+
+    Nothing depends on which direction of the clock is called forward.
+    The first asymmetric group in |t-1/2| and fate profile fixes a sign
+    for arithmetic. If there is none, reflection is a row permutation.
+    """
+    columns = np.lexsort(np.sort(p, axis=0))
+    p = p[:, columns]
+    x = np.copysign(np.maximum(t, 1 - t) - 0.5, t - 0.5)
+    order = np.lexsort((x, *p.T, abs(x)))
+    x, p = x[order], p[order]
+    same = (abs(x[1:]) == abs(x[:-1])) & np.all(p[1:] == p[:-1], axis=1)
+    starts = np.flatnonzero(np.r_[True, ~same])
+    imbalance = np.add.reduceat(np.sign(x), starts)
+    active = np.flatnonzero(imbalance)
+    if len(active) and imbalance[active[0]] < 0:
+        x = -x
+        index = np.lexsort((x, *p.T, abs(x)))
+        x, p, order = x[index], p[index], order[index]
+    # A signed zero can change the pivot sign of a Householder reflector.
+    x[x == 0] = 0.0
+    p[p == 0] = 0.0
+    same &= x[1:] == x[:-1]
+    starts = np.flatnonzero(np.r_[True, ~same, True])
+    ties = np.flatnonzero(np.diff(starts) > 1)
+    return x, p, order, [slice(starts[i], starts[i+1]) for i in ties]
+
+
+def _contrasts(p):
+    """Helmert coordinates of the k-1 dimensional simplex contrast."""
+    z = _center(p)
+    k = np.arange(1, p.shape[1])
+    differences = np.cumsum(z[:, :-1], axis=1) - z[:, 1:] * k
+    return np.asarray(differences / np.sqrt(k * (k + 1)), float)
+
+
+def _model(x, probs):
+    """Time-by-fate slopes orthogonal to smooth time and fate main effects."""
+    n = len(x)
+    # One mode per resolved mass tract. Moving the origin to 1/2 turns
+    # odd cosines into sines, so reversal changes only column signs.
+    k = tract_size(n)
+    frequencies = np.arange((n + k - 1) // k)
+    # Identical design rows must have identical contrasts. Work in their
+    # isometric image (sqrt multiplicity), not a nearly repeated SVD
+    # whose roundoff can turn into spurious modes after deflation.
+    changed = (x[1:] != x[:-1]) | np.any(probs[1:] != probs[:-1], axis=1)
+    starts = np.flatnonzero(np.r_[True, changed])
+    counts = np.diff(np.r_[starts, n])
+    root = np.sqrt(counts[:, None])
+    x = x[starts]
+    angle = np.pi * x[:, None] * frequencies
+    waves = np.cos(angle)
+    waves[:, 1::2] = np.sin(angle[:, 1::2])
+    design = root * np.column_stack((waves, x))
+    scale = np.hypot(np.linalg.norm(design), np.linalg.norm(probs))
+    trend = _span(design, scale, observations=n)
+    # Centering each probability leaves both models unchanged: the
+    # intercept and x are present even when all fates are constant.
+    fate = root * _contrasts(probs)[starts]
+    main = np.column_stack((trend, _span(fate, scale, trend, observations=n)))
+    # Coefficients of the minimum-norm fit in the *measured* design.
+    # Testability depends on the backward error in both y and design.
+    original = np.column_stack((design, fate))
+    left, values, right = np.linalg.svd(main.T @ original, full_matrices=False)
+    inverse = left.T / values[:, None]
+    interaction = fate * x[:, None]
+    coeff = right.T @ (inverse @ (main.T @ interaction))
+    # An interaction can be very close to an existing smooth trend.
+    # Subtract its measured least-squares fit in extended precision;
+    # projecting again then acts only on the small remaining contrast.
+    residual = interaction - original.astype(np.longdouble) @ coeff
+    switches = _span(np.asarray(residual, float), scale, main, observations=n)
+    if len(starts) < n:
+        main = np.repeat(main / root, counts, axis=0)
+        switches = np.repeat(switches / root, counts, axis=0)
+    return observable(main, switches, scale * inverse)
+
+
+def interaction_space(u, probs):
+    """Orthonormal nuisance and switch spaces in the input observation order."""
+    x, p, order, _ = _register(u, probs)
+    main, shift, _ = _model(x, p)
+    restore = np.argsort(order, kind="stable")
+    return main[restore], shift[restore]
+
+
+def _adjust(p):
+    order = np.argsort(p, kind="stable")
+    raw = p[order] * len(p) / np.arange(1, len(p) + 1)
+    q = np.empty_like(p)
+    q[order] = np.minimum.accumulate(raw[::-1])[::-1]
+    return np.minimum(q, 1.0)
+
+
+def driver_table(expr, names, top_n, pseudotime, fate):
+    """Partial R-squared, approximate unequal-variance p-values and BH q-values.
+
+    The score tests for time-by-fate slopes beyond smooth clock trends
+    and fate main effects. It assumes independent errors, using fitted
+    row variances and a moment-matched reference. There is no exact
+    guarantee for unsupported slopes, arbitrary skew or rare counts.
+
+    The clock, probabilities and rows in the design are held fixed.
+    Reusing expression that helped infer these fields makes the p-values
+    descriptive, not valid post-selection tests or causal effects.
+    """
+    try:
+        import pandas as pd
+    except ImportError:
+        pd = None
+
+    expr = observations(expr)
+    n, d = expr.shape
+    if n != len(pseudotime):
+        raise ValueError("Expression rows must be aligned with fitted observations")
+    if names is None:
+        names = np.arange(d)
+    elif len(names) != d:
+        raise ValueError("Expected one name per expression column")
+    if top_n is not None:
+        top_n = operator.index(top_n)
+        if top_n < 0:
+            raise ValueError("top_n must be nonnegative or None")
+    score = np.zeros(d)
+    p = np.ones(d)
+    valid = np.isfinite(pseudotime) & np.isfinite(fate).all(axis=1)
+    m = int(valid.sum())
+    if m > 1 and fate.shape[1] > 1:
+        x, probs, order, ties = _register(pseudotime[valid], fate[valid])
+        base, shift, inverse = _model(x, probs)
+        numerator = shift.shape[1]
+        denominator = m - numerator - base.shape[1]
+    else:
+        numerator = denominator = 0
+    # Estimating disagreement of squared residuals with their spherical
+    # reference requires more than one residual degree of freedom.
+    noise = Noise(base, shift) if numerator and denominator > 1 else None
+    for sl in blocks(d, max(n, (3 * numerator)**2)):
+        y = dense(expr[:, sl])[valid]
+        if noise is not None:
+            # The score statistic is invariant to a separate change
+            # of units and origin in each response. Normalize in extended
+            # range before the least-squares products; constant columns
+            # have exactly zero centered response.
+            y = y[order]
+            for interval in ties:
+                y[interval].sort(axis=0)
+            z = _center(y)
+            scale = np.max(abs(z), axis=0)
+            y = np.asarray(z / np.where(scale > 0, scale, 1), dtype=float)
+            total = np.einsum("ij,ij->j", y, y)
+            weights = base.T @ y
+            condition = np.linalg.norm(inverse @ weights, axis=0)
+            y -= base @ weights
+            effects = shift.T @ y
+            fitted = np.einsum("ij,ij->j", effects, effects)
+            residual = y - shift @ effects
+            error = np.einsum("ij,ij->j", residual, residual)
+            gamma = EPS * m / (1.0 - EPS * m)
+            # If the main-model residual is compatible with errors of
+            # size gamma in y and A, there is no resolved response to test.
+            backward = gamma * (np.sqrt(total) + condition)
+            testable = fitted + error > backward**2
+            error = np.where(error > gamma**2 * total, error, 0.0)
+            signal = fitted + error
+            effect = np.divide(fitted, signal, out=np.zeros_like(signal), where=testable)
+            # A resolved exact fit is the zero-noise limit. Do not fit
+            # an error distribution to machine roundoff in either model.
+            measured = testable & (error > 0.)
+            probability = np.where(testable, 0., 1.)
+            if np.any(measured):
+                probability[measured] = noise.probability(y[:, measured], residual[:, measured])
+            p[sl] = probability
+            score[sl] = effect
+    qvals = _adjust(p)
+    # Correct over every column before returning the requested head.
+    order = np.lexsort((-score, p))
+    sel = order[:top_n]
+    names_arr = np.asarray(names)
+    if pd is not None:
+        return pd.DataFrame({
+            "gene": names_arr[sel],
+            "score": score[sel],
+            "pvalue": p[sel],
+            "qvalue": qvals[sel],
+        })
+    return {
+        "gene": names_arr[sel],
+        "score": score[sel],
+        "pvalue": p[sel],
+        "qvalue": qvals[sel],
+    }

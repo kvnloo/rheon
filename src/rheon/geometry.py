@@ -171,8 +171,8 @@ def _ordered(x, ids):
     # can require monotone indices for noncontiguous rows.
     if len(ids) == x.shape[0]:
         return dense(x[:])[ids]
-    perm = np.argsort(ids)
-    return dense(x[ids[perm]])[np.argsort(perm)]
+    perm = np.argsort(ids, kind="stable")
+    return dense(x[ids[perm]])[np.argsort(perm, kind="stable")]
 
 
 def _reduction(x, center, scale, order):

@@ -59,8 +59,7 @@ def test_torus_doublets():
 
 @pytest.mark.parametrize("bridge", [1.e-3, 1.e-6, 1.e-9, 1.e-12, 0.])
 def test_stationary_deflation_stays_orthogonal(bridge):
-    from scipy.sparse.csgraph import connected_components
-    from rheon.spectral import _blocks
+    from rheon.spectral import _blocks, spectrum
 
     a, b = 23, 25
     n = a + 3 * b
@@ -70,12 +69,14 @@ def test_stationary_deflation_stays_orthogonal(bridge):
     matrix.eliminate_zeros()
     h, degree = normalized(matrix)
     v = np.sqrt(degree / degree.sum())
-    _, labels = connected_components(h, directed=False)
+    # The four rings, although the first two are coupled a little.
+    members = np.split(np.arange(n), [a, a + b, a + 2 * b]) if not bridge else [np.arange(a + b), np.arange(a + b, a + 2 * b), np.arange(a + 2 * b, n)]
+    solvers = [spectrum(h[ix][:, ix].tocsr()) for ix in members]
     dense = h.toarray() - np.outer(v, v)
     expected = np.linalg.eigvalsh(dense)[::-1]
     bound = n * np.finfo(float).eps
     for count in (4, 8, 15):
-        values, vectors = _blocks(h, count, v, labels, "cpu")
+        values, vectors = _blocks(h, count, v, members, solvers)
         m = np.sum(expected >= expected[count-1] - bound)
         q = vectors[:, :m]
         assert q.shape[1] == m

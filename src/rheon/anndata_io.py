@@ -7,8 +7,9 @@ import numpy as np
 import scipy.sparse as sp
 
 from .drivers import _DeclaredTotalCounts
+from .field import Velocity
 from .model import Rheon, _is_lazy_matrix
-from .orientation import tangent
+from .orientation import circular_step_stats, circular_tangent, tangent
 
 _OBS_TOTAL_COUNT_KEYS = ("total_counts", "n_counts", "nCount_RNA", "n_umi", "total_umis")
 
@@ -89,9 +90,28 @@ def project_velocity_to_embedding(model: Rheon, X_emb: np.ndarray) -> np.ndarray
             emb_ord = emb_sites[order]
             from .graph import Transfer
             g_tmp = Transfer(None, p_mat, None, None, None)
-            disp, _ = tangent(g_tmp, clock, emb_ord)
-            v_site = np.empty_like(disp)
-            v_site[order] = 0.5 * beta * disp
+            if vg.get("is_circular", False):
+                cyc_ph = vg["cyc_phase"]
+                _, e2, rms_dth, w_step = circular_step_stats(g_tmp, cyc_ph)
+                lw = vg.get("loop_weight")
+                w_loop = w_step if lw is None else np.asarray(lw, dtype=np.float64)
+                w_sum = float(np.sum(w_loop))
+                if w_sum > 0.0:
+                    rms_dth = float(np.sqrt(max(float(np.dot(w_loop, e2)) / w_sum, 0.0)))
+                c_disp, _ = circular_tangent(g_tmp, cyc_ph, emb_ord)
+                v_circ_emb = (c_disp / rms_dth) if rms_dth > 0.0 else np.zeros_like(c_disp)
+                if clock is not None and np.any(w_loop < 1.0):
+                    g_disp, _ = tangent(g_tmp, clock, emb_ord)
+                    v_grad_emb = 0.5 * beta * g_disp
+                    disp_comb = w_loop[:, None] * v_circ_emb + (1.0 - w_loop)[:, None] * v_grad_emb
+                else:
+                    disp_comb = v_circ_emb
+                v_site = np.empty_like(disp_comb)
+                v_site[order] = disp_comb
+            else:
+                disp, _ = tangent(g_tmp, clock, emb_ord)
+                v_site = np.empty_like(disp)
+                v_site[order] = 0.5 * beta * disp
             v_comp = v_site if site_map is None else v_site[site_map]
             v_out[orig_idx] = v_comp
         v_out[model.is_static_] = 0.0
@@ -239,7 +259,12 @@ def embed_anndata(
     ad.obs["rheon_branch"] = model.branch_labels_.astype(int)
     ad.obs["rheon_is_static"] = model.is_static_.astype(bool)
     ad.obsm["rheon_fate_probs"] = model.fate_probs_
-    ad.obsm["rheon_velocity"] = model.velocity_
+    if isinstance(model.velocity_, Velocity):
+        v_left = model.velocity_.left if model.velocity_.rows is None else model.velocity_.left[model.velocity_.rows]
+        ad.obsm["rheon_velocity_left"] = np.asarray(v_left, dtype=np.float64)
+        ad.uns["rheon_velocity_right"] = np.asarray(model.velocity_.right, dtype=np.float64)
+    else:
+        ad.obsm["rheon_velocity"] = model.velocity_
 
     if embedding_key is not None and embedding_key in ad.obsm:
         emb_suffix = embedding_key.replace("X_", "")

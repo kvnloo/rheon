@@ -6,13 +6,14 @@ coordinate blocks, after subtracting any single common exposure signal.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-import gc
 
 import numpy as np
 from scipy.special import betainc, ndtri
 
+from .device import cores
 from .gaps import averaged, groups, together
 from .geometry import EPS, Projection, blocks, midrank, project, squared_norm
 from .graph import lifetime, neighborhood, normalized, reversible, tract_size
@@ -186,10 +187,11 @@ class _View:
 
 def _view(x, k, device, mapped_error=0.0):
     local = neighborhood(x, k, device=device, mapped_error=mapped_error)
-    w = reversible(local)
-    h, degree = normalized(w)
+    local.index = local.squared = None
+    h, degree = normalized(reversible(local), inplace=True)
+    del local
     v = np.sqrt(degree / degree.sum())
-    return _View(h, v, float(h.multiply(h).sum()) - 1, device)
+    return _View(h, v, float(np.dot(h.data, h.data)) - 1, device)
 
 
 def _eigen(view, count):
@@ -325,7 +327,7 @@ def _compare(a, b, instrument, width, modes):
 def _weighted_spacing(x, visits, k, uncertainty=None):
     """Spacing at each site's mid-probability in the observation measure."""
     n = len(x)
-    order = np.argsort(x)
+    order = np.argsort(x, kind="stable")
     x = x[order]
     mass = np.asarray(visits[order], dtype=np.longdouble)
     total = mass.sum()
@@ -351,7 +353,8 @@ def _weighted_spacing(x, visits, k, uncertainty=None):
         return (x[left] + x[right]) / 2
 
     def spread(y):
-        return np.sqrt(probability @ (y - probability @ y)**2)
+        mean_y = float(np.sum(probability * y))
+        return np.sqrt(float(np.sum(probability * (y - mean_y) ** 2)))
 
     sigma = spread(x)
     if not sigma:
@@ -360,7 +363,7 @@ def _weighted_spacing(x, visits, k, uncertainty=None):
     reference = ndtri(np.asarray(hi, float)) - ndtri(np.asarray(lo, float))
     width = (quantile(hi) - quantile(lo)) * sigma0 / (reference * sigma)
     with np.errstate(divide="ignore"):
-        entropy = probability @ np.log(width)
+        entropy = float(np.sum(probability * np.log(width)))
     return np.exp(min(0.0, entropy))
 
 
@@ -371,8 +374,8 @@ def _width(scores, values, k, visits=None):
     gamma = max(scores.shape) * EPS
     error = gamma / (1 - gamma) * np.sqrt(squared_norm(scores).max())
     radius = error * (1 + np.sqrt(len(scores))) * np.sqrt(values.max() / values)
-    return np.array([_weighted_spacing(x, visits, k, r) for x, r in
-                     zip(scores.T, radius)])
+    with ThreadPoolExecutor(cores()) as pool:
+        return np.array(list(pool.map(lambda x, r: _weighted_spacing(x, visits, k, r), scores.T, radius)))
 
 
 def _response(scores, power, energy, r, uncertainty=None):
@@ -512,7 +515,7 @@ def certify_together(parts, *, device="cpu", exact=False):
     share /= share.sum()
     # The part and the node there of every node of the forest: first the pieces of all parts, then the groups joined from them.
     where = [(i, v) for i, t in enumerate(trees) for v in range(t.leaves)] + [(i, v) for i, t in enumerate(trees) for v in range(t.leaves, len(t.size))]
-    seen = {}
+    seen, held, allowed = {}, {}, sum(len(tree.label) for tree in trees)**1.5
 
     def refine(v):
         i, node = where[v]
@@ -523,9 +526,19 @@ def certify_together(parts, *, device="cpu", exact=False):
                 visits = None if visits is None else visits[cells]
                 projection = project(projection.scores[cells], visits=visits)
             seen[i, node] = _Comparison(projection, device, exact, visits=visits)
+        # The groups looked at last keep their graphs, as long as these take no more memory than those of all cells together.
+        held.pop((i, node), None)
+        held[i, node] = seen[i, node].n**1.5
+        while sum(held.values()) > allowed and len(held) > 1:
+            oldest = next(iter(held))
+            seen[oldest].views = None
+            del held[oldest]
         s = seen[i, node].refine()
         # The bits of n cells vary by more than 1 / sqrt(n) from sample to sample: closer than that they need not be known.
         known = seen[i, node].done or s.upper - s.lower <= 1.0 / np.sqrt(forest.size[v])
+        if known:
+            seen[i, node].views = None
+            held.pop((i, node), None)
         return (s.bits, s.bits, s.bits) if known else (s.lower, s.upper, s.bits)
 
     lower, upper, bits = averaged(forest, share, refine)
@@ -553,23 +566,14 @@ class _Comparison:
         self.support = Support(0.0, 0.0, 0.0, 0, 0.0, 0.0)
         self.done = self.prepared is None
 
-    def _heats(self, observations, mapped_errors, count):
-        for j in (0, 1):
-            view = self.views[j] if self.views else _view(observations[j], tract_size(self.n), self.device, mapped_error=mapped_errors[j])
-            yield _heat(view, lifetime(self.n), count)
-            del view
-            if self.n > 4096:
-                gc.collect()
-
     def refine(self) -> Support:
         if not self.done:
             observations, instruments, weight, mapped_errors = self.prepared
-            if self.support.modes and self.views is None:
-                self.views = [_view(y, tract_size(self.n), self.device, mapped_error=me)
-                              for y, me in zip(observations, mapped_errors)]
+            if self.views is None:
+                self.views = [_view(y, tract_size(self.n), self.device, mapped_error=me) for y, me in zip(observations, mapped_errors)]
             # The full solution takes less time than an iterative one for more than an eighth of the modes.
             count = self.n if 8 * self.count > self.n else self.count
-            a, b = self._heats(observations, mapped_errors, count)
+            a, b = (_heat(view, lifetime(self.n), count) for view in self.views)
             resolved = min(len(a.weights), len(b.weights)) - 1
             self.support = _compare(a, b, instruments, weight, resolved)
             self.done, self.count = count == self.n, 2 * count
