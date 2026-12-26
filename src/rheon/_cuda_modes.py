@@ -107,7 +107,12 @@ class _Map:
         complement to the Ritz tolerance over one restart. The edge
         angle theta satisfies cosh(A/(2d)) = sec(theta/2).
         """
-        cp, cap, b = basis.cp, basis.capacity, basis.width
+        cp, b = basis.cp, basis.width
+        # Estimate the angular band at the original polynomial order.
+        # Only two recurrence terms, not the full basis, are needed
+        # for this measurement, so its precision need not depend on
+        # how many columns can stay resident between restarts.
+        cap = _bandwidth(basis.h, count, b)
         keep = _retained(count, b, cap)
         steps = cap//b
         x, y = basis.work
@@ -145,9 +150,14 @@ class _Basis:
         space = cp.empty((self.n, capacity + width + offset), cp.float64)
         self.space = space
         self.all, self.basis = space[:, offset-self.skip:], space[:, offset:]
-        self.buf = cp.empty((self.n, width), cp.float64)
+        # A polynomial product uses the two recurrence terms; the
+        # following projection uses one. A restart or final packing
+        # is the only consumer of the row strip. None overlap in time.
         height = min(self.n, rows_per_block(capacity))
-        self.scratch = cp.empty((height, capacity), cp.float64)
+        space = cp.empty(max(2*self.n*width, height*capacity), cp.float64)
+        self.work = space[:2*self.n*width].reshape(2, self.n, width)
+        self.buf = self.work[0]
+        self.scratch = space[:height*capacity].reshape(height, capacity)
         self.size, self.recent = 0, 0
         self.projected = np.empty((capacity, capacity))
         if self.skip:
@@ -156,8 +166,7 @@ class _Basis:
         cp.multiply(rows, cp.arange(width, dtype=cp.float64), out=self.buf)
         self.buf += rows*rows
         cp.sin(self.buf, out=self.buf)
-        self.work = cp.empty((2, self.n, width), cp.float64)
-        self.step = _product_module(width, h.large, h.borrowed).get_function("advance")
+        self.step = _product_module(h.large, h.borrowed).get_function(f"advance<{width}>")
         self._orthogonalize()
 
     def _cross(self, x, y):
@@ -312,10 +321,14 @@ class _Basis:
                 self.grow()
             values, vectors = eigh(self.projected, driver='evd')
             e, v = values[::-1], vectors[:, ::-1]
-            if self.mapping.degree > 1 and e[count-1] <= 1./self.mapping.norm + tol*self.mapping.slope:
-                raise _Unresolved
             errors = np.linalg.norm(self.link @ v[-b:], axis=0)
             if not np.all(np.isfinite(errors)):
+                raise _Unresolved
+            # A Ritz value before convergence is merely a lower bound.
+            # An interior pair at the requested residual tolerance, even
+            # one with no lower guard, cannot certify the outer branch.
+            if (self.mapping.degree > 1 and errors[count-1] <= tol/2 and
+                    e[count-1] <= 1./self.mapping.norm + tol*self.mapping.slope):
                 raise _Unresolved
             # Resolve the entire last eigenspace and protect against a
             # guard pair whose own error may still reach this prefix.
@@ -346,6 +359,31 @@ def _attempt(h, stationary, count, width, cap, accelerate):
         return None
 
 
+def _bandwidth(h, count, b):
+    """Angular measurement order; only two terms reside on device."""
+    n = h.shape[0]
+    space = min(rows_per_block(n), math.isqrt(n*(count+b)))
+    columns = max(2*(count+b), h.csr_bytes//(8*n), space)
+    return ((columns+b-1)//b)*b
+
+
+def _capacity(h, count, b):
+    """Balance the live restart window with the width of a memory tile.
+
+    A window with p retained blocks and p new blocks amortizes a
+    rotation of all r wanted blocks across p new ones, while the extra
+    projections grow like p. Minimize r/p + 2p, rounding each of the
+    two windows up. Let a full memory tile fit on smaller matrices.
+    Neither storage choice reduces the requested eigenspace.
+    """
+    n = h.shape[0]
+    cap = _bandwidth(h, count, b)
+    if b <= rows_per_block(n):
+        return cap
+    extra = 2 * math.ceil(math.sqrt(count/(2*b))) * b
+    return min(cap, ((count+extra+b-1)//b)*b)
+
+
 def leading(h, stationary, count):
     """Checked columns of a connected walk, or None for the ordinary solver."""
     n = h.shape[0]
@@ -353,11 +391,7 @@ def leading(h, stationary, count):
     # eigenvalue. A warp holds at most 32 independent output columns.
     b = 4
     while b <= 32:
-        # For small dense problems fit a whole tile of extra columns,
-        # up to the geometric mean of ambient and requested dimensions.
-        space = min(rows_per_block(n), math.isqrt(n*(count+b)))
-        columns = max(2*(count+b), h.csr_bytes//(8*n), space)
-        cap = ((columns+b-1)//b)*b
+        cap = _capacity(h, count, b)
         if 2*(cap+b) >= n:
             return None
         try:

@@ -7,25 +7,49 @@ using Word = unsigned long long;
 // Some matrices place the column bits above the first half-word in
 // the high bits left over by the range of the floating-point words.
 // The integer subtraction at assembly and addition here lose no bits.
+struct Edge {
+    Index id;
+    double weight;
+};
+
+__device__ inline Edge edge(const Index *column, const double *value, long long p, Word base) {
+    if constexpr (Borrowed != 0) {
+        constexpr int shift = 64 - (Borrowed ? Borrowed : 1);
+        Word packed = reinterpret_cast<const Word *>(value)[p];
+        Index id = reinterpret_cast<const unsigned short *>(column)[p] | ((packed >> shift) << 16);
+        return {id, __longlong_as_double(base + (packed & (~0ull >> Borrowed)))};
+    } else {
+        return {column[p], value[p]};
+    }
+}
+
+template<int Tile>
 __device__ inline double dot(
     const Index *offset, const Index *column, const double *value,
     const double *x, long long row, int lane, int j, int width, long long pitch, Word base = 0
 ) {
     double sum = 0.;
-    for (long long p = (long long)offset[row] + lane / Tile; p < offset[row + 1]; p += 32 / Tile) {
-        if (j < width) {
-            long long id;
-            double w;
-            if constexpr (Borrowed != 0) {
-                constexpr int shift = 64 - (Borrowed ? Borrowed : 1);
-                Word packed = reinterpret_cast<const Word *>(value)[p];
-                id = reinterpret_cast<const unsigned short *>(column)[p] | ((packed >> shift) << 16);
-                w = __longlong_as_double(base + (packed & (~0ull >> Borrowed)));
-            } else {
-                id = column[p];
-                w = value[p];
-            }
-            sum = __fma_rn(w, x[id * pitch + j], sum);
+    if (j < width) {
+        // Overlap four independent column reads, but issue the fused
+        // additions on the same lane in the original edge order.
+        constexpr int Strip = 4, hop = 32 / Tile;
+        long long p = (long long)offset[row] + lane / Tile, end = offset[row + 1];
+        for (; p < end - (Strip - 1) * hop; p += Strip * hop) {
+            Edge entries[Strip];
+            double terms[Strip];
+            #pragma unroll
+            for (int s = 0; s < Strip; ++s)
+                entries[s] = edge(column, value, p + s * hop, base);
+            #pragma unroll
+            for (int s = 0; s < Strip; ++s)
+                terms[s] = x[entries[s].id * pitch + j];
+            #pragma unroll
+            for (int s = 0; s < Strip; ++s)
+                sum = __fma_rn(entries[s].weight, terms[s], sum);
+        }
+        for (; p < end; p += hop) {
+            Edge e = edge(column, value, p, base);
+            sum = __fma_rn(e.weight, x[e.id * pitch + j], sum);
         }
     }
     #pragma unroll
@@ -34,7 +58,8 @@ __device__ inline double dot(
     return sum;
 }
 
-extern "C" __global__ void product(
+template<int Tile>
+__global__ void product(
     const Index *offset, const Index *column, const double *value,
     const double *x, double *out, long long n, int width, long long pitch,
     long long step, const int *site, Word base
@@ -43,14 +68,15 @@ extern "C" __global__ void product(
     int lane = threadIdx.x % 32;
     int j = blockIdx.y * Tile + lane % Tile;
     if (row >= n) return;
-    double sum = dot(offset, column, value, x, row, lane, j, width, pitch, base);
+    double sum = dot<Tile>(offset, column, value, x, row, lane, j, width, pitch, base);
     if (site) row = site[row];
     if (lane < Tile && j < width) out[row * step + j] = sum;
 }
 
 // T_1(P) = P; after that replace T_{j-2} by 2 P T_{j-1} - T_{j-2}.
 // Each lane reads and writes the old term at just its own output cell.
-extern "C" __global__ void series(
+template<int Tile>
+__global__ void series(
     const Index *offset, const Index *column, const double *value,
     const double *term, double *older, double *total, long long n,
     int width, long long pitch, int first, double constant, double weight
@@ -59,7 +85,7 @@ extern "C" __global__ void series(
     int lane = threadIdx.x % 32;
     int j = blockIdx.y * Tile + lane % Tile;
     if (row >= n) return;
-    double y = dot(offset, column, value, term, row, lane, j, width, pitch);
+    double y = dot<Tile>(offset, column, value, term, row, lane, j, width, pitch);
     if (lane < Tile && j < width) {
         long long i = row * pitch + j;
         if (first) total[i] = __dmul_rn(constant, term[i]);
@@ -101,7 +127,8 @@ extern "C" __global__ void subtract_projection(
 
 // One Chebyshev term on the interval mapped by x -> scale*x + shift.
 // Read and then replace only this lane's previous output, as in series.
-extern "C" __global__ void advance(
+template<int Tile>
+__global__ void advance(
     const Index *offset, const Index *column, const double *value,
     const double *x, double *older, long long n, double scale, double shift, int first,
     const int *site, Word base
@@ -109,7 +136,7 @@ extern "C" __global__ void advance(
     long long row = ((long long)blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     if (row >= n) return;
-    double y = dot(offset, column, value, x, row, lane, lane % Tile, Tile, Tile, base);
+    double y = dot<Tile>(offset, column, value, x, row, lane, lane % Tile, Tile, Tile, base);
     if (site) row = site[row];
     if (lane < Tile) {
         long long i = row * Tile + lane;

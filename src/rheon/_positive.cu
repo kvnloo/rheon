@@ -129,3 +129,92 @@ extern "C" __global__ void advance(double *scale, double *lost, const double *le
         scale[j] *= length[j];
     }
 }
+
+// Evaluate both scalar Markov products used by the physical residual.
+// Preserve CSR order and independent rounding of multiplication and
+// addition, even where cancellation makes a residual only a few ulps.
+extern "C" __global__ void drift(
+    const int *ptr, const int *ids, const double *weight, const double *field,
+    double *out, int n
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double sum = 0., absolute = 0.;
+    for (int j = ptr[i]; j < ptr[i + 1]; ++j) {
+        double x = field[ids[j]], w = weight[j];
+        sum = __dadd_rn(sum, __dmul_rn(w, x));
+        absolute = __dadd_rn(absolute, __dmul_rn(w, fabs(x)));
+    }
+    out[i] = sum;
+    out[(long long)n + i] = absolute;
+}
+
+
+// Exact overflow/underflow-safe log-resolvent Bellman operator & Newton residual for one pole:
+//   w[i] = log(delta_{i, pole} + sum_j P_{ij} exp(z[j] - decay))
+//   r[i] = w[i] - z[i]
+extern "C" __global__ void log_resolvent_eval(
+    const int *ptr, const int *ids, const double *weight,
+    const double *z, double *w, double *r,
+    long long pole, double decay, double *block_err, int n
+) {
+    int t = threadIdx.x;
+    long long i = (long long)blockIdx.x * Block + t;
+    double err = 0.;
+    if (i < n) {
+        int a = ptr[i], b = ptr[i + 1];
+        double mx = -1. / 0.;
+        for (int k = a; k < b; ++k) {
+            double v = z[ids[k]];
+            if (v > mx) mx = v;
+        }
+        double s = 0.;
+        if (isfinite(mx)) {
+            for (int k = a; k < b; ++k) {
+                s += weight[k] * exp(z[ids[k]] - mx);
+            }
+        }
+        double wi = (s > 0.) ? (mx - decay + log(s)) : (-1. / 0.);
+        if (i == pole) {
+            if (wi <= 0.) wi = log1p(exp(wi));
+            else wi = wi + log1p(exp(-wi));
+        }
+        w[i] = wi;
+        double zi = z[i];
+        double ri = wi - zi;
+        r[i] = ri;
+        err = (isfinite(wi) && isfinite(zi)) ? fabs(ri) / fmax(1., fabs(wi)) : 1.;
+    }
+    __shared__ double smax[Block];
+    smax[t] = err;
+    __syncthreads();
+    for (int s = Block / 2; s > 0; s >>= 1) {
+        if (t < s && smax[t + s] > smax[t]) smax[t] = smax[t + s];
+        __syncthreads();
+    }
+    if (t == 0) block_err[blockIdx.x] = smax[0];
+}
+
+// Exact log-space Newton Jacobian matvec:
+//   out[i] = v[i] - sum_j (P_{ij} * exp(z[j] - decay - w[i])) * v[j]
+// Every transition weight lies strictly in [0, 1] with row sum <= exp(-decay) < 1,
+// immune to overflow/underflow even at z ~ -100,000.
+extern "C" __global__ void log_resolvent_jac_mv(
+    const int *ptr, const int *ids, const double *weight,
+    const double *z, const double *w, const double *v,
+    double *out, double decay, int n
+) {
+    long long i = (long long)blockIdx.x * Block + threadIdx.x;
+    if (i >= n) return;
+    int a = ptr[i], b = ptr[i + 1];
+    double wi = w[i];
+    double acc = 0.;
+    if (isfinite(wi)) {
+        for (int k = a; k < b; ++k) {
+            int j = ids[k];
+            double pw = weight[k] * exp(z[j] - decay - wi);
+            acc = __fma_rn(pw, v[j], acc);
+        }
+    }
+    out[i] = v[i] - acc;
+}

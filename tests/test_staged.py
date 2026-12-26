@@ -187,3 +187,43 @@ def test_workspace_retains_pool_for_escaped_arrays():
     cp.cuda.Device().synchronize()
     assert float(arr.sum()) == 80_000.0
     del arr
+
+
+def test_physical_products_in_row_order(gpu, monkeypatch):
+    w = random_graph(5709, 23, 194)
+    d = w.sum(axis=1).A1
+    p = w.copy()
+    graph.scale_csr_rows_inplace(p.data, p.indptr, 1.0 / d)
+    x = np.random.default_rng(1918).normal(size=(len(d), 3))
+    with gpu.cuda.Stream(non_blocking=True):
+        apply = _positive.walk_product(gpu, w, d)
+        for f in x.T:
+            np.testing.assert_array_equal(apply(f), np.stack((p @ f, p @ abs(f))))
+
+        def failed_allocation(*_):
+            raise gpu.cuda.memory.OutOfMemoryError(1, 0)
+
+        monkeypatch.setattr(_positive, '_drift', failed_allocation)
+        assert apply(x[:, 0]) is None
+
+
+def test_refinement_uses_absolute_tolerance(gpu, monkeypatch):
+    h, _ = graph.normalized(random_graph(982, 5, 581))
+    a = sparse.eye(len(h.indptr)-1, format='csr') - h * .995
+    mat = device.DeviceCSR(gpu, a)
+    t = np.random.default_rng(912).normal(size=mat.shape[0])
+    observed = []
+    old = _positive.solve
+
+    def record(op, rhs, tol, steps):
+        observed.append(tol)
+        return old(op, rhs, tol, steps)
+
+    monkeypatch.setattr(_positive, 'solve', record)
+    for exponent in [-670, 510]:
+        y = np.ldexp(t, exponent)
+        tol = np.ldexp(geometry.EPS, exponent)
+        assert _positive.refine(mat, y, tol, 1) is None
+        v = _positive.refine(mat, y, tol, len(y))
+        np.testing.assert_allclose(np.ldexp(a @ v, -exponent), t, atol=5.e-13)
+    np.testing.assert_allclose(observed, geometry.EPS/np.linalg.norm(t), rtol=4*geometry.EPS, atol=0.)

@@ -10,7 +10,9 @@ leaves the query to the spatial index.
 """
 from __future__ import annotations
 
-from functools import lru_cache
+from dataclasses import dataclass
+from functools import lru_cache, partial
+from typing import Callable
 from importlib.resources import files
 
 import numpy as np
@@ -116,10 +118,19 @@ def _balls(x, piece, point, peak, sides, count, same, candidates):
     return squared, _within(at, distance, squared), _within(low, _distance(x, low, peak), squared)
 
 
+@dataclass
+class Measurements:
+    """First-peak counts plus the full query if the second peak is needed."""
+
+    few: np.ndarray
+    most: np.ndarray
+    balls: Callable[[], tuple | None]
+
+
 class Passes:
     """Keep only the current batch of ballot words or compact site lists."""
 
-    def __init__(self, cp, x, rank, basin, found, counts, check, same):
+    def __init__(self, cp, x, rank, basin, found, counts, check, same, *, slices=None):
         self.cp, self.x, self.same = cp, x, same
         self.label, plan, limits = _layout(rank, basin, found, counts)
         wanted = check(limits[:, 3]//2, len(basin))
@@ -130,14 +141,25 @@ class Passes:
         self.words = (len(x)+31)//32
         self.width = max(1, BLOCK_BYTES//(4*max(32768, 2*self.words)))
         self.start, self.data, self.end = -self.width, None, None
+        # Amortize the window kernels only if the planned side coordinates
+        # themselves span more than one host block. The compact contact
+        # format bounds the feature count and the signed device offsets.
+        work = int(self.limits[:, 3].sum()) * x.shape[1] * x.itemsize
+        self.slices = slices if work > BLOCK_BYTES else None
+        self.image, self.measurements = None, None
 
     def _batch(self, start):
         cp = self.cp
         n, d = self.x.shape
         rows = self.plan[start:start+self.width]
         m, w = len(rows), self.words
-        source = upload(cp, self.x.T)
-        labels = upload(cp, self.label, np.int32)
+        if self.image is None:
+            source = upload(cp, self.x.T)
+            labels = upload(cp, self.label, np.int32)
+            if self.slices is not None:
+                self.image = source, labels
+        else:
+            source, labels = self.image
         points = upload(cp, (self.x[rows[:, 0]] + self.x[rows[:, 1]])/2)
         peaks = upload(cp, self.x[rows[:, 4]])
         limits = upload(cp, self.limits[start:start+m], np.int32)
@@ -159,12 +181,26 @@ class Passes:
             source, labels, points, peaks, limits, cut, take, length, *shape, np.int32(w)))
         end = cp.cumsum(length.ravel(), dtype=cp.int32)
         offsets = end[w-1::w].get()
-        if offsets[-1] >= take.size:
-            return take.get(), None
+        del length
+        counts = None
+        measure = self.slices is not None and 0 < offsets[-1] <= BLOCK_BYTES//8
+        if not measure and offsets[-1] >= take.size:
+            return take.get(), None, None
         out = cp.empty(int(offsets[-1]), cp.int32)
         run('gather')(((take.size+127)//128,), (128,), (
             take, end, out, np.int32(w), np.int32(take.size)))
-        return out.get(), np.r_[0, offsets]
+        del take, end
+        if measure:
+            from . import _slices
+
+            try:
+                counts = _slices.measure(cp, self.x, source, labels, out, offsets, points,
+                                         peaks, limits, self.same, rows, *self.slices)
+            except (cp.cuda.memory.OutOfMemoryError, np.linalg.LinAlgError):
+                # Discard only the speculative calculation. The original
+                # ballots are complete and can still be used as is.
+                pass
+        return out.get(), np.r_[0, offsets], counts
 
     def _sites(self, row):
         if self.end is None:
@@ -183,11 +219,17 @@ class Passes:
         if not self.start <= r < self.start + self.width:
             try:
                 with _workspace(self.cp):
-                    self.data, self.end = self._batch(r)
+                    self.data, self.end, self.measurements = self._batch(r)
             except self.cp.cuda.memory.OutOfMemoryError:
                 return None
             self.start = r
         row = 2*(r-self.start)
         candidates = self._sites(row), self._sites(row+1)
         point = (self.x[i]+self.x[j])/2
-        return _balls(self.x, piece, point, self.x[low], sides, 2*min(size_a, size_b), self.same, candidates)
+        args = self.x, piece, point, self.x[low], sides, 2*min(size_a, size_b), self.same, candidates
+        if self.measurements is not None:
+            data = self.measurements[r-self.start]
+            measured = data[data[:, 0] >= 0]
+            if len(measured):
+                return Measurements(measured[:, 0].astype(np.int64), measured[:, 1].astype(float), partial(_balls, *args))
+        return _balls(*args)

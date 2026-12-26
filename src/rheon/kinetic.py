@@ -50,7 +50,7 @@ def _residuals(h, values, vectors, gamma, scale, product):
 
 
 def _subspace_errors(h, values, vectors, degree, rank, *, product=None):
-    """A posteriori relative error radii for observable harmonic blocks.
+    """A posteriori error envelopes for observable harmonic blocks.
 
     Assume ordered coverage to the first unused eigenvalue as checked in
     the spectral solver. Each residual includes the row-wise floating
@@ -72,7 +72,10 @@ def _subspace_errors(h, values, vectors, degree, rank, *, product=None):
     complement = values[-1] + residual.sum()
     leakage = np.linalg.norm(residual[:keep])
     worst = 1 / scale.min()
-    radius = np.zeros(rank)
+    # For each block the first three coefficients bound the absolute
+    # row error by min(direct/sqrt(pi), projected + tail/sqrt(pi)).
+    # The last column retains the maximum relative radius.
+    bounds = np.zeros((rank, 4))
     for subset in _frequencies(values[:rank], n):
         start, stop = subset[0], subset[-1]
         error = np.linalg.norm(residual[subset])
@@ -85,16 +88,25 @@ def _subspace_errors(h, values, vectors, degree, rank, *, product=None):
         denom = distance[:keep] - error
         mixing = np.divide(residual[:keep], denom, out=np.ones(keep),
                            where=denom > 0)
-        resolved = size[:keep] @ np.minimum(mixing, 1.0)
+        np.minimum(mixing, 1.0, out=mixing)
+        resolved = size[:keep] @ mixing
         tail = 0.0
         if keep < n:
             remaining = values[stop] - error - complement
-            tail = leakage / remaining if remaining > leakage else 1.0
+            # Split the true block X = U A + Y, U.T Y = 0, where U
+            # contains all kept Ritz vectors. For Q = I - U U.T,
+            # Y Lambda - Q H Q Y = Q R A, R = H U - U Theta. Bound
+            # ||R A|| both by ||R||_F and by the residual of this
+            # block plus each outside residual times ||A[j, :]||.
+            # The latter vanishes quadratically for distant modes.
+            coupling = min(leakage, error + residual[:keep] @ mixing)
+            tail = coupling / remaining if remaining > coupling else 1.0
         observed = np.max(np.sqrt(squared_norm(vectors[:, subset])) / scale)
-        direct = worst * np.sqrt(2) * sine
-        projected = tilt * observed + resolved + worst * tail
-        radius[subset] = min(direct, projected) / observed
-    return radius
+        direct = np.sqrt(2) * sine
+        projected = tilt * observed + resolved
+        relative = min(worst * direct, projected + worst * tail) / observed
+        bounds[subset] = direct, projected, tail, relative
+    return bounds
 
 
 def _frequencies(values, n):
@@ -115,7 +127,12 @@ class Harmonics:
     upper: float
     modes: int
     edge_gap: float
-    relative_error: np.ndarray
+    bounds: np.ndarray
+
+    @property
+    def relative_error(self):
+        """Largest relative ambiguity per harmonic, over every cell."""
+        return self.bounds[:, -1]
 
     @property
     def rank(self):
@@ -142,17 +159,24 @@ class Harmonics:
         A multiple eigenspace does not single out an axis. Its row norm
         is invariant under a change of basis. A constant norm has no pole.
         """
-        right = self.right
+        scale = np.sqrt(self.degree / self.degree.sum())
         extreme = np.zeros(len(self.degree), bool)
-        for subset, uncertainty in self.frequencies():
+        for subset in _frequencies(self.values, len(scale)):
             simple = len(subset) == 1
-            z = right[:, subset]
-            u = z[:, 0] if simple else np.sqrt(squared_norm(z))
-            error = uncertainty * np.max(abs(u))
-            if np.ptp(u) > 2 * error:
-                extreme |= u >= u.max() - 2 * error
+            j = subset[0]
+            u = (self.vectors[:, j] if simple else
+                 np.sqrt(squared_norm(self.vectors[:, subset]))) / scale
+            direct, projected, tail, _ = self.bounds[j]
+            error = np.minimum(direct / scale, projected + tail / scale)
+            lower, upper = u - error, u + error
+            # Common intersection: a constant signal cannot be ruled
+            # out. Otherwise keep *every* possible maximum (and for an
+            # axis, minimum), using the stationary mass of each cell.
+            top, bottom = lower.max(), upper.min()
+            if top > bottom:
+                extreme |= upper >= top
                 if simple:
-                    extreme |= u <= u.min() + 2 * error
+                    extreme |= lower <= bottom
         return np.flatnonzero(extreme)
 
 

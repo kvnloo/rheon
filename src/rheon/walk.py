@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
-from scipy.special import ive
+from scipy.special import gammaln, ive
 
 from .device import ColumnPowers, DeviceCSR, action
-from .geometry import blocks, squared_norm
+from .geometry import blocks, squared_norm, EPS
 from .graph import lifetime, neighborhood, normalized, reversible
 from .spectral import spectrum
 
@@ -50,9 +50,17 @@ class Carried:
     """Vectors that a walk carries along, without the mode that never changes. Every step tells two more of the moments x'P^p x of each."""
 
     def __init__(self, view, x):
-        self.product, self.device = view.product, None
+        self.product, self.device, self._torch_v = view.product, None, None
         if isinstance(self.product.csr, DeviceCSR):
             self.device = ColumnPowers(self.product.csr, view.stationary, x)
+        elif self.product.torch is not None:
+            torch = self.product.torch
+            with torch.no_grad():
+                v = torch.as_tensor(np.ascontiguousarray(x, dtype=np.float64), dtype=torch.float64, device="cuda")
+                s = torch.as_tensor(np.ascontiguousarray(view.stationary, dtype=np.float64), dtype=torch.float64, device="cuda")
+                v = v - s[:, None] * (s @ v)[None, :]
+                self._torch_v = v
+                self.moments = [(v * v).sum(dim=0).cpu().numpy()]
         else:
             self.vectors = x - np.outer(view.stationary, view.stationary @ x)
             self.moments = [squared_norm(self.vectors.T)]
@@ -60,6 +68,27 @@ class Carried:
     def go(self, steps):
         if self.device is not None:
             return self.device.go(steps)
+        if self._torch_v is not None:
+            torch = self.product.torch
+            csr = self.product.csr
+            v = self._torch_v
+            with torch.no_grad():
+                need = 2 * steps + 1 - len(self.moments)
+                if need > 0:
+                    pairs = (need + 1) // 2
+                    m_odd = torch.empty((pairs, v.shape[1]), dtype=torch.float64, device="cuda")
+                    m_even = torch.empty((pairs, v.shape[1]), dtype=torch.float64, device="cuda")
+                    for idx_p in range(pairs):
+                        following = torch.sparse.mm(csr, v)
+                        m_odd[idx_p] = (v * following).sum(dim=0)
+                        m_even[idx_p] = (following * following).sum(dim=0)
+                        v = following
+                    self._torch_v = v
+                    odd_np, even_np = m_odd.cpu().numpy(), m_even.cpu().numpy()
+                    for idx_p in range(pairs):
+                        self.moments.append(odd_np[idx_p])
+                        self.moments.append(even_np[idx_p])
+            return np.array(self.moments)
         while len(self.moments) <= 2 * steps:
             following = self.product @ self.vectors
             self.moments += [np.einsum("ij,ij->j", self.vectors, following), squared_norm(following.T)]
@@ -78,6 +107,21 @@ def heat(product, x, time):
 
         with _workspace(product.csr.cp):
             return product.csr.chebyshev(x, weights).get()
+    if product.torch is not None:
+        torch = product.torch
+        csr = product.csr
+        with torch.no_grad():
+            arr = np.ascontiguousarray(x, dtype=np.float64)
+            is_1d = arr.ndim == 1
+            before = torch.as_tensor(arr[:, None] if is_1d else arr, dtype=torch.float64, device="cuda")
+            now = torch.sparse.mm(csr, before)
+            total = float(weights[0]) * before + float(weights[1]) * now
+            for weight in weights[2:]:
+                nxt = 2.0 * torch.sparse.mm(csr, now) - before
+                before, now = now, nxt
+                total.add_(now, alpha=float(weight))
+            out = total.cpu().numpy()
+            return out[:, 0] if is_1d else out
     before, now = x, product @ x
     total = weights[0] * before + weights[1] * now
     for weight in weights[2:]:
@@ -121,6 +165,9 @@ class Rest:
     @classmethod
     def sampled(cls, moments, top, count, doubt):
         """The trace of every power from the mean moments of `count` normal random vectors. Every bound fails with probability exp(-doubt) at most."""
+        top = max(0.0, float(top))
+        if top == 0.0:
+            return cls.nothing(1)
         moments = np.maximum(0.0, moments)
         p, share = np.arange(len(moments)), doubt / count
         least, most = counted(moments, top**p * share)
@@ -270,3 +317,148 @@ class Walk:
     def error(self):
         """Norm of what is left out, at most."""
         return float(np.sqrt(self.more_power[2]))
+
+
+def _positive_power_chebyshev(t, degree: int):
+    """Exact Chebyshev coefficients of x -> max(0, x)^t on [-1, 1] and exact telescoping uniform tail bound."""
+    u = np.atleast_1d(np.asarray(t, dtype=np.float64))
+    R = max(degree, int(np.ceil(float(np.max(u)))))
+    a = np.empty((R + 3, len(u)), dtype=np.float64)
+    a[0] = np.exp(gammaln((u + 1.0) * 0.5) - gammaln((u + 2.0) * 0.5)) / np.sqrt(np.pi)
+    a[1] = np.exp(gammaln((u + 2.0) * 0.5) - gammaln((u + 3.0) * 0.5)) / np.sqrt(np.pi)
+    for k in range(R + 1):
+        a[k + 2] = a[k] * (u - k) / (u + k + 2.0)
+    a[0] *= 0.5
+    tail = np.abs(a[degree + 1:R + 1]).sum(axis=0) + (
+        np.abs(a[R + 1]) * (R + 1.0 + u) + np.abs(a[R + 2]) * (R + 2.0 + u)
+    ) / (2.0 * u)
+    return a[:degree + 1].copy(), tail
+
+
+def _exact_chebyshev_traces_0_to_4(P) -> np.ndarray:
+    """Exact deterministic traces tr(T_0(P)) .. tr(T_4(P)) from sparse P via blocked P^2."""
+    n = P.shape[0]
+    tr1 = float(P.diagonal().sum())
+    tr2 = float(P.data @ P.data)
+    tr3 = 0.0
+    tr4 = 0.0
+    for sl in blocks(n, n, item_bytes=P.data.itemsize + P.indices.itemsize):
+        part = P[sl]
+        Q = part @ P
+        tr3 += float(part.multiply(Q).sum())
+        tr4 += float(Q.data @ Q.data)
+        del Q, part
+    return np.array([float(n), tr1, 2.0 * tr2 - float(n), 4.0 * tr3 - 3.0 * tr1, 8.0 * tr4 - 8.0 * tr2 + float(n)], dtype=np.float64)
+
+
+def _chebyshev_gram(mu: np.ndarray, rows: int, cols: int) -> np.ndarray:
+    i = np.arange(rows)[:, None]
+    j = np.arange(cols)[None, :]
+    return 0.5 * (mu[np.abs(i - j)] + mu[i + j])
+
+
+class _ChebyshevTraceBasis:
+    """Split-probe Chebyshev moments + exact tr(T_0..4(P)) control basis for omitted positive-mode traces."""
+
+    def __init__(self, view: View, q: int):
+        self.q = int(q)
+        self.trace = _exact_chebyshev_traces_0_to_4(view.operator)
+        self.orig = probes(len(view.stationary), 2 * self.q).copy(order="C")
+        self.task = view.product
+        self._torch = self.task.torch
+        if self._torch is not None:
+            torch = self._torch
+            with torch.no_grad():
+                self.before = torch.as_tensor(self.orig, dtype=torch.float64, device="cuda")
+                self.now = torch.sparse.mm(self.task.csr, self.before)
+                self.data = [
+                    self._mean_torch(self.before, self.before),
+                    self._mean_torch(self.now, self.before),
+                ]
+                self.data.append(2.0 * self._mean_torch(self.now, self.now) - self.data[0])
+        else:
+            self.before = self.orig
+            self.now = self.task @ self.before
+            self.data = [
+                self._mean(self.before, self.before),
+                self._mean(self.now, self.before),
+            ]
+            self.data.append(2.0 * self._mean(self.now, self.now) - self.data[0])
+
+    def _mean(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return np.einsum("ij,ij->j", x, y).reshape(2, self.q).mean(axis=1)
+
+    def _mean_torch(self, x, y) -> np.ndarray:
+        return (x * y).sum(dim=0).view(2, self.q).mean(dim=1).cpu().numpy()
+
+    def _to(self, degree: int) -> np.ndarray:
+        if self._torch is not None:
+            torch = self._torch
+            with torch.no_grad():
+                while len(self.data) <= 2 * degree:
+                    nxt = 2.0 * torch.sparse.mm(self.task.csr, self.now) - self.before
+                    self.data.extend([
+                        2.0 * self._mean_torch(self.now, nxt) - self.data[1],
+                        2.0 * self._mean_torch(nxt, nxt) - self.data[0],
+                    ])
+                    self.before, self.now = self.now, nxt
+            return np.asarray(self.data[:2 * degree + 1], dtype=np.float64)
+        while len(self.data) <= 2 * degree:
+            nxt = 2.0 * (self.task @ self.now) - self.before
+            self.data.extend([
+                2.0 * self._mean(self.now, nxt) - self.data[1],
+                2.0 * self._mean(nxt, nxt) - self.data[0],
+            ])
+            self.before, self.now = self.now, nxt
+        return np.asarray(self.data[:2 * degree + 1], dtype=np.float64)
+
+    def deflate(self, modes: Summary, degree: int):
+        measured = self._to(degree)
+        w = np.vstack((modes.products(self.orig), modes.view.stationary @ self.orig)) ** 2
+        v = np.polynomial.chebyshev.chebvander(np.r_[modes.values, 1.0], 2 * degree).T
+        moments = measured - v @ w.reshape(len(w), 2, self.q).mean(axis=2)
+        return moments.T, self.trace - v[:5].sum(axis=1)
+
+
+class ChebyshevRest:
+    """Tighter provable positive-mode trace envelope intersecting exact quartic Chebyshev control with Rest."""
+
+    def __init__(self, basis: _ChebyshevTraceBasis, modes: Summary, degree: int):
+        self.q = basis.q
+        self.n = int(modes.n)
+        self.rem = max(0, self.n - len(modes.values) - 1)
+        self.degree = int(degree)
+        self.prev = modes.rest
+        self.top = self.prev.top
+        (train, self.test), self.exact = basis.deflate(modes, self.degree)
+        self.cross = _chebyshev_gram(train, 5, self.degree + 1)
+        self.check = _chebyshev_gram(self.test, self.degree + 1, self.degree + 1)
+        e_chk, u_chk = np.linalg.eigh(0.5 * (self.check + self.check.T))
+        self.check_pos = (u_chk * np.maximum(e_chk, 0.0)) @ u_chk.T
+        self.check_floor = float(max(0.0, -float(e_chk.min())))
+        self.check_scale = float(np.max(np.abs(e_chk), initial=0.0))
+
+    def bounds(self, p):
+        if np.ndim(p) == 0 or not self.top:
+            return self.prev.bounds(p)
+        C, tail = _positive_power_chebyshev(p, self.degree)
+        g = np.linalg.lstsq(self.cross[:, :5], self.cross @ C, rcond=None)[0]
+        C[:5] -= g
+        mu = self.exact @ g + self.test[:len(C)] @ C
+        square_raw = np.einsum("ij,ij->j", C, self.check @ C)
+        square_pos = np.einsum("ij,ij->j", C, self.check_pos @ C)
+        c_norm2 = np.einsum("ij,ij->j", C, C)
+        gram_tol = max(self.check_floor, float(len(self.check)) * EPS * self.check_scale)
+        square_safe = np.maximum(0.0, square_pos) + gram_tol * c_norm2
+        doubt = float(np.log(max(self.n, 2) * 12.0 * len(C[0]) * max(np.ceil(np.log2(max(self.n, 2))), 1.0)))
+        x = doubt / float(self.q)
+        mu_round = (float(self.n) * EPS) * np.sum(np.abs(C), axis=0)
+        err = 2.0 * (np.sqrt(x) + x) * np.exp(0.5 + x) * np.sqrt(square_safe) + self.rem * tail + mu_round
+        lo0, est0, hi0 = self.prev.bounds(p)
+        lo = np.maximum(lo0, np.maximum(0.0, mu - err)[:, None])
+        hi = np.minimum(hi0, np.maximum(0.0, mu + err)[:, None])
+        bad = (lo > hi) | (square_raw <= gram_tol * c_norm2)[:, None]
+        if bad.any():
+            lo = np.where(bad, lo0, lo)
+            hi = np.where(bad, hi0, hi)
+        return lo, np.clip(est0, lo, hi), hi

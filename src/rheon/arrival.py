@@ -151,17 +151,18 @@ def _scaled_green_cuda(a_gpu, index, gap):
     poles = np.atleast_1d(np.asarray(index, dtype=np.int64))
     n = int(a_gpu.shape[0])
     m = len(poles)
-    result = np.full((n, m), np.nan, dtype=np.float64)
-    column = np.arange(m, dtype=np.int64)
     with torch.no_grad():
+        out_g = torch.full((n, m), float("nan"), dtype=torch.float64, device="cuda")
+        col_g = torch.arange(m, dtype=torch.long, device="cuda")
         x = torch.zeros((n, m), dtype=torch.float64, device="cuda")
         r = torch.zeros((n, m), dtype=torch.float64, device="cuda")
-        r[torch.as_tensor(poles, dtype=torch.long, device="cuda"), torch.arange(m, device="cuda")] = 1.0
+        r[torch.as_tensor(poles, dtype=torch.long, device="cuda"), col_g] = 1.0
         p = r.clone()
         live = torch.ones((n, m), dtype=torch.bool, device="cuda")
         amplitude = torch.zeros(m, dtype=torch.float64, device="cuda")
         correction = torch.zeros(m, dtype=torch.float64, device="cuda")
         inv_eps_gap = 1.0 / (EPS * gap)
+        neg_inf = torch.full((1,), float("-inf"), dtype=torch.float64, device="cuda")
 
         for step in range(1, n + 1):
             image = torch.sparse.mm(a_gpu, p)
@@ -170,24 +171,25 @@ def _scaled_green_cuda(a_gpu, index, gap):
             x.add_(p * gain[None, :])
             r.sub_(image * gain[None, :])
             c = torch.sqrt((r * r).sum(dim=0))
-            thresh = torch.where((c == 0.0) | (step == n), torch.full_like(c, -torch.inf), c * inv_eps_gap)
+            thresh = torch.where((c == 0.0) | (step == n), neg_inf, c * inv_eps_gap)
             done = live & (x > thresh[None, :])
-            if bool(done.any()):
-                lost = (done & (x <= 0.0)).any(dim=0)
-                good_mask = done & (~lost[None, :])
-                if bool(good_mask.any()):
-                    rows_g, at_g = torch.nonzero(good_mask, as_tuple=True)
-                    vals_g = torch.log(x[rows_g, at_g]) + amplitude[at_g]
-                    result[rows_g.cpu().numpy(), column[at_g.cpu().numpy()]] = vals_g.cpu().numpy()
-                live.logical_and_(~done)
-                go = live.any(dim=0) & (~lost)
-                if bool(lost.any()):
-                    result[:, column[lost.cpu().numpy()]] = np.nan
+            # Update resident GPU output buffer with zero host sync!
+            lost = (done & (x <= 0.0)).any(dim=0)
+            good = done & (~lost[None, :])
+            safe_x = torch.where(good, x, torch.ones_like(x))
+            vals = torch.log(safe_x) + amplitude[None, :]
+            cur_out = out_g[:, col_g]
+            cur_out = torch.where(good, vals, cur_out)
+            cur_out = torch.where(lost[None, :], torch.full_like(cur_out, float("nan")), cur_out)
+            out_g[:, col_g] = cur_out
+            live.logical_and_(~done)
+            live.logical_and_(~lost[None, :])
+            if (step & 15) == 0 or step == n:
+                go = live.any(dim=0)
                 if not bool(go.all()):
-                    go_cpu = go.cpu().numpy()
-                    column = column[go_cpu]
-                    if not len(column):
+                    if not bool(go.any()):
                         break
+                    col_g = col_g[go]
                     x = x[:, go]
                     r = r[:, go]
                     p = p[:, go]
@@ -195,15 +197,17 @@ def _scaled_green_cuda(a_gpu, index, gap):
                     amplitude = amplitude[go]
                     correction = correction[go]
                     c = c[go]
-            increment = torch.log(c) - correction
+            increment = torch.log(torch.clamp(c, min=1e-300)) - correction
             total = amplitude + increment
             correction = (total - amplitude) - increment
             amplitude = total
             x.masked_fill_(~live, 0.0)
-            x.div_(c[None, :])
-            r.div_(c[None, :])
-            p.mul_(c[None, :])
+            c_safe = torch.where(c > 0.0, c, torch.ones_like(c))
+            x.div_(c_safe[None, :])
+            r.div_(c_safe[None, :])
+            p.mul_(c_safe[None, :])
             p.add_(r)
+        result = out_g.cpu().numpy()
     return result if np.ndim(index) else result[:, 0]
 
 
@@ -307,6 +311,15 @@ class Arrival:
                 self._a_gpu = to_cuda_csr(self.matrix)
             out = _scaled_green_cuda(self._a_gpu, poles, 1.0 - self.alpha) + shift
         failed = np.array([j for j, index in enumerate(poles) if not self._resolved(out[:, j], index)], dtype=np.int64)
+        if len(failed) and self.device == "cuda":
+            op = self._transition()
+            if isinstance(op.matrix, DeviceCSR):
+                from ._positive import log_resolvent_polish
+
+                polished = log_resolvent_polish(op.matrix, poles[failed], self.decay, init_z=out[:, failed])
+                if polished is not None:
+                    out[:, failed] = polished
+                    failed = np.array([j for j in failed if not self._resolved(out[:, j], poles[j])], dtype=np.int64)
         if len(failed):
             out[:, failed] = _scaled_green(action(self.matrix, "cpu"), poles[failed], 1.0 - self.alpha) + shift[:, failed]
             for j in failed:
@@ -414,16 +427,25 @@ def boundary_order(arrival: Arrival, modes: Harmonics) -> Ordering:
     profile = modes.right * modes.weights
     profile /= np.sqrt(squared_norm(profile))[:, None]
     k = tract_size(n)
-    multiplicity = [terminal_multiplicity(y, profile, k) for y in charts.T]
-    score = eccentricity + np.log(multiplicity)
     # Eccentricity reduces n observations, not the number of poles.
     # The heat response has derivative at most t; the sensitivity of its
     # retained subspace scales inversely with the first excluded gap.
     gamma = EPS * n / (1 - EPS * n)
-    uncertainty = gamma * (np.max(abs(score)) + modes.time
-                           + 1 / max(modes.edge_gap, gamma))
-    classes = precision_groups(score, uncertainty)
-    origins = np.flatnonzero(classes == classes.max())
+
+    def error(size):
+        return gamma * (size + modes.time + 1 / max(modes.edge_gap, gamma))
+
+    origins = None
+    matrix = getattr(arrival, '_a_gpu', None)
+    if isinstance(matrix, DeviceCSR):
+        from ._terminal import isolated
+
+        origins = isolated(matrix.cp, charts, profile, k, eccentricity, error)
+    if origins is None:
+        multiplicity = [terminal_multiplicity(y, profile, k) for y in charts.T]
+        score = eccentricity + np.log(multiplicity)
+        classes = precision_groups(score, error(np.max(abs(score))))
+        origins = np.flatnonzero(classes == classes.max())
     potential = np.zeros(n)
     opposite = np.zeros(n)
     for j in origins:

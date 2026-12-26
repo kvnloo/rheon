@@ -8,6 +8,7 @@ from scipy.stats import rankdata
 
 from rheon import Rheon
 from rheon.fate import arms
+from rheon.graph import tract_size
 
 
 def _arms_one_by_one(rank, weight):
@@ -33,7 +34,7 @@ def _arms_one_by_one(rank, weight):
                     break
         groups = []
         for part in parts:
-            large = [g for g in part if sum(rank[v] - level for v in g[0]) >= n]
+            large = [g for g in part if 2 * len(g[0]) >= tract_size(n)]
             cells = set().union(*(g[0] for g in part))
             if len(large) > 1:
                 groups.append((cells, [arm for g in large for arm in g[1] or [g[0]]]))
@@ -64,24 +65,19 @@ def test_arms_follow_the_definition(seed):
     assert again == mine
 
 
-def test_two_tracts_side_by_side_are_the_smallest_fork():
-    """k cells on each of two arms at the end of n = k * k cells have the excess mass one."""
+def test_half_a_tract_on_either_side_is_the_smallest_fork():
+    """Whoever holds the larger half of a tract before it meets the cells beyond the pass has that tract to itself, however long the way to the pass is."""
     k = 12
-    n = k * k
-    i = np.arange(n - 1)
-    left, right = i.copy(), i + 1
-    trunk = n - 2 * k
-    link = [(a, a + 1) for a in range(trunk - 1)] + [(trunk - 1, trunk), (trunk - 1, trunk + 1)] + [(a, a + 2) for a in range(trunk, n - 2)]
-    row, col = np.array(link).T
-    w = sparse.csr_matrix((np.ones(len(row)), (row, col)), shape=(n, n))
-    w = w + w.T
-    both = arms(np.arange(1.0, n + 1), w)
-    assert [len(c) for c, _ in both] == [k, k]
-    assert sorted(e for _, e in both) == [1, 1 + 1 / k]
-    # On a longer trunk the same arms are an unevenness of the front.
-    m = n + 1
-    longer = sparse.block_diag([sparse.csr_matrix((m - n, m - n)), w]).tocsr() + _chain(m - n + 1, m)
-    assert arms(np.arange(1.0, m + 1), longer) == []
+    for m in (k * k, 40 * k * k):
+        least = (tract_size(m) + 1) // 2
+        for side, number in ((least, 2), (least - 1, 0)):
+            trunk = m - 2 * side
+            link = [(a, a + 1) for a in range(trunk - 1)] + [(trunk - 1, trunk), (trunk - 1, trunk + 1)] + [(a, a + 2) for a in range(trunk, m - 2)]
+            row, col = np.array(link).T
+            w = sparse.csr_matrix((np.ones(len(row)), (row, col)), shape=(m, m))
+            found = arms(np.arange(1.0, m + 1), w + w.T)
+            assert [len(c) for c, _ in found] == [side] * number
+            assert all(np.isclose(e, (side * side + d) / m) for e, d in zip(sorted(e for _, e in found), (0, side)))
 
 
 def _chain(m, n):
@@ -172,3 +168,41 @@ def test_several_roots_and_the_order_of_cells():
     p, q = a.fate_probs_[order], b.fate_probs_
     assert min(np.max(abs(p - q)), np.max(abs(p - q[:, ::-1]))) < 1e-9
     assert set(order[b.fate_sites_]) == set(a.fate_sites_)
+
+
+def test_exact_symmetry_and_repeated_eigenspace_invariance():
+    """Exact 3-fold symmetric star (repeated eigenspaces & tied tips) preserves exact
+    permutation and orthogonal-rotation invariance of fate_probs_ (up to arm column order)."""
+    # Construct an exact 3-fold symmetric Y-star in 2D embedded into 8D (zero asymmetric noise!)
+    pts = [[0.0, 0.0]]
+    for k in range(3):
+        ang = 2.0 * np.pi * k / 3.0
+        d = np.array([np.cos(ang), np.sin(ang)])
+        p = np.array([-d[1], d[0]])
+        for r in np.linspace(0.2, 3.0, 45):
+            for w in (-0.08, 0.0, 0.08):
+                pts.append((r * d + w * p).tolist())
+    Z = np.asarray(pts, dtype=np.float64)
+    rng = np.random.default_rng(123)
+    Q, _ = np.linalg.qr(rng.standard_normal((8, 2)))
+    X = Z @ Q.T
+    m0 = Rheon(device="cpu", random_state=0).fit(X, root=0)
+    assert not m0.abstained_
+    assert m0.n_fates_ == 3
+    # Row permutation invariance (exact up to column permutation of identical symmetric arms)
+    perm = rng.permutation(len(X))
+    inv = np.argsort(perm)
+    mp = Rheon(device="cpu", random_state=0).fit(X[perm], root=int(inv[0]))
+    assert mp.n_fates_ == 3
+    # Match columns by Hungarian / greedy max correlation
+    P0 = m0.fate_probs_
+    Pp = mp.fate_probs_[inv]
+    errs = [min(float(np.max(np.abs(P0[:, j] - Pp[:, k]))) for k in range(3)) for j in range(3)]
+    assert max(errs) < 1e-8, errs
+    # Orthogonal rotation invariance
+    R, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+    mr = Rheon(device="cpu", random_state=0).fit(X @ R, root=0)
+    assert mr.n_fates_ == 3
+    Pr = mr.fate_probs_
+    errs_r = [min(float(np.max(np.abs(P0[:, j] - Pr[:, k]))) for k in range(3)) for j in range(3)]
+    assert max(errs_r) < 1e-7, errs_r

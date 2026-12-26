@@ -141,7 +141,7 @@ def test_five_class_nulls_static_poisson_binary_and_knn_velocity():
 
 
 def test_counts_n_gt_1024_active_and_poisson_null_regression():
-    """Regression guard for _canonical_norm_subsample on n > 1024 with counts= on both active manifold and depth null."""
+    """Regression guard for exact all-row counts_null on n > 1024 on both active manifold and depth null."""
     rng = np.random.default_rng(20261223)
     n, g = 1500, 120
     t = rng.uniform(0.0, 1.0, n)

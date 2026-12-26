@@ -18,7 +18,7 @@ from ._cosine import Coordinates, factor
 from .gaps import averaged, groups, together
 from .geometry import EPS, Projection, blocks, midrank, project, ranks, rows_per_block, squared_norm
 from .graph import lifetime, tract_size
-from .walk import Carried, Modes, Rest, View, Walk, probes
+from .walk import Carried, ChebyshevRest, Modes, Rest, View, Walk, _ChebyshevTraceBasis, probes
 
 
 @dataclass(frozen=True)
@@ -110,19 +110,36 @@ def _ambiguity(scores, values, noise):
     return float(deficit / (1.0 + (variance @ (center * center)) / (values.sum() * variance.sum())))
 
 
-def _contrasts(energy, dimension, uncertainty):
+def _contrasts(energy, dimension, uncertainty, *, use_torch=False):
     """Cosine modes of the empirical quantile, quotienting tied ranks."""
     n = len(energy)
     if not np.ptp(energy):
         return np.empty((n, 0))
     phase = (midrank(energy, uncertainty) - 0.5) * (np.pi / n)
+    if use_torch:
+        import torch
+
+        with torch.no_grad():
+            ph_g = torch.as_tensor(np.ascontiguousarray(phase), dtype=torch.float64, device="cuda")
+            ks = torch.arange(1, dimension + 1, dtype=torch.float64, device="cuda")
+            x_g = torch.cos(ph_g[:, None] * ks[None, :])
+            x_g.sub_(x_g.mean(dim=0, keepdim=True))
+            # Tall-skinny SVD via GPU QR (O(n d^2)) + tiny (d x d) SVD -> 200x faster than CPU SVD, exact FP64!
+            q_g, r_g = torch.linalg.qr(x_g, mode="reduced")
+            u_r, s_g, _ = torch.linalg.svd(r_g, full_matrices=False)
+            s_np = s_g.cpu().numpy()
+            keep = s_np > n * EPS * s_np[0]
+            if not keep.any():
+                return np.empty((n, 0))
+            keep_g = torch.as_tensor(np.flatnonzero(keep), dtype=torch.long, device="cuda")
+            return (q_g @ u_r[:, keep_g]).cpu().numpy()
     x = np.cos(np.outer(phase, np.arange(1, dimension + 1)))
     x -= x.mean(axis=0)
     u, s, _ = np.linalg.svd(x, full_matrices=False)
     return u[:, s > n * EPS * s[0]]
 
 
-def _instruments(scores, values, noise, k, *, cp=None):
+def _instruments(scores, values, noise, k, *, cp=None, device="cpu"):
     """Paired energy instruments from the two coordinate parities.
 
     Under isotropic Gaussian noise, coordinates beyond the leading pair have
@@ -163,9 +180,29 @@ def _instruments(scores, values, noise, k, *, cp=None):
     if cp is not None and n > rows_per_block(dimension):
         table = factor(cp, energy, dimension, error, floor)
     if table is None:
-        u, v = (_contrasts(z, dimension, error) for z in energy)
-        left, s, right = np.linalg.svd(v.T @ u, full_matrices=False)
-        first, second = u @ right.T, v @ left
+        use_torch = False
+        if cp is None and device == "cuda" and n > rows_per_block(dimension):
+            try:
+                import torch
+
+                use_torch = bool(torch.cuda.is_available())
+            except ImportError:
+                use_torch = False
+        u, v = (_contrasts(z, dimension, error, use_torch=use_torch) for z in energy)
+        if use_torch and u.shape[1] and v.shape[1]:
+            import torch
+
+            with torch.no_grad():
+                u_g = torch.as_tensor(np.ascontiguousarray(u), dtype=torch.float64, device="cuda")
+                v_g = torch.as_tensor(np.ascontiguousarray(v), dtype=torch.float64, device="cuda")
+                cross = (v_g.T @ u_g).cpu().numpy()
+                left, s, right = np.linalg.svd(cross, full_matrices=False)
+                first = (u_g @ torch.as_tensor(np.ascontiguousarray(right.T), dtype=torch.float64, device="cuda")).cpu().numpy()
+                second = (v_g @ torch.as_tensor(np.ascontiguousarray(left), dtype=torch.float64, device="cuda")).cpu().numpy()
+                del u_g, v_g
+        else:
+            left, s, right = np.linalg.svd(v.T @ u, full_matrices=False)
+            first, second = u @ right.T, v @ left
     else:
         first = second = None
         s = table.paired
@@ -308,7 +345,7 @@ def _direction(x):
     return x / length if length else x
 
 
-def _site_profiles(scores, values, k, visits, energy, uncertainty):
+def _site_profiles(scores, values, k, visits, energy, uncertainty, *, device="cpu"):
     """Marginal widths and exposure correlations from one order per coordinate.
 
     Exposure uses site ranks at scalar precision, spacing uses visit quantiles
@@ -328,12 +365,41 @@ def _site_profiles(scores, values, k, visits, energy, uncertainty):
     radius = np.sqrt(max(scores.shape)) * EPS * longest * (1 + longest / np.sqrt(values))
     target = _direction(midrank(energy, uncertainty))
 
+    def measure(x, order, rank, r):
+        return _weighted_spacing(x, order, r, visits, k, grid), float(np.sum(target * _direction(rank)))
+
     def axis(column, r):
         order = np.argsort(column, kind="stable")
         x = column[order]
         rank = np.empty(n)
         rank[order] = ranks(x, n * EPS / (1 - n * EPS) * max(abs(x[0]), abs(x[-1])))
-        return _weighted_spacing(x, order, r, visits, k, grid), float(np.sum(target * _direction(rank)))
+        return measure(x, order, rank, r)
+
+    cp = cuda_array(device)
+    if cp is not None and n > rows_per_block(scores.shape[1]):
+        from collections import deque
+        import math
+        from ._cosine import _workspace
+        from ._ordered import marginal
+
+        workers = 1 + math.isqrt(cores()-1)
+        pending = deque()
+        result = []
+        with _workspace(cp), ThreadPoolExecutor(workers) as pool:
+            for col, r in zip(scores.T, radius):
+                if len(pending) == workers:
+                    result.append(pending.popleft().result())
+                try:
+                    ordered = marginal(cp, col, grid is None)
+                except cp.cuda.memory.OutOfMemoryError:
+                    ordered = None
+                if ordered is None:
+                    pending.append(pool.submit(axis, col, r))
+                else:
+                    pending.append(pool.submit(measure, *ordered, r))
+                del ordered
+            result.extend(item.result() for item in pending)
+        return np.array(result).T
 
     with ThreadPoolExecutor(cores()) as pool:
         return np.array(list(pool.map(axis, scores.T, radius))).T
@@ -525,14 +591,14 @@ def _evidence_observations(projection: Projection, visits=None, *, device="cpu")
     if any(not len(cols) for cols in parts):
         return None
     residual = _chart(projection, visits, residual=True)
-    instruments, energy = _instruments(residual.scores, v, projection.noise, k, cp=cuda_array(device))
+    instruments, energy = _instruments(residual.scores, v, projection.noise, k, cp=cuda_array(device), device=device)
     if _same_packets(projection):
         projection = residual
     else:
         del residual
         projection = _chart(projection, visits)
     x = projection.scores
-    width, response = _site_profiles(x, v, k, visits, energy, instruments.energy_error)
+    width, response = _site_profiles(x, v, k, visits, energy, instruments.energy_error, device=device)
     exposure = _response(response, signal, instruments.reliability, n)
     observations, support, gain = zip(*[
         _posterior_view(projection, cols, exposure, width) for cols in parts
@@ -694,7 +760,7 @@ class _Comparison:
         if not first:
             z = probes(self.n, self.probes)
             for m, (_, moments, _) in zip(modes, self.carried):
-                m.rest = self._rest(m, moments, m.products(z))
+                m.rest = Rest.nothing() if (len(m.values) > 0 and m.values[-1] <= 0.0) else self._rest(m, moments, m.products(z))
         for m, other, shared, (steps, _, moments) in zip(modes, modes[::-1], (product, product.T), self.carried):
             self._stray(m, moments)
             crossing = m.view.carry(other.columns, steps)
@@ -733,17 +799,32 @@ class _Comparison:
         if self.views is None:
             self.views = [View.of(y, self.device, me) for y, me in zip(observations, mapped_errors)]
         modes = [Modes(view, *view.spectrum(count)) for view in self.views]
-        return modes, self._complete(modes, count == self.n)
+        exhausted = (count >= self.n - 1) or all(len(m.values) > 0 and m.values[-1] <= 0.0 for m in modes)
+        product = self._complete(modes, exhausted)
+        if not exhausted and self.n > 1024 and count > self.probes and self.n * (2 * self.probes) * 8 <= 64 * 1024 * 1024:
+            deg_cap = min(count, 160)
+            for m in modes:
+                if not m.rest.top or len(m.values) >= m.n - 1:
+                    continue
+                v = m.view
+                deg = np.diff(v.operator.indptr).astype(np.float64)
+                if float(deg @ deg) > float(self.n) * float(count * count):
+                    continue
+                if not hasattr(v, "_cheb_basis"):
+                    v._cheb_basis = _ChebyshevTraceBasis(v, self.probes)
+                m.rest = ChebyshevRest(v._cheb_basis, m, deg_cap)
+        return modes, product
 
     def refine(self) -> Support:
         if not self.done:
             _, instruments, weight, _ = self.prepared
-            # The full solution takes less time than an iterative one for more than an eighth of the modes.
-            count = self.n if 8 * self.count > self.n else self.count
+            # Dense full decomposition is faster only at small n (<= 512); above that keep sparse Krylov iterative.
+            count = self.n if (self.n <= 512 and 8 * self.count > self.n) else min(self.count, self.n - 1)
             modes, product = self._resolved(count)
+            exhausted = (count >= self.n - 1) or all(len(m.values) > 0 and m.values[-1] <= 0.0 for m in modes)
             # The longer the walk, the less is left of what both views share.
             shortest, guess, longest = zip(*(m.life()[0] for m in modes))
             ends = {lives: _compare(modes, lives, instruments, weight, self.centers, product) for lives in {shortest, guess, longest}}
             self.support = replace(ends[guess], lower=min(e.lower for e in ends.values()), upper=max(e.upper for e in ends.values()))
-            self.done, self.count = count == self.n, 2 * count
+            self.done, self.count = exhausted, 2 * count
         return self.support

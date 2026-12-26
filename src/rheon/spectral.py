@@ -4,6 +4,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.linalg import eigh
 from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import LinearOperator, eigsh
 
 from .device import Connected, DeviceCSR, action, upload
 from .geometry import EPS, blocks, squared_norm
@@ -15,6 +16,45 @@ def _dense(h, stationary):
         a -= np.outer(stationary, stationary)
     e, u = eigh(a, driver="evd", overwrite_a=True, check_finite=False)
     return e[::-1], u[:, ::-1]
+
+
+def _insert_stationary_zero(e, x, stationary):
+    """Insert the exact deflated stationary eigenpair (0.0, stationary) into sorted modes of H on stationary^perp."""
+    pos = int(np.searchsorted(-e, 0.0, side="left"))
+    e_out = np.concatenate((e[:pos], np.array([0.0], dtype=np.float64), e[pos:]))
+    x_out = np.column_stack((x[:, :pos], stationary[:, None], x[:, pos:]))
+    return e_out, np.ascontiguousarray(x_out)
+
+
+def _sparse_eigsh(h, stationary, count):
+    """Restarted sparse ARPACK fallback for large n when block Krylov needs a restart (avoids O(n^3) dense eigh)."""
+    n = h.shape[0]
+    k_req = min(count, n - 2)
+    if k_req < 1:
+        return None
+    if stationary is None:
+        op = LinearOperator((n, n), matvec=lambda v: h @ v, dtype=np.float64)
+    else:
+        s = np.asarray(stationary, dtype=np.float64)
+        op = LinearOperator((n, n), matvec=lambda v: (h @ v) - s * float(s @ v), dtype=np.float64)
+    # Strictly row-permutation-equivariant deterministic starting vector
+    r1 = np.asarray(h.sum(axis=1)).ravel()
+    r2 = np.asarray(h.power(2).sum(axis=1)).ravel()
+    v0 = r1 + r2 + 1.0
+    if stationary is not None:
+        v0 = v0 - stationary * float(stationary @ v0)
+    nrm = float(np.linalg.norm(v0))
+    if nrm > 0.0:
+        v0 = v0 / nrm
+    else:
+        v0 = None
+    ncv = min(n - 1, max(2 * k_req + 1, k_req + 32))
+    try:
+        e, x = eigsh(op, k=k_req, which="LA", tol=max(n * EPS * 0.25, 1e-13), ncv=ncv, v0=v0)
+    except Exception:
+        return None
+    order = np.argsort(-e, kind="stable")
+    return e[order].copy(), np.ascontiguousarray(x[:, order])
 
 
 def _blocks(h, count, stationary, members, solvers):
@@ -91,7 +131,8 @@ def _tall_qr_cuda(x):
         r = r_lo.T
         diag = torch.diagonal(r)
         if float(diag.min().item()) > (EPS ** 0.25) * float(diag.max().item()):
-            q = torch.linalg.solve_triangular(r_lo, x.T, upper=False).T
+            inv_r = torch.linalg.inv(r)
+            q = x @ inv_r
             return q, r
     return torch.linalg.qr(x, mode="reduced")
 
@@ -143,7 +184,7 @@ class _Krylov:
         if self.tensor:
             torch = self.torch
             with torch.no_grad():
-                self.basis = torch.empty((self.n, 4 * width), dtype=torch.float64, device="cuda")
+                self.basis = torch.empty((4 * width, self.n), dtype=torch.float64, device="cuda").T
                 self.next, self.link = self.orthonormal(self.probe_cuda(width, 0))[0], None
         else:
             self._allocate(4 * width, 0)
@@ -218,7 +259,7 @@ class _Krylov:
             with torch.no_grad():
                 old, self.size = self.size, self.size + self.next.shape[1]
                 if self.size > self.basis.shape[1]:
-                    wider = torch.empty((self.n, self.size + self.size // 2), dtype=torch.float64, device="cuda")
+                    wider = torch.empty((self.size + self.size // 2, self.n), dtype=torch.float64, device="cuda").T
                     wider[:, :old] = self.basis[:, :old]
                     self.basis = wider
                 self.basis[:, old:self.size] = self.next
@@ -340,12 +381,13 @@ def spectrum(h, stationary=None, *, device="cpu", connected=False, product=None)
                     found = basis.leading(count)
             else:
                 found = basis.leading(count)
-            # The stationary mode has the value zero now and is not in the basis.
-            if found is not None and (stationary is None or found[0][-1] > 0):
-                # Inspect the accuracy on the original eigenproblem.
+            # The stationary mode has eigenvalue 0 on H - s s^T and is orthogonal to the Krylov basis.
+            if found is not None:
                 e, x = found
-                if not (basis.xp is not np and e[-1] >= e[count-1] - n*EPS):
-                    e, x = _whole_modes(e, x, count, n)
+                if stationary is not None and e[-1] <= 0.0:
+                    e, x = _insert_stationary_zero(e, x, stationary)
+                if not (basis.xp is not np and len(e) >= count and e[-1] >= e[count-1] - n*EPS):
+                    e, x = _whole_modes(e, x, min(count, len(e)), n)
                 del found
                 if basis.xp is not np:
                     with _workspace(basis.xp):
@@ -357,6 +399,17 @@ def spectrum(h, stationary=None, *, device="cpu", connected=False, product=None)
                     error = np.max(squared_norm(residual.T))
                 if error <= (n * EPS)**2:
                     return e, x
+            # For large n (> 512), use sparse ARPACK before ever considering O(n^3) dense eigh.
+            if n > 512 and count < n - 1:
+                h_host = h.host() if isinstance(h, DeviceCSR) else h
+                sp_found = _sparse_eigsh(h_host, stationary, count)
+                if sp_found is not None:
+                    e, x = sp_found
+                    residual = h_host @ x - x * e
+                    if stationary is not None:
+                        residual -= np.outer(stationary, stationary @ x)
+                    if float(np.max(squared_norm(residual.T))) <= (n * EPS)**2:
+                        return _whole_modes(e, x, min(count, len(e)), n)
         if "all" not in kept:
             kept["all"] = _dense(h, stationary)
         return kept["all"] if 2 * count >= n else _whole_modes(*kept["all"], count, n)

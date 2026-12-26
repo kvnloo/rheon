@@ -96,7 +96,9 @@ def _scale(x, query):
 
 
 def _shape(d, target):
-    return _ceil(d, 32), 1 << max(7, (target - 1).bit_length())
+    # A CUDA block holds up to 1024 lanes. Larger ranks use as many
+    # ordered pages of these lanes as necessary, not a shorter rank.
+    return _ceil(d, 32), 1 << min(10, max(7, (target - 1).bit_length()))
 
 
 @lru_cache(None)
@@ -113,6 +115,70 @@ def _kernels(columns, threads, reverse):
     module = cp.RawModule(code=header + program, options=("--fmad=false", "--std=c++17"))
     names = ("encode", "tile_records", "candidates", "select_pairs", "join")
     return tuple(module.get_function(k) for k in names)
+
+
+# One bounded rank pass per site. A block loads up to four warps of
+# coordinates. Two sort pages and the binary64 exponent histogram
+# coexist in the block's shared memory.
+_WINDOW_THREADS = 256
+
+
+@lru_cache(None)
+def _windows():
+    import cupy as cp
+
+    header = f"#define WINDOWS 1\n#define THREADS {_WINDOW_THREADS}\n#define NBIN 2048\n"
+    program = files(__package__).joinpath("_contacts.cu").read_text(encoding="utf-8")
+    module = cp.RawModule(code=header + program, options=("--fmad=false", "--std=c++17"))
+    return tuple(module.get_function(name) for name in ("orient", "windows", "order_window"))
+
+
+def narrowed(cp, x, k, target, consume, outer):
+    """Order certified coordinate intervals only if they save candidate work.
+
+    A local shortlist is used only to bound the full target distance
+    from above. For every query, binary search for the complete interval
+    of sites whose contribution from the widest coordinate can still
+    attain this bound. Accumulate the number of distance records before
+    emitting any results. The tensor scan issues one record per tile, so
+    prefer it if the intervals would examine more individual records.
+    Both schedules return the same ordered binary64 distances and IDs.
+    """
+    n, d = x.shape
+    groups = _ceil(n, _TILE)
+    if (2*target >= groups or not 0 < k <= target < n or k > _WINDOW_THREADS or
+            not 0 < d <= 128 or n*d >= 1 << 31):
+        return False
+    orient, windows, select = _windows()
+    axis = int(np.ptp(x, axis=0).argmax())
+    order = upload(cp, np.argsort(x[:, axis]), np.int32)
+    a = cp.empty((d, n), cp.float64)
+    shape = np.int32(n), np.int32(d)
+    orient((_ceil(n, 32), _ceil(d, 32)), (32, 8), (upload(cp, x), order, a, *shape))
+    span = cp.empty((n, 2), cp.int32)
+    upper = cp.empty(n, cp.float64)
+    block = (_WINDOW_THREADS,)
+    windows((n,), block, (a, *shape, np.int32(axis), np.int32(target), span, upper))
+    left, right = span.get().T
+    if np.sum(right-left, dtype=np.int64) > n*groups:
+        return False
+    # Direct distances and site indices share the same bounded row slab.
+    rows = min(n, max(1, BLOCK_BYTES//(12*k)))
+    ids = cp.empty((rows, k), cp.int32)
+    dist = cp.empty((rows, k), cp.float64)
+    far, flag = cp.empty(n, cp.float64), cp.zeros(1, cp.int32)
+    for j in range(0, n, rows):
+        size = min(rows, n-j)
+        select((size,), block, (
+            a, order, upper, span, *shape, np.int32(k), np.int32(target), np.int32(j),
+            ids, dist, far, flag,
+        ))
+        consume(None, None, ids[:size], dist[:size], j, groups, None, order=order)
+    if flag.get()[0]:
+        raise ArithmeticError("Incomplete coordinate interval")
+    if outer is not None:
+        far.get(out=outer)
+    return True
 
 
 class _Rows:
@@ -172,7 +238,10 @@ def _device_search(cp, x, query, k, rank, leave_out, origin, factor, consume, re
         rows = min(step, src.padded - start)
         records = cp.empty((rows, g, 2), cp.uint32)
         mask = cp.empty((rows, g), cp.uint64) if reverse is not None else records
-        tile_records((rows // _TILE, g), (_WARPS * 32,), (
+        # Split the reference tiles across the two grid dimensions
+        # with 65,535 addresses each. Preserve linear tile numbering.
+        layers = _ceil(g, 65535)
+        tile_records((rows // _TILE, _ceil(g, layers), layers), (_WARPS * 32,), (
             src.codes, ref.codes, src.norm, ref.norm, records, bounds, mask,
             *map(np.int32, (src.padded, ref.padded, start, rows, g)),
         ))
@@ -236,10 +305,11 @@ def accelerated(x, query, k, rank, leave_out, *, consume=None, reverse=None, poo
         raise ValueError("Query and reference must have the same number of columns")
     if outer is not None and (consume is None or rank < k or np.shape(outer) != (m,)):
         raise ValueError("Expected a streamed outer radius of rank at least k")
-    # One block sorts up to 1024 winners, not necessarily 1024 candidates.
-    # Grid y counts reference tiles; signed addresses index flattened arrays.
-    if (not m or not 0 < d <= 128 or n <= 2 * _TILE or max(k, rank) > 1024
-            or _ceil(n, _TILE) >= (1 << 16) or max(n, m) * 128 >= (1 << 31)
+    # Signed addresses index flattened arrays. When streaming, only
+    # one output slab is addressed even for a long requested prefix.
+    if (not m or not 0 < d <= 128 or n <= 2 * _TILE
+            or not 0 < min(k, rank) or max(k, rank) > n - int(leave_out)
+            or _ceil(max(n, m), _TILE) * _TILE * 128 >= (1 << 31)
             or (consume is None and m * k >= (1 << 31))):
         return None
     cp = cuda_array("cuda")

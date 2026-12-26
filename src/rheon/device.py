@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from importlib.resources import files
 import os
+import warnings
 
 import numpy as np
 from scipy import sparse
@@ -51,13 +52,17 @@ def upload(cp, a, dtype=np.float64):
 
 
 @lru_cache(None)
-def _product_module(tile, large, borrowed=0):
+def _product_module(large, borrowed=0):
     import cupy as cp
 
     index = "long long" if large else "int"
-    header = f"using Index = {index}; constexpr int Tile = {tile}, Borrowed = {borrowed};\n"
+    header = f"using Index = {index}; constexpr int Borrowed = {borrowed};\n"
     source = files(__package__).joinpath("_product.cu").read_text(encoding="utf-8")
-    return cp.RawModule(code=header + source, options=("--std=c++17",))
+    # Compile the six power-of-two subdivisions of a warp together.
+    # Each still has its own, statically unrolled reduction tree.
+    names = tuple(f"{name}<{1 << i}>" for name in ("product", "advance", "series")
+                  for i in range(6))
+    return cp.RawModule(code=header + source, options=("--std=c++17",), name_expressions=names)
 
 
 class _Rows:
@@ -90,7 +95,7 @@ class _Rows:
             raise ValueError("Panel wider than the original matrix")
         tile = min(32, 1 << (columns - 1).bit_length())
         span = 65535 * tile
-        fn = _product_module(tile, self.large, self.borrowed).get_function("product")
+        fn = _product_module(self.large, self.borrowed).get_function(f"product<{tile}>")
         for j in range(0, k, span):
             width = min(span, k - j)
             fn(((n + 3) // 4, (width + tile - 1) // tile), (128,), (
@@ -126,7 +131,7 @@ class DeviceCSR(_Rows):
         if left.shape != (n,) or (right is not None and right.shape != (m,)):
             raise ValueError("Incompatible scales")
         if n:
-            fn = _product_module(1, self.large).get_function("normalize")
+            fn = _product_module(self.large).get_function("normalize")
             a = upload(cp, left)
             b = np.uint64(0) if right is None else (a if left is right else upload(cp, right))
             fn(((n+3)//4,), (128,), (self.ptr, self.col, self.data, a, b, np.int64(n)))
@@ -146,7 +151,7 @@ class DeviceCSR(_Rows):
         out.col = cp.empty(length, self.col.dtype)
         out.data = cp.empty(length, self.data.dtype)
         flag = cp.zeros(1, cp.int32)
-        fn = _product_module(1, self.large).get_function("shift_rows")
+        fn = _product_module(self.large).get_function("shift_rows")
         fn(((n+3)//4,), (128,), (self.ptr, self.col, self.data, upload(cp, diag), np.float64(scale),
                                out.ptr, out.col, out.data, flag, np.int64(n)))
         return None if flag.get()[0] else out
@@ -163,7 +168,7 @@ class DeviceCSR(_Rows):
         x = upload(cp, vectors)
         out = cp.empty_like(x)
         if n and k:
-            fn = _product_module(1, self.large).get_function("residual")
+            fn = _product_module(self.large).get_function("residual")
             fn(((n*k+127)//128,), (128,), (
                 self.ptr, self.col, self.data, x, upload(cp, values), upload(cp, gamma),
                 out, np.int64(n), np.int32(k)))
@@ -202,7 +207,7 @@ class DeviceCSR(_Rows):
             return out
         tile = min(32, 1 << (k - 1).bit_length())
         span = 65535 * tile
-        fn = _product_module(tile, self.large).get_function("series")
+        fn = _product_module(self.large).get_function(f"series<{tile}>")
         for i in range(1, len(c)):
             for j in range(0, k, span):
                 width = min(span, k - j)
@@ -265,7 +270,7 @@ class ColumnPowers:
             self.shape = np.int64(n), np.int64(width)
             self.grid = (n + 127) // 128, min(65535, (width + 127) // 128)
             self.partial = cp.empty((self.grid[0], 2, width), dtype=cp.float64)
-            module = _product_module(32, matrix.large)
+            module = _product_module(matrix.large)
             self.reduce = module.get_function("columns")
             stationary = upload(cp, stationary)
             dot = self._pair(stationary, self.current, broadcast=True)[0]
@@ -313,14 +318,16 @@ def to_cuda_csr(matrix):
     import torch
 
     itype = torch.int32 if (mat.nnz < (1 << 31) - 1 and max(mat.shape) < (1 << 31) - 1) else torch.int64
-    return torch.sparse_csr_tensor(
-        torch.as_tensor(mat.indptr, dtype=itype, device="cuda"),
-        torch.as_tensor(mat.indices, dtype=itype, device="cuda"),
-        torch.as_tensor(mat.data, dtype=torch.float64, device="cuda"),
-        size=mat.shape,
-        dtype=torch.float64,
-        device="cuda",
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
+        return torch.sparse_csr_tensor(
+            torch.as_tensor(mat.indptr, dtype=itype, device="cuda"),
+            torch.as_tensor(mat.indices, dtype=itype, device="cuda"),
+            torch.as_tensor(mat.data, dtype=torch.float64, device="cuda"),
+            size=mat.shape,
+            dtype=torch.float64,
+            device="cuda",
+        )
 
 
 class Connected(DeviceCSR):

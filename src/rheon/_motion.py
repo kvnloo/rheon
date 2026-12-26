@@ -145,7 +145,8 @@ class _Edges:
             self.packed, self.x, self.cut, *self.shells, parent, ptr, columns,
             *self.shape, np.int32(count)))
 
-    def adjacency(self):
+    def adjacency(self, *, weigh=True):
+        """The connected graph on the host, and how many pieces it had. Without weights only which cells are neighbors."""
         from ._contacts import _labels
 
         cp, n, k = self.rows.cp, self.n, self.rows.k
@@ -177,6 +178,10 @@ class _Edges:
             col[upload(cp, at, np.int32)] = ends[1]
         threads = min(1024, 1 << max(5, (k-1).bit_length()))
         self.run('order')((n,), (threads,), (p, col))
+        if not weigh:
+            graph_w = sparse.csr_matrix((np.ones(len(col), np.int8), col.get(), ptr), shape=(n, n))
+            graph_w.has_sorted_indices = graph_w.has_canonical_format = True
+            return graph_w, components
         raw = cp.empty(len(col), cp.float64)
         self.run('affinities')(self.grid, self.block, (
             p, col, self.x, upload(cp, self.r), raw, self.shape[0], self.shape[1], self.shape[3]))
@@ -209,6 +214,18 @@ class _Edges:
         return np.flatnonzero(dist.get() == 0.)
 
 
+def sides(cp, x):
+    """Which cells at `x` are neighbors of each other, every piece joined to those closest to it; None if the device cannot tell."""
+    rows = Nominations.of(cp, x)
+    if rows is None:
+        return None
+    try:
+        with _workspace(cp):
+            return _Edges(rows).adjacency(weigh=False)[0]
+    except (cp.cuda.memory.OutOfMemoryError, OverflowError):
+        return None
+
+
 def motion(table, x):
     """Return the neighborhood integral, transfer operator and coincident sites."""
     mass = []
@@ -225,5 +242,10 @@ def motion(table, x):
         return None
     from ._transit import move
 
-    g = graph.StagedTransfer(weight, count, rows.stride)
-    return Tracts(table, mass, rows.stride), move(table.cp, g), duplicates
+    stride = rows.stride
+    del rows
+    g = graph.StagedTransfer(weight, count, stride)
+    g = move(table.cp, g)
+    del weight
+    table.recover()
+    return Tracts(table, mass, stride), g, duplicates

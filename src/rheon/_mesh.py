@@ -118,8 +118,8 @@ class Packed:
         k, s = mesh(n), tract_size(n)
         bits = (n-1).bit_length()
         stride = (bits*k + 7)//8
-        if (x.dtype != np.float64 or not 8 <= bits <= 22 or k+1 >= n or
-                n*stride + 3 >= 1 << 31 or 2*n*k + 32 >= 1 << 31):
+        if (x.dtype != np.float64 or not 8 <= bits <= 24 or k+1 >= n or
+                2*n*k + 32 >= 1 << 31):
             return None
         largest = np.max(squared_norm(x))
         err = max(n, d)*EPS*np.sqrt(largest) + mapped_error
@@ -129,7 +129,7 @@ class Packed:
         packed = cut = split = following = None
         pool = cp.cuda.MemoryPool()
 
-        def collect(raw, query, index, distance, start, groups, reverse):
+        def collect(raw, query, index, distance, start, groups, reverse, *, order=None):
             nonlocal packed, cut, split, following
             if packed is None:
                 packed = cp.zeros(n*stride + 3, cp.uint8)
@@ -139,15 +139,24 @@ class Packed:
             _module(bits).get_function("pack")(((rows*stride + 127)//128,), (128,), (
                 index, distance, packed, cut, split, following,
                 *map(np.int32, (n, k, start, groups, rows)), np.float64(zero), np.float64(tol),
+                np.uint64(0) if order is None else order,
             ))
 
         far = np.empty(n) if k < s else None
         try:
-            if not _contacts.accelerated(x, x, k+1, max(k+1, s), True,
-                                         consume=collect, pool=pool, outer=far):
+            # A bound on every norm also bounds every squared distance
+            # by four times that value. Keep a spare bit for rounding.
+            with cp.cuda.using_allocator(pool.malloc):
+                complete = (largest < np.finfo(float).max/8 and
+                            _contacts.narrowed(cp, x, k+1, max(k+1, s), collect, far))
+            pool.free_all_blocks()
+            if not complete and not _contacts.accelerated(
+                    x, x, k+1, max(k+1, s), True, consume=collect, pool=pool, outer=far):
                 return None
             archive, radius2, tied = packed.get(), cut.get(), np.flatnonzero(split.get())
             next_id = following.get() if keep_guard else None
+        except cp.cuda.memory.OutOfMemoryError:
+            return None
         finally:
             packed = cut = split = following = None
             pool.free_all_blocks()
@@ -157,11 +166,28 @@ class Packed:
     def width(self):
         return self.k + int(self.following is not None)
 
+    def hold(self):
+        """Store the main nominations on their reader's device between stages."""
+        from ._cosine import _workspace
+
+        cp = self.cp
+        try:
+            with _workspace(cp):
+                self.packed = upload(cp, self.packed, np.uint8)
+        except cp.cuda.memory.OutOfMemoryError:
+            pass
+
+    def recover(self):
+        """Return the bytes before using device memory to grow the basis."""
+        if isinstance(self.packed, self.cp.ndarray):
+            self.packed = self.packed.get()
+
     def ids(self, count):
         """Decode in row order without a device or a full table of bits."""
         if not 0 < count <= self.width:
             raise ValueError("Invalid rank count")
         n = len(self.cut)
+        self.recover()
         out = np.empty((n, count), np.int32)
         stride = (self.k*self.bits + 7)//8
         for j in range(min(self.k, count)):
@@ -401,6 +427,11 @@ class Nominations:
     @contextmanager
     def expand(self, *, spatial=False):
         """Use this view's graph, then release its memory even on a failed solve."""
+        from ._cosine import _release_unused
+
+        # A basis exchanged through the host just lost its last reader.
+        # Release its cached columns before constructing the next graph.
+        _release_unused()
         cp = self.cp
         pool = cp.cuda.MemoryPool()
         try:

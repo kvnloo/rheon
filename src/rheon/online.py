@@ -69,7 +69,24 @@ class Calibration:
             means = np.empty_like(x)
             equal = np.empty(n)
             variance = np.empty(n)
-            if device == "cuda" and n > 4096 and d > 0 and cp is None:
+            if device == "cuda" and n > 4096 and d > 0 and cp is not None:
+                from ._cosine import _workspace
+
+                with _workspace(cp):
+                    x_g = cp.asarray(np.ascontiguousarray(x, dtype=np.float64))
+                    sub = max(1, (64 * 1024 * 1024) // max(1, k * d * 8))
+                    for s0 in range(0, n, sub):
+                        s1 = min(n, s0 + sub)
+                        ix_g = cp.asarray(indices[s0:s1, :k], dtype=cp.int32)
+                        rows_g = x_g[ix_g]
+                        ctr_g = rows_g.mean(axis=1)
+                        shift[s0:s1] = cp.asnumpy(x_g[s0:s1] - ctr_g)
+                        diff_g = rows_g - ctr_g[:, None, :]
+                        variance[s0:s1] = cp.asnumpy((diff_g * diff_g).sum(axis=(1, 2)) / k)
+                        means[s0:s1] = cp.asnumpy(rows_g[:, -1, :])
+                        equal[s0:s1] = 0.5
+                    del x_g
+            elif device == "cuda" and n > 4096 and d > 0 and cp is None:
                 import torch
                 with torch.no_grad():
                     x_g = torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float64, device="cuda")
@@ -149,6 +166,210 @@ class Calibration:
                 count -= np.count_nonzero(self.score[ix] <= bound)
                 p[i] = (count + 1.0) / (n + 1.0)
         return p
+
+    def _pvalues_cupy_exact(self, cp, queries, residual2, tol):
+        """Exact FP64 CuPy GPU conformal p-values for repeat rows and out-of-kernel shapes.
+
+        Uses exact FP64 GEMM screening with rigorous error intervals, direct FP64 squared
+        distances for every forward and reverse candidate, and exact fractional-shell
+        handling on GPU for any tied forward balls. All device memory lives inside
+        ``_workspace(cp)`` so no pool blocks are retained after return.
+        """
+        from ._cosine import _workspace
+
+        m = len(queries)
+        if m == 0:
+            return np.empty(0, dtype=np.float64)
+        n, d = self.x.shape
+        k = self.k
+        count_nn = min(k + 1, n)
+        eps_zero = self.error * EPS * (d + 2)
+        gamma = (d + 3) * EPS
+        err_fac = 4.0 * gamma / max(1.0 - gamma, 0.5)
+
+        try:
+            with _workspace(cp):
+                x64 = cp.asarray(np.ascontiguousarray(self.x, dtype=np.float64))
+                xn64 = cp.einsum("ij,ij->i", x64, x64)
+                rad_g = cp.asarray(np.ascontiguousarray(self.radius, dtype=np.float64))
+                rad_tol_g = rad_g + self.error
+                prev_g = cp.asarray(np.ascontiguousarray(self.previous, dtype=np.float64))
+                eq_g = cp.asarray(np.ascontiguousarray(self.equal, dtype=np.float64))
+                shift_g = cp.asarray(np.ascontiguousarray(self.shift, dtype=np.float64))
+                var_g = cp.asarray(np.ascontiguousarray(self.variance, dtype=np.float64))
+                smean_g = cp.asarray(np.ascontiguousarray(self.shell_mean, dtype=np.float64))
+                score_g = cp.asarray(np.ascontiguousarray(self.score, dtype=np.float64))
+                sorted_score_g = cp.asarray(np.ascontiguousarray(self.sorted_score, dtype=np.float64))
+                q_all_g = cp.asarray(np.ascontiguousarray(queries, dtype=np.float64))
+                r2_all_g = cp.asarray(np.ascontiguousarray(residual2, dtype=np.float64))
+
+                q_val_g = cp.empty(m, dtype=cp.float64)
+                tied_rows = []
+                rev_q = []
+                rev_r = []
+
+                # Choose conservative slab size so dist64 (m_sl x n x 8 bytes) stays <= 256 MiB
+                max_rows = max(1, (256 * 1024 * 1024) // max(1, n * 8))
+                for start in range(0, m, max_rows):
+                    stop = min(m, start + max_rows)
+                    q_blk = q_all_g[start:stop]
+                    r2_blk = r2_all_g[start:stop]
+                    m_sl = stop - start
+                    qn_blk = cp.einsum("ij,ij->i", q_blk, q_blk)
+                    dist64 = xn64[None, :] - 2.0 * (q_blk @ x64.T)
+                    dist64 += qn_blk[:, None]
+
+                    # Reverse candidate screen with rigorous FP64 rounding margin
+                    scale64 = qn_blk[:, None] + xn64[None, :]
+                    r_mask = dist64 + r2_blk[:, None] <= rad_tol_g[None, :] + err_fac * scale64
+                    qi_l, ri_l = cp.nonzero(r_mask)
+                    del r_mask, scale64
+                    if len(qi_l):
+                        rev_q.append(qi_l.astype(cp.int32) + start)
+                        rev_r.append(ri_l.astype(cp.int32))
+                    del qi_l, ri_l
+
+                    # Forward top-(count_nn + safety) screen; exact direct FP64 distances on shortlist
+                    # Check separation against exact worst-case rounding error on dist64
+                    cand_w = min(n, count_nn + max(8, count_nn // 8))
+                    if cand_w < n:
+                        part_ix = cp.argpartition(dist64, cand_w - 1, axis=1)[:, :cand_w]
+                        part_v = cp.take_along_axis(dist64, part_ix, axis=1)
+                        kth_v = cp.partition(part_v, count_nn - 1, axis=1)[:, count_nn - 1]
+                        edge_v = cp.max(part_v, axis=1)
+                        row_err = err_fac * (qn_blk + float(cp.max(xn64)))
+                        unc = (edge_v - row_err) <= (kth_v + row_err)
+                        del part_v, kth_v, edge_v, row_err
+                    else:
+                        part_ix = cp.broadcast_to(cp.arange(n, dtype=cp.int32)[None, :], (m_sl, n))
+                        unc = cp.zeros(m_sl, dtype=cp.bool_)
+                    del dist64, qn_blk
+
+                    # Direct exact FP64 distances on forward shortlist
+                    nn_ix_g = cp.empty((m_sl, count_nn), dtype=cp.int32)
+                    nn_sq_g = cp.empty((m_sl, count_nn), dtype=cp.float64)
+                    sub_step = max(1, (64 * 1024 * 1024) // max(1, cand_w * d * 8))
+                    for s0 in range(0, m_sl, sub_step):
+                        s1 = min(m_sl, s0 + sub_step)
+                        ix_s = part_ix[s0:s1]
+                        diff = x64[ix_s] - q_blk[s0:s1, None, :]
+                        sq = cp.einsum("ijk,ijk->ij", diff, diff)
+                        del diff
+                        if cand_w > count_nn:
+                            ord_p = cp.argpartition(sq, count_nn - 1, axis=1)[:, :count_nn]
+                            sq = cp.take_along_axis(sq, ord_p, axis=1)
+                            ix_s = cp.take_along_axis(ix_s, ord_p, axis=1)
+                            del ord_p
+                        ord_s = cp.argsort(sq, axis=1)
+                        nn_sq_g[s0:s1] = cp.take_along_axis(sq, ord_s, axis=1)
+                        nn_ix_g[s0:s1] = cp.take_along_axis(ix_s, ord_s, axis=1)
+                        del sq, ord_s
+                    del part_ix
+
+                    # Handle any uncertain forward rows directly across all n reference points on GPU
+                    unc_host = cp.asnumpy(cp.nonzero(unc)[0])
+                    del unc
+                    for u_row in unc_host:
+                        diff_u = x64 - q_blk[int(u_row)]
+                        sq_u = cp.einsum("ij,ij->i", diff_u, diff_u)
+                        del diff_u
+                        ord_u = cp.argpartition(sq_u, count_nn - 1)[:count_nn]
+                        sq_k = sq_u[ord_u]
+                        s_ord = cp.argsort(sq_k)
+                        nn_ix_g[int(u_row)] = ord_u[s_ord].astype(cp.int32)
+                        nn_sq_g[int(u_row)] = sq_k[s_ord]
+                        del sq_u, ord_u, sq_k, s_ord
+
+                    high_g = nn_sq_g[:, k - 1] + r2_blk
+                    prev_q = nn_sq_g[:, k - 2] + r2_blk
+                    tied_g = (high_g - prev_q) <= self.error
+                    if count_nn > k:
+                        tied_g |= (nn_sq_g[:, k] + r2_blk - high_g) <= self.error
+
+                    tied_local = cp.asnumpy(cp.nonzero(tied_g)[0])
+                    for tl in tied_local:
+                        tied_rows.append(start + int(tl))
+                    clear_idx = cp.nonzero(~tied_g)[0]
+                    if len(clear_idx):
+                        sub_q = max(1, (64 * 1024 * 1024) // max(1, k * d * 8))
+                        for c0 in range(0, len(clear_idx), sub_q):
+                            rc = clear_idx[c0:c0 + sub_q]
+                            pts = x64[nn_ix_g[rc, :k]]
+                            pts = pts - pts[:, :1, :]
+                            ctr = pts.mean(axis=1, keepdims=True)
+                            pts -= ctr
+                            sp_q = cp.einsum("ijk,ijk->i", pts, pts) / k
+                            del pts, ctr
+                            h_eff = cp.where(high_g[rc] <= eps_zero, 0.0, high_g[rc])
+                            qv = cp.where(h_eff > 0.0, sp_q / cp.maximum(h_eff, 1e-300), 1.0)
+                            q_val_g[start + rc] = cp.clip(qv, 0.0, 1.0)
+                    del nn_ix_g, nn_sq_g, high_g, prev_q, tied_g, clear_idx
+
+                # Exact fractional-shell forward evaluation on GPU for any tied rows
+                for gi in tied_rows:
+                    diff_t = x64 - q_all_g[gi]
+                    dist_t = cp.einsum("ij,ij->i", diff_t, diff_t) + r2_all_g[gi]
+                    del diff_t
+                    high_t = float(cp.partition(dist_t, k - 1)[k - 1])
+                    core_t = dist_t < high_t - self.error
+                    shell_t = cp.abs(dist_t - high_t) <= self.error
+                    n_core = int(cp.count_nonzero(core_t))
+                    n_shell = int(cp.count_nonzero(shell_t))
+                    near_t = cp.nonzero(core_t | shell_t)[0]
+                    prob_t = cp.where(core_t[near_t], 1.0, (k - n_core) / max(n_shell, 1)) / k
+                    off_t = x64[near_t] - x64[near_t[0]]
+                    ctr_t = prob_t @ off_t
+                    diff_o = off_t - ctr_t
+                    sp_t = float(prob_t @ cp.einsum("ij,ij->i", diff_o, diff_o))
+                    del dist_t, core_t, shell_t, near_t, prob_t, off_t, ctr_t, diff_o
+                    if high_t <= eps_zero:
+                        high_t = 0.0
+                    q_val_g[gi] = float(_relative_spread(sp_t, high_t))
+
+                bounds_g = q_val_g + tol
+                counts_g = cp.searchsorted(sorted_score_g, bounds_g, side="right").astype(cp.int64)
+                delta_g = cp.zeros(m, dtype=cp.int32)
+
+                # Apply exact FP64 reverse-ball updates on GPU
+                for qi_all, ri_all in zip(rev_q, rev_r):
+                    n_cand = len(qi_all)
+                    step = max(1, (64 * 1024 * 1024) // max(1, d * 24))
+                    for c0 in range(0, n_cand, step):
+                        c1 = min(n_cand, c0 + step)
+                        qi_c = qi_all[c0:c1]
+                        ri_c = ri_all[c0:c1]
+                        q_c = q_all_g[qi_c]
+                        r2_c = r2_all_g[qi_c]
+                        diff_c = x64[ri_c] - q_c
+                        z_c = cp.einsum("ij,ij->i", diff_c, diff_c) + r2_c
+                        del diff_c
+                        keep_c = z_c <= rad_tol_g[ri_c]
+                        if not bool(cp.any(keep_c)):
+                            continue
+                        qi_k = qi_c[keep_c]
+                        ri_k = ri_c[keep_c]
+                        q_k = q_c[keep_c]
+                        r2_k = r2_c[keep_c]
+                        z_k = z_c[keep_c]
+                        border_k = rad_g[ri_k]
+                        amt_k = cp.where(z_k < border_k - self.error, 1.0, eq_g[ri_k]) / k
+                        delta_k = (smean_g[ri_k] - q_k) * amt_k[:, None]
+                        disp_k = cp.einsum("ij,ij->i", shift_g[ri_k], delta_k)
+                        dn2_k = cp.einsum("ij,ij->i", delta_k, delta_k)
+                        del delta_k
+                        chg_k = amt_k * (z_k - border_k) - 2.0 * disp_k - dn2_k - (amt_k * amt_k) * r2_k
+                        var_k = var_g[ri_k] + chg_k
+                        rad_new = cp.clip(z_k, prev_g[ri_k], border_k)
+                        upd_k = cp.where(rad_new > 0.0, var_k / cp.maximum(rad_new, 1e-300), 1.0)
+                        upd_k = cp.clip(upd_k, 0.0, 1.0)
+                        b_k = bounds_g[qi_k]
+                        diff_cnt = (upd_k <= b_k).astype(cp.int32) - (score_g[ri_k] <= b_k).astype(cp.int32)
+                        cp.add.at(delta_g, qi_k, diff_cnt)
+
+                return (cp.asnumpy(counts_g) + cp.asnumpy(delta_g).astype(np.int64) + 1.0) / (n + 1.0)
+        except cp.cuda.memory.OutOfMemoryError:
+            return None
+
 
     def pvalues(self, queries, residual2, *, device="cpu"):
         """Full conformal upper-tail p-values with conservative ties.
@@ -403,8 +624,15 @@ class Calibration:
                 count = self.sorted_score.searchsorted(bounds, side="right")
                 probabilities = (count + delta + 1.0) / (n + 1.0)
                 if repeat.any():
-                    probabilities[repeat] = self._pvalues_exact_block(queries[repeat], residual2[repeat], tol)
+                    rep_gpu = self._pvalues_cupy_exact(cp, queries[repeat], residual2[repeat], tol)
+                    if rep_gpu is not None:
+                        probabilities[repeat] = rep_gpu
+                    else:
+                        probabilities[repeat] = self._pvalues_exact_block(queries[repeat], residual2[repeat], tol)
                 return probabilities
+            exact_gpu = self._pvalues_cupy_exact(cp, queries, residual2, tol)
+            if exact_gpu is not None:
+                return exact_gpu
 
         # Host path: exact forward neighbors and a BLAS screen for reverse balls.
         nn_idx, nn_sq = nearest(self.x, count_nn, query=queries, device=device)

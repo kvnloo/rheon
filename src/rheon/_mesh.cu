@@ -1,24 +1,24 @@
 // A row of k nominations occupies ceil(k * Bits / 8) bytes. Bits is
-// ceil(log2 n); it lies between 8 and 22 in the tiled search domain.
+// ceil(log2 n); it lies between 8 and 24 in the tiled search domain.
 // Three zero padding bytes at the end admit a final four-byte read.
 using Index = unsigned char;
 constexpr unsigned All = 0xffffffffu;
 
 extern "C" __global__ void pack(
     const int *ids, const double *distance, Index *dest, double *cut, Index *split, int *next,
-    int n, int k, int start, int groups, int rows, double zero, double tol
+    int n, int k, int start, int groups, int rows, double zero, double tol, const int *order
 ) {
     int stride = (k * Bits + 7) / 8;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * stride) return;
     int row = i / stride, byte = i % stride, q = start + row;
-    int a = (q % Tile) * groups + q / Tile;
+    int a = order ? order[q] : (q % Tile) * groups + q / Tile;
     if (a >= n) return;
     int offset = row * (k + 1), j = 8 * byte / Bits, shift = 8 * byte % Bits;
     unsigned word = unsigned(ids[offset + j]) >> shift;
     if (shift + 8 > Bits && j+1 < k)
         word |= unsigned(ids[offset + j+1]) << (Bits-shift);
-    dest[a * stride + byte] = Index(word);
+    dest[(long long)a * stride + byte] = Index(word);
     if (!byte) {
         double p = distance[offset + k-1], r = distance[offset + k];
         if (p <= zero) p = 0.;
@@ -42,7 +42,7 @@ __device__ double separation(const double *x, int a, int b, int d, double zero) 
 }
 
 __device__ int unpack(const Index *list, int i, int j, int k) {
-    const Index *p = list + i*((k * Bits + 7) / 8) + j*Bits/8;
+    const Index *p = list + (long long)i*((k * Bits + 7) / 8) + j*Bits/8;
     unsigned word = unsigned(p[0]) | (unsigned(p[1]) << 8) |
                     (unsigned(p[2]) << 16) | (unsigned(p[3]) << 24);
     return (word >> (j*Bits % 8)) & ((1u << Bits)-1);

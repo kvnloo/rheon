@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+
+from .device import cuda_array
 from scipy.linalg import cho_solve_banded, cholesky_banded
 from scipy.spatial import cKDTree
 from scipy.special import betainc, betaln, expit, log_ndtr, logsumexp
@@ -219,9 +221,35 @@ def _axis(x):
 class _Cells:
     """Cells in space, the variance of their noise in every coordinate up to a common factor, and the piece each belongs to so far."""
 
-    def __init__(self, x, noise, piece):
+    def __init__(self, x, noise, piece, *, device="cpu"):
         self.x, self.noise, self.piece = x, noise, piece
         self._tree = None
+        self._torch = None
+        self._x_g = None
+        self._piece_g = None
+        self._own_cells = None
+        if device == "cuda" and len(x) >= 8192 and cuda_array(device) is None:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    with torch.no_grad():
+                        self._x_g = torch.as_tensor(np.ascontiguousarray(x), dtype=torch.float64, device="cuda")
+                        self._norm_g = (self._x_g * self._x_g).sum(dim=1)
+                        self._piece_g = torch.as_tensor(np.ascontiguousarray(piece), dtype=torch.int64, device="cuda")
+                    self._torch = torch
+            except Exception:
+                self._torch = self._x_g = self._norm_g = self._piece_g = None
+
+    def relabel(self, members, label):
+        self.piece[members] = label
+        if self._piece_g is not None:
+            with self._torch.no_grad():
+                idx_g = self._torch.as_tensor(np.ascontiguousarray(members), dtype=self._torch.int64, device="cuda")
+                self._piece_g[idx_g] = int(label)
+
+    def release(self):
+        self._x_g = self._norm_g = self._piece_g = self._torch = None
 
     @property
     def space(self):
@@ -229,8 +257,29 @@ class _Cells:
             self._tree = cKDTree(self.x)
         return self._tree
 
-    def within(self, point, squared):
+    def within(self, point, squared, *, small=None):
         """Cells no farther from the point than this, closest first."""
+        # For low-D tiny balls (e.g. 2D uniform disc tiny local peaks), cKDTree visits only O(small) cells vs O(n) GPU scan.
+        use_gpu_within = self._x_g is not None and not (small is not None and small < 512 and self.x.shape[1] <= 4)
+        if use_gpu_within:
+            torch = self._torch
+            with torch.no_grad():
+                pt_g = torch.as_tensor(np.ascontiguousarray(point), dtype=torch.float64, device="cuda")
+                pt_n2 = (pt_g * pt_g).sum()
+                d2_est = self._norm_g + pt_n2 - 2.0 * torch.mv(self._x_g, pt_g)
+                # Certified FP64 rounding margin on ||x||^2 + ||p||^2 - 2 x.p before exact shortlist check.
+                tol = 32.0 * (self._x_g.shape[1] + 2) * EPS * (self._norm_g + pt_n2 + 1.0)
+                cand = torch.nonzero(d2_est <= float(squared) + tol, as_tuple=False).view(-1)
+                if cand.numel() == 0:
+                    return np.empty(0, dtype=np.int64)
+                diff = self._x_g[cand] - pt_g
+                d2_ex = (diff * diff).sum(dim=1)
+                m_ex = d2_ex <= float(squared)
+                if not bool(m_ex.any()):
+                    return np.empty(0, dtype=np.int64)
+                keep = cand[m_ex]
+                _, ord_k = torch.sort(d2_ex[m_ex], stable=True)
+                return keep[ord_k].cpu().numpy()
         cells = np.array(self.space.query_ball_point(point, np.sqrt(squared) / SAME), dtype=np.int64)
         d = squared_norm(self.x[cells] - point)
         order = np.lexsort((cells, d))
@@ -238,6 +287,29 @@ class _Cells:
 
     def reach(self, point, count, sides):
         """Squared radius of the ball around the point that holds this many cells of these pieces."""
+        if self._x_g is not None:
+            torch = self._torch
+            with torch.no_grad():
+                pt_g = torch.as_tensor(np.ascontiguousarray(point), dtype=torch.float64, device="cuda")
+                pt_n2 = (pt_g * pt_g).sum()
+                d2_all = self._norm_g + pt_n2 - 2.0 * torch.mv(self._x_g, pt_g)
+                mask = (self._piece_g == int(sides[0])) | (self._piece_g == int(sides[1]))
+                own_idx = torch.nonzero(mask, as_tuple=False).view(-1)
+                d2_est = d2_all[own_idx]
+                k_eff = min(int(count), int(d2_est.numel()))
+                val_est = float(torch.kthvalue(d2_est, k_eff).values.item())
+                tol_g = 32.0 * (self._x_g.shape[1] + 2) * EPS * (self._norm_g[own_idx] + pt_n2 + 1.0)
+                below = own_idx[d2_est < val_est - tol_g]
+                band = own_idx[(d2_est >= val_est - tol_g) & (d2_est <= val_est + tol_g)]
+                if band.numel() > 0:
+                    diff_b = self._x_g[band] - pt_g
+                    d2_b = (diff_b * diff_b).sum(dim=1)
+                    need = k_eff - int(below.numel())
+                    if 1 <= need <= int(d2_b.numel()):
+                        return float(torch.kthvalue(d2_b, need).values.item()) / SAME
+                diff_f = self._x_g[own_idx] - pt_g
+                d2_own = (diff_f * diff_f).sum(dim=1)
+                return float(torch.kthvalue(d2_own, k_eff).values.item()) / SAME
         m = 2 * count
         while True:
             m = min(m, len(self.x))
@@ -256,20 +328,64 @@ class _Cells:
         found. A volume as thick and as wide is laid on both peaks. There the way is the first principal axis of the piece in an equal ball, so that a
         bend does not matter.
         """
+        from ._passes import Measurements
+
+        frame = most = None
+        for c in sides:
+            if c == sides[0] and isinstance(balls, Measurements):
+                few, most = balls.few, balls.most.copy()
+            else:
+                if frame is None:
+                    query = balls.balls() if isinstance(balls, Measurements) else balls
+                    frame = self._slices(i, j, k, sides, small, query, own_cells=self._own_cells)
+                    if frame is None:
+                        return 1.0
+                    squared, lower, y, side, middle, volumes = frame
+                    few = np.array([v[0] for v in volumes])
+                    if most is None:
+                        most = np.full(len(volumes), np.inf)
+                peak = self.x[peaks[c]]
+                z = lower if lower is not None and c == sides[0] else self.within(peak, squared, small=small)
+                z = self.x[z[self.piece[z] == c]] - peak
+                direction = _axis(z)
+                from_peak = np.abs(z @ direction)
+                for t, (_, half, across, _) in enumerate(volumes):
+                    inner = z[from_peak <= half * SAME]
+                    # The peak itself does not count.
+                    number = np.count_nonzero(_across(inner - inner.mean(axis=0), direction) < across)
+                    most[t] = min(most[t], number - 1)
+            shown = _dip(few, np.maximum(most, 0), len(self.x), small)
+            if logsumexp(shown) <= 0:
+                return 1.0
+        # The slice with the clearest dip shows where the way would lead. What lies between separate populations is scatter or strays, one as likely as
+        # the other.
+        best = int(np.argmax(shown))
+        scatter = self.empty(y, side, middle, volumes[best][3])
+        apart = np.logaddexp(scatter, _strays(few[best], most[best], len(self.x))) - np.log(2)
+        return float(1 - expit(logsumexp(shown)) * expit(apart))
+
+    def _slices(self, i, j, k, sides, small, balls, *, own_cells=None):
+        """Positions on the way and the empty volumes at the pass."""
         point = (self.x[i] + self.x[j]) / 2
+        lower = None
         if balls is None:
-            squared = self.reach(point, 2 * small, sides)
-            ball = self.within(point, squared)
+            if own_cells is not None:
+                d_own = squared_norm(self.x[own_cells] - point)
+                k_eff = min(2 * small, len(d_own))
+                squared = float(np.partition(d_own, k_eff - 1)[k_eff - 1]) / SAME
+            else:
+                squared = self.reach(point, 2 * small, sides)
+            ball = self.within(point, squared, small=small)
         else:
             squared, ball, lower = balls
         own = np.isin(self.piece[ball], sides)
         y, other, side = self.x[ball[own]] - point, self.x[ball[~own]] - point, self.piece[ball[own]] == sides[1]
         if side.all() or not side.any():
-            return 1.0
+            return None
         middle = np.stack([y[~side].mean(axis=0), y[side].mean(axis=0)])
         length = np.linalg.norm(middle[1] - middle[0])
         if not length > 0:
-            return 1.0
+            return None
         axis = (middle[1] - middle[0]) / length
         along, beside = (y - middle[0]) @ axis, (other - middle[0]) @ axis
         order = np.argsort(along, kind="stable")
@@ -289,28 +405,7 @@ class _Cells:
                     few = np.count_nonzero(_across(inner - center, axis) < across)
                 volumes.append((few, wide[t] / 2, across, center))
             count = 2 * count if count else k
-        if not volumes:
-            return 1.0
-        few, most = np.array([v[0] for v in volumes]), np.full(len(volumes), np.inf)
-        for c in sides:
-            peak = self.x[peaks[c]]
-            z = lower if balls is not None and c == sides[0] else self.within(peak, squared)
-            z = self.x[z[self.piece[z] == c]] - peak
-            direction = _axis(z)
-            from_peak = np.abs(z @ direction)
-            for t, (_, half, across, _) in enumerate(volumes):
-                inner = z[from_peak <= half * SAME]
-                # The peak itself does not count.
-                most[t] = min(most[t], np.count_nonzero(_across(inner - inner.mean(axis=0), direction) < across) - 1)
-            shown = _dip(few, np.maximum(most, 0), len(self.x), small)
-            if logsumexp(shown) <= 0:
-                return 1.0
-        # The slice with the clearest dip shows where the way would lead. What lies between separate populations is scatter or strays, one as likely as
-        # the other.
-        best = int(np.argmax(shown))
-        scatter = self.empty(y, side, middle, volumes[best][3])
-        apart = np.logaddexp(scatter, _strays(few[best], most[best], len(self.x))) - np.log(2)
-        return float(1 - expit(logsumexp(shown)) * expit(apart))
+        return (squared, lower, y, side, middle, volumes) if volumes else None
 
     def empty(self, y, side, middle, center):
         """Log odds of a gap on the way from the middle of one side through the middle of the emptiest slice to the middle of the other.
@@ -417,7 +512,7 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
     k = min(n - 1, int(np.ceil(np.log2(n))))
     rank, basin, found = _landscape(x, k, device, near)
     # In these coordinates the variance of the noise is proportional to the reliability.
-    cells = _Cells(x, projection.reliability[projection.reliability > 0], basin.copy())
+    cells = _Cells(x, projection.reliability[projection.reliability > 0], basin.copy(), device=device)
     by = np.argsort(basin, kind="stable")
     member = {int(basin[c[0]]): [c] for c in np.split(by, np.flatnonzero(np.diff(basin[by])) + 1)}
     count, peak, passes = {c: len(m[0]) for c, m in member.items()}, {c: c for c in member}, []
@@ -425,7 +520,7 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
     if found and near is not None and near.packed is not None:
         from ._passes import Passes
 
-        queries = Passes(near.packed.cp, x, rank, basin, found, count, _can_dip, SAME)
+        queries = Passes(near.packed.cp, x, rank, basin, found, count, _can_dip, SAME, slices=(k, _axis))
     for step, (i, j, a, b) in enumerate(found):
         # The lower peak first: it settles most cases.
         low, high = sorted((int(cells.piece[a]), int(cells.piece[b])), key=lambda c: -rank[peak[c]])
@@ -433,17 +528,20 @@ def groups(projection, *, device="cpu", near=None) -> Groups:
         if _can_dip(small, n):  # fewer cells cannot show a gap
             sides = low, high
             balls = None if queries is None else queries.balls(step, cells.piece, sides, peak, count)
+            cells._own_cells = np.concatenate(member[low] + member[high]) if (balls is None and count[low] + count[high] <= 4096) else None
             way = cells.look(i, j, k, sides, small, peak, balls=balls)
+            cells._own_cells = None
         if way < 1:
             passes.append((way, a, b))
             continue
         less, more = sorted((low, high), key=count.get)
-        cells.piece[np.concatenate(member[less])] = more
+        cells.relabel(np.concatenate(member[less]), more)
         member[more] += member.pop(less)
         count[more] += count.pop(less)
         peak[more] = peak[high]
         peak.pop(less)
 
+    cells.release()
     # Join the pieces again, the surest way first.
     label = np.unique(cells.piece, return_inverse=True)[1]
     size, left, right, way = np.bincount(label).tolist(), [], [], []

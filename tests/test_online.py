@@ -73,3 +73,30 @@ def test_exchangeable_roles():
         v = Calibration.fit(a).pvalues(b, np.zeros(len(b)))
         assert abs(np.mean(v <= .05) - .05) < .03
         assert abs(np.mean(v) - .5) < .04
+
+
+def test_cupy_pvalues_exact_matches_host_on_training_copies_ties_and_high_dim():
+    cp = pytest.importorskip("cupy")
+    if not cp.is_available():
+        pytest.skip("CUDA unavailable")
+    # 1. Exact training copies (100% repeat trigger), fresh queries, tied duplicates, and non-zero residuals
+    rng = np.random.default_rng(2026)
+    x = rng.normal(size=(420, 20))
+    x[10:25] = x[10]  # exact duplicates to force tied fractional shells
+    cal = Calibration.fit(x, device="cuda")
+    q = np.vstack([x[:30], x[10:15], rng.normal(size=(30, 20))])
+    r2 = np.r_[np.zeros(35), rng.uniform(0.0, 2.0, 30)]
+    p_host = cal._pvalues_exact_block(q, r2, 8 * np.finfo(float).eps * (x.shape[1] + cal.k + 2))
+    p_gpu = cal.pvalues(q, r2, device="cuda")
+    p_exact_gpu = cal._pvalues_cupy_exact(cp, q, r2, 8 * np.finfo(float).eps * (x.shape[1] + cal.k + 2))
+    np.testing.assert_array_equal(p_gpu, p_host)
+    np.testing.assert_array_equal(p_exact_gpu, p_host)
+
+    # 2. High-dimensional d = 160 (> 128 column limit of _survey.moments -> hits _pvalues_cupy_exact directly!)
+    x_hi = rng.normal(size=(300, 160))
+    cal_hi = Calibration.fit(x_hi, device="cuda")
+    q_hi = np.vstack([x_hi[:20], rng.normal(size=(20, 160))])
+    r2_hi = np.zeros(len(q_hi))
+    p_hi_host = cal_hi.pvalues(q_hi, r2_hi, device="cpu")
+    p_hi_gpu = cal_hi.pvalues(q_hi, r2_hi, device="cuda")
+    np.testing.assert_array_equal(p_hi_gpu, p_hi_host)

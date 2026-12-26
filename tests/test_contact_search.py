@@ -131,3 +131,91 @@ def test_gpu_fallback_high_dim_and_large_k_avoids_single_threaded_direct(monkeyp
     np.testing.assert_array_equal(i_g2, i_c2)
     np.testing.assert_allclose(d_g2, d_c2, atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(r_g2, r_c2, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("k,rank", [(91, 2225), (1025, 1025), (2113, 2219), (2113, 8)])
+def test_multiple_rank_pages(monkeypatch, k, rank):
+    _require_cuda()
+    import cupy as cp
+    from rheon import _contacts
+
+    monkeypatch.setattr(_contacts, "BLOCK_BYTES", 1 << 16)
+    rng = np.random.default_rng(740)
+    for x in (rng.standard_normal((2461, 9)), np.zeros((2461, 9))):
+        q = x[::-37]
+        with cp.cuda.Stream(non_blocking=True):
+            out = _contacts.accelerated(x, q, k, rank, False)
+        assert out is not None
+        for a, b in zip(out, _reference(x, q, k, rank), strict=True):
+            np.testing.assert_array_equal(a, b)
+
+
+def test_torch_cuda_search_windowed_and_radius_at_exact_parity():
+    import pytest
+    try:
+        import torch
+    except ImportError:
+        pytest.skip("PyTorch not available")
+    if not torch.cuda.is_available():
+        pytest.skip("PyTorch CUDA not available")
+    from rheon.graph import _cuda_search, _cuda_windowed_self_search, nearest
+
+    rng = np.random.default_rng(42)
+    # 1. Exact radius_at > k parity vs CPU (incl. ties & duplicates!)
+    x = rng.normal(size=(600, 12))
+    x[10] = x[0]
+    x[25] = x[0]
+    i_cpu, d_cpu, f_cpu = nearest(x, 12, device="cpu", radius_at=45)
+    i_gpu, d_gpu, f_gpu = _cuda_search(x, x, 12, True, radius_at=45)
+    np.testing.assert_array_equal(i_gpu, i_cpu)
+    np.testing.assert_allclose(d_gpu, d_cpu, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(f_gpu, f_cpu, rtol=1e-13, atol=1e-13)
+
+    # 2. Windowed self-search parity on 20k 2D disc (triggers _cuda_windowed_self_search directly!)
+    n2 = 20_000
+    r = np.sqrt(rng.random(n2))
+    th = rng.uniform(0.0, 2.0 * np.pi, n2)
+    x2 = np.column_stack([r * np.cos(th), r * np.sin(th)])
+    win = _cuda_windowed_self_search(x2, 16, 140)
+    assert win is not None
+    iw, dw, fw = win
+    # Verify exact parity against CPU cKDTree on 200 random rows
+    sample = rng.choice(n2, 200, replace=False)
+    ic, dc, fc = nearest(x2, 16, device="cpu", radius_at=140)
+    np.testing.assert_array_equal(iw[sample], ic[sample])
+    np.testing.assert_allclose(dw[sample], dc[sample], rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(fw[sample], fc[sample], rtol=1e-13, atol=1e-13)
+
+
+def test_gaps_cells_torch_cuda_exact_parity(monkeypatch):
+    import pytest
+    try:
+        import torch
+    except ImportError:
+        pytest.skip("PyTorch not available")
+    if not torch.cuda.is_available():
+        pytest.skip("PyTorch CUDA not available")
+    import rheon.gaps as G
+
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(9000, 6))
+    piece = rng.integers(0, 4, size=9000, dtype=np.int64)
+    noise = np.ones(6, dtype=np.float64)
+    monkeypatch.setattr(G, "cuda_array", lambda dev: None)
+    c_cpu = G._Cells(x, noise, piece.copy(), device="cpu")
+    c_gpu = G._Cells(x, noise, piece.copy(), device="cuda")
+    assert c_gpu._x_g is not None
+    pt = x[123] + 0.1
+    r_cpu = c_cpu.reach(pt, 400, (0, 2))
+    r_gpu = c_gpu.reach(pt, 400, (0, 2))
+    assert abs(r_cpu - r_gpu) <= 1e-12 * max(1.0, abs(r_cpu))
+    w_cpu = c_cpu.within(pt, r_cpu)
+    w_gpu = c_gpu.within(pt, r_gpu)
+    np.testing.assert_array_equal(w_gpu, w_cpu)
+    mem = np.flatnonzero(piece == 1)
+    c_cpu.relabel(mem, 0)
+    c_gpu.relabel(mem, 0)
+    r_cpu2 = c_cpu.reach(pt, 500, (0, 2))
+    r_gpu2 = c_gpu.reach(pt, 500, (0, 2))
+    assert abs(r_cpu2 - r_gpu2) <= 1e-12 * max(1.0, abs(r_cpu2))
+    c_gpu.release()

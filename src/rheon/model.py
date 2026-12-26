@@ -15,7 +15,8 @@ from .arrival import Arrival, boundary_order, conditioned, midrank, unit_interva
 from .counts_null import _is_poisson_compositional_null, resolve_counts_matrix
 from .device import action, cuda_array
 from .drivers import rank_driver_genes, score_switch_genes
-from .fate import fates, mobility
+from .fate import absorb, endpoint_sets, mobility
+from ._transit import hold_scores
 from .field import Velocity
 from .gaps import Groups, groups
 from .geometry import BLOCK_BYTES, EPS, Projection, dense, observations, project, squared_norm
@@ -422,17 +423,11 @@ class Rheon:
         poisson_meta: dict = {}
         is_counts_null = False
         if loops is None and resolved_counts is not None and resolved_counts.mode != "non_count":
-            n_check = min(n_c, 16384)
-            if n_c > n_check:
-                sub_ord = np.linspace(0, n_c - 1, num=n_check, dtype=np.int64)
-                X_sub_cn = pop_c.scores[sub_ord]
-                c_idx = orig_idx[pop_c.order[sub_ord]]
-            else:
-                X_sub_cn = pop_c.scores
-                c_idx = orig_idx[pop_c.order]
+            X_sub_cn = pop_c.scores
+            c_idx = orig_idx[pop_c.order]
             if is_active or (support.groups <= 1 and len(p.order) >= 8):
                 poisson_meta = _is_poisson_compositional_null(
-                    X_sub_cn, resolved_counts, counts_idx=c_idx, seed=self.random_state,
+                    X_sub_cn, resolved_counts, counts_idx=c_idx, seed=self.random_state, device=device,
                 )
                 if poisson_meta.get("is_null", False):
                     is_counts_null = True
@@ -548,10 +543,13 @@ class Rheon:
             oriented = bool(clock_oriented)
             kinetic_rank = int(modes.rank)
             del modes, order
-            fate = fates(walk, clock, root=anchor_list, rank=rank, oriented=clock_oriented, device=device)
-            # Displacements are those of one step over a tract.
-            rate = graph.stride * mobility(graph, clock, graph.life)
+            batch = endpoint_sets(walk, clock, p.metric(), anchor_list, rank, clock_oriented)
             del walk, rank
+            with hold_scores(graph, p):
+                fate = absorb(graph, batch, device)
+                del batch
+                # Displacements are those of one step over a tract.
+                rate = graph.stride * mobility(graph, clock, graph.life)
             graph = graph.for_flow()
 
             use_circular_vel = bool(n_cyc > 0 and (circ_oriented or (anchor_list is None and vel_s is None)))
@@ -604,7 +602,7 @@ class Rheon:
                 kinetic_rank=kinetic_rank,
                 vel_graph=dict(
                     orig_idx=orig_idx,
-                    p=graph.p.tocsr(),
+                    p=graph.saved_transition(),
                     clock=clock,
                     cyc_phase=cyc_phase if use_circular_vel else None,
                     loop_weight=loop_weight if use_circular_vel else None,
@@ -628,7 +626,7 @@ class Rheon:
                 }
                 if len(dup_idx):
                     _pool_duplicates(tmp_res, dup_idx, p.metric(), p.order, root_set)
-            graph = Transfer(None, graph.p, None, graph.degree, graph.components, graph.stride)
+            del graph
             if n_sites > 4096:
                 gc.collect()
         elif is_active:
@@ -793,7 +791,8 @@ class Rheon:
             )
             return self
 
-        population = project(X)
+        from ._prepare import _prepare
+        population = _prepare(X, device, project)
         whole = _part(X, population)
         whole.meet(device)
         comp_indices = _partition_components(X, population, device=device, near=whole.near)
@@ -813,6 +812,8 @@ class Rheon:
             if part is not whole:
                 part.meet(device)
             part.tree = groups(part.places, device=device, near=part.near)
+            if part.near is not None and part.near.packed is not None:
+                part.near.packed.hold()
         supports = certify_together([(part.places, part.visits, part.tree) for part in parts], device=device)
 
         root_set_all = set(root_list) if root_list is not None else set()

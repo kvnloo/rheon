@@ -103,3 +103,34 @@ def test_without_packing(gpu):
         assert b.packed is None
         np.testing.assert_array_equal(a.index, b.index)
         np.testing.assert_array_equal(a.squared, b.squared)
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_complete_coordinate_windows(gpu, monkeypatch, tied):
+    """A radius bound can exclude only pairs, never a shell or a rank."""
+    from rheon import _contacts, _mesh
+
+    rng = np.random.default_rng(611)
+    n = 65539
+    order = rng.permutation(n)
+    # In the second table a full shell is larger than a sort page.
+    a = order // 320 if tied else order
+    x = np.column_stack((a, np.zeros(n), np.zeros(n))).astype(float)[:, ::-1]
+    original, used = _contacts.narrowed, []
+
+    def traced(*args, **kw):
+        result = original(*args, **kw)
+        used.append(result)
+        return result
+
+    with gpu.cuda.Stream(non_blocking=True):
+        monkeypatch.setattr(_contacts, 'narrowed', traced)
+        monkeypatch.setattr(_contacts, 'BLOCK_BYTES', 1 << 20)
+        windows = _mesh.Packed.of(gpu, x)
+        assert used == [True]
+        wide = _mesh.Packed.of(gpu, rng.normal(size=(n, 3)))
+        assert wide is not None and used == [True, False]
+        monkeypatch.setattr(_contacts, 'narrowed', lambda *args, **kw: False)
+        reference = _mesh.Packed.of(gpu, x)
+    for key in ('packed', 'following', 'far', 'cut', 'tied'):
+        np.testing.assert_array_equal(getattr(windows, key), getattr(reference, key))

@@ -138,3 +138,64 @@ def test_first_walk_row_exchange(cp, n, monkeypatch):
     for received, expected in zip(seen, original):
         np.testing.assert_array_equal(received.view(np.uint64), expected.view(np.uint64))
     assert copied == [(n-n//2, original[0].shape[1])]
+
+
+def test_expand_releases_retired_basis(cp):
+    """A detached basis stays valid only as long as its last reader."""
+    from rheon._cosine import _workspace
+    from rheon._mesh import Nominations
+
+    with cp.cuda.Stream(non_blocking=True):
+        table = Nominations.of(cp, _data(809, 2.).scores)
+        assert table is not None
+        with _workspace(cp) as previous:
+            basis = cp.ones(809, dtype=cp.float64)
+        with table.expand(spatial=True):
+            assert float(basis.sum()) == 809.
+        del basis
+        assert previous.used_bytes() == 0
+        with table.expand(spatial=True):
+            assert previous.total_bytes() == 0
+
+
+def test_streamed_host_exchange(cp, monkeypatch):
+    """The same modes, trace moments and cache through a narrow scratch slot."""
+    from rheon import _resident
+
+    n = 809
+    current = support._Comparison(_data(n, 2.), 'cuda')
+    weights = np.random.default_rng(17).dirichlet([2, 3], n)
+    current.centers = Condition(weights, .5)
+    original = _resident._solve
+
+    def narrow(h, count):
+        panel = original(h, count)
+        panel.spare = panel.spare[:2*n]
+        return panel
+
+    with cp.cuda.Stream(non_blocking=True):
+        baseline = _resident.paired(cp, current, current.count)
+        assert baseline is not None
+        monkeypatch.setattr(_resident, '_solve', narrow)
+        result = _resident.paired(cp, current, current.count)
+        assert result is not None
+        current.carried = result[2]
+        replay = _resident.paired(cp, current, current.count)
+        assert replay is not None
+    for test in (result, replay):
+        np.testing.assert_allclose(baseline[1], test[1], rtol=n*EPS, atol=n*EPS)
+        for aa, bb in zip(baseline[2], test[2]):
+            assert aa[0] == bb[0]
+            for x, y in zip(aa[1:], bb[1:]):
+                np.testing.assert_allclose(x, y, rtol=n*EPS, atol=n*EPS)
+
+
+def test_bounded_workspace_preserves_angular_order(monkeypatch):
+    from rheon import _cuda_modes as modes
+    from types import SimpleNamespace
+
+    op = SimpleNamespace(shape=(1_000_000,)*2, csr_bytes=800_000_000)
+    monkeypatch.setattr(modes, 'rows_per_block', lambda n: 1)
+    cap = modes._capacity(op, 84, 4)
+    assert 84+2*4 <= cap < modes._bandwidth(op, 84, 4)
+    assert cap % 4 == 0

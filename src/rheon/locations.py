@@ -23,6 +23,27 @@ def site_index(scores, width):
     order = np.argsort(radius, kind="stable")
     adjacent = np.diff(radius[order]) <= tolerance
     idx = order[np.r_[adjacent, False] | np.r_[False, adjacent]]
+    # Before constructing the multidimensional tree, remove isolated
+    # points in one coordinate at a time. A pair within the search
+    # ball is within the radius on every axis. The closer adjacent
+    # value in sorted order is at least as close there. Compare the
+    # squared gaps as in the tree so even underflow cannot hide a pair.
+    # Keep the initial radial order: it chooses representatives for
+    # exact repeats. A pass with no saving leaves the rest to the tree.
+    limit = tolerance * tolerance
+    for column in scores.T:
+        if not len(idx):
+            return np.arange(n, dtype=np.int64)
+        value = column[idx]
+        by = np.argsort(value)
+        gap = np.diff(value[by])
+        with np.errstate(under="ignore"):
+            close = gap * gap <= limit
+        keep = np.empty(len(idx), dtype=bool)
+        keep[by] = np.r_[close, False] | np.r_[False, close]
+        if keep.all():
+            break
+        idx = idx[keep]
     labels = np.arange(n)
     if len(idx):
         unique, first, group = np.unique(scores[idx], axis=0, return_index=True,

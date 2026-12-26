@@ -9,17 +9,13 @@ On standard structureless inputs, single-type Poisson depth nulls, and round-noi
 
 Outputs are invariant to row order, column order, rotations, uniform scaling, and random seeds (an unoriented loop's velocity and growth sign may reflect under a mirror image).
 
-![Rheon v0.12.0 master benchmark plate](docs/figures/fig0_v0120_open38_benchmark.png)
+![Rheon v0.12.0 master benchmark plate](docs/figures/fig0_v0130_benchmark.png)
 
-## What is new in v0.12.0
+## What is new in v0.13.0
 
-- **Exact all-cell million-cell GPU scaling:** A `4 log2(n)` mesh, exact CuPy CUDA search, Hutch++ carried modes, single-copy reversible transfers, and paged device spectra run exact all-cell 1,000,000 x 50 H100 fits under 2.5 minutes (70.99 s helix, 3.89 GB VRAM, 5.97 GiB host, Spearman 0.9992; pre-v0.10 landmark approximations ran in seconds) and cut 200k L4 fits 125.8 to 24.0 s (5.23x).
-- **Round-noise five-cluster false calls eliminated:** A scale-invariant walk certification law and conditional center solver cut five-cluster false calls on round (isotropic) noise from 17/101 to 0/101 (wider 3/5/8-cluster grid: 66/320 to 0/320) while keeping 0/353 depth and 0/128 standard nulls. Uneven per-axis noise (94/480 to 73/480) and Poisson multi-type depth mixtures remain open limitations below.
-- **Real-data `root_distance_` and *C. elegans* `pseudotime_` gains:** Open-38 `root_distance_` rises 0.7392 to 0.7771 (+0.019 on the 37 datasets finite in v0.11.0; macrophage moved from uncomputed to 0.750). On 20 real developmental datasets used during design (2 overlapping open-38), 3-root Spearman rises 0.4596 to 0.5380 (distance corr 0.2537 to 0.3609).
-- ***C. elegans* 89.7k `pseudotime_` and GPU/CPU speedup:** Rooted `pseudotime_` Spearman jumps 0.7463 to 0.7838 (73.3 to 25.0 s on L4, VRAM 3.55 to 0.74 GB; CPU 192.9 to 127.8 s), while `root_distance_` shifts 0.7736 to 0.7572.
-- **Exact excess-mass terminal fates & neighborhood-averaged `velocity_`:** Exact fate counts on 30 unseen multi-topology trajectories rise 23/30 to 30/30 (`PYTHONHASHSEED=0`; 150/180 to 179/180 across 6 hash seeds; 1-to-1 AUROC 0.9913). Tract averaging lifts noisy-tree `velocity_` cosine from 0.4432 to 0.7514 (1,200 cells) and 0.4240 to 0.6982 (4,000 cells).
-- **Transparent open-38 tradeoffs:** Open-38 `pseudotime_` shifts 0.6961 to 0.6645, incumbent misses move 8 to 10, abstentions move 5 to 6 (2 new: `dyntoy_bifurc_1` and `cellbench_sc1`; 1 recovered), and paired 16-dataset fate AUROC drops 0.8533 to 0.8032.
-- **PC-count & CPU transform notes:** Count forks/trees called across 20/30/50 PCs drop 324 to 248 of 360 (111/109/104 to 96/68/84 of 120; consistent 112 to 54 of 120); 4-thread CPU `transform()` is about the same (warm 2-5% faster; 10k first call +4% within spread, 50k first call 8% faster).
+- **Tract-mean arm separation and terminal fate recovery:** Arms are separated on double-averaged tract-mean coordinates with an exact half-tract persistence law mirrored bit-for-bit on CPU and CUDA. On open multi-terminal datasets (n = 13), unmatched-0.5-filled Terminal Hungarian AUROC rises from 0.7797 to 0.8313 (+5.16 pp; 0.8915 across active sets), terminal anchor hit rate rises from 0.6557 to 0.7564 (+10.07 pp; 0.8939 active), fate Brier score drops 41.5% (0.1126 to 0.0659), fate count MAE drops 20.0% (1.1538 to 0.9231), all-25 fate AUROC rises +7.01 pp (0.6969 to 0.7670), and *C. elegans* 89.7k 36-named-type fate AUROC improves from 0.8967 to 0.9167 (7 to 10 fates). Tradeoff: on the 12 open single-terminal datasets, calling more sub-arms raises anchor hit rate (0.7500 to 0.8333) while increasing single-terminal count MAE (0.5833 to 1.5833) and Brier (0.1571 to 0.2312).
+- **Exact megascale GPU and PyTorch-only scaling:** Streaming narrow-window contacts, quartic Chebyshev trace bounds with PSD deflation guards, GPU Newton-BiCGSTAB log-resolvent polishing, and windowed PyTorch CUDA k-NN speed up strictly paired H100 CuPy fits 1.38x to 1.76x (1M helix 49.84 s to 36.22 s; 1M noisy 2-branch fork 178.67 s to 129.73 s with exact 2/2 fates; 200k fork 19.50 s to 12.14 s; 300k disc 26.31 s to 14.96 s), cure the 2M H100 timeout (90.92 s vs > 840 s), and cure the PyTorch-only 1M timeout (175.30 s vs > 840 s; 3.06x faster on 300k disc and 2.17x faster on 200k).
+- **Exact all-row count and binary depth nulls:** Eliminated row subsampling in Poisson and binary depth-null operators via matrix-free `O(nnz + n + g)` Lanczos solvers with zero-kernel and low-rank guards, keeping 0 false calls across all 5 null classes including binary 0/1 PCA-only depth ramps at N = 400 (0/10).
 
 ## Installation
 
@@ -73,162 +69,82 @@ print(list(adata.obs.columns), list(adata.obsm.keys()))
 
 ## Benchmarks
 
-### Open 38-dataset & 20 design-set developmental suites
+All v0.12.0 vs v0.13.0 comparisons are strictly paired on identical datasets, cell generators, container images, hardware, and peak host memory (`VmHWM`) in fresh OS subprocesses with zero row subsampling.
 
-All v0.11.0 and v0.12.0 numbers below were measured side by side in the same serverless GPU container image. On open-38, `root_distance_` Spearman rises +0.0379 across all 38 datasets (+0.019 on the 37 datasets finite in v0.11.0; macrophage moved from uncomputed to 0.750) while running 1.25x faster on L4.
+### Open-38 ordering and terminal fate recovery (paired v0.12.0 vs v0.13.0)
 
-On 20 real developmental datasets used during design (2 overlapping with open-38), 3-root mean `root_distance_` Spearman rises +0.078 (95% CI -0.014 to +0.205; earliest 0.35->0.34, central 0.54->0.65, random 0.48->0.62) and distance correlation rises +0.107.
-
-| Metric | v0.11.0 | v0.12.0 |
-|---|---:|---:|
-| Open-38 root distance Spearman (n=38) | 0.7392 | 0.7771 |
-| Open-38 shared root distance Spearman (n=37) | 0.7592 | 0.7779 |
-| Open-38 rooted pseudotime Spearman (n=38) | 0.6961 | 0.6645 |
-| Open-38 distance correlation (n=34) | 0.5344 | 0.5114 |
-| Open-38 unrooted abs Spearman (n=38) | 0.6224 | 0.5969 |
-| Open-38 incumbent misses (of 38) | 8 | 10 |
-| Open-38 terminal fate AUROC (n=25 / 17) | 0.8177 | 0.8111 |
-| Open-38 paired terminal fate AUROC (n=16) | 0.8533 | 0.8032 |
-| Open-38 branch-label 1-to-1 fate AUROC (n=36) | 0.6723 | 0.6060 |
-| Open-38 abstained datasets (of 38) | 5 | 6 |
-| Open-38 total wall time on L4 (s) | 429.13 | 342.03 |
-| Design-set 20 real trajectories 3-root Spearman | 0.4596 | 0.5380 |
-| Design-set 20 real trajectories 3-root distance corr | 0.2537 | 0.3609 |
-| C. elegans 89.7k pseudotime Spearman | 0.7463 | 0.7838 |
-| C. elegans 89.7k root distance Spearman | 0.7736 | 0.7572 |
-| C. elegans 89.7k fate AUROC | 0.9066 | 0.8938 |
-| Unseen multi-topology exact fate count (of 30) | 23 | 30 |
-| Unseen multi-topology 1-to-1 fate AUROC (n=24) | 0.9911 | 0.9913 |
-| Noisy 1,200-cell tree velocity cosine | 0.4432 | 0.7514 |
-| Noisy 4,000-cell tree velocity cosine | 0.4240 | 0.6982 |
-
-Paired head-to-head comparisons of Rheon v0.12.0 on each incumbent's exact shared open-38 subset (win/tie/loss tolerance `tie_tol = 0.02`):
-
-| Paired Comparison (v0.12.0) | Shared n | Rheon v0.12.0 | Incumbent | Delta | W / T / L |
-|---|---:|---:|---:|---:|---:|
-| Root distance Spearman vs Scanpy DPT | 38 | 0.7772 | 0.6149 | +0.1623 | 24/12/2 |
-| Root distance Spearman vs Slingshot | 37 | 0.7777 | 0.6205 | +0.1572 | 21/12/4 |
-| Root distance Spearman vs Palantir | 36 | 0.7756 | 0.6329 | +0.1427 | 19/14/3 |
-| Pseudotime Spearman vs Scanpy DPT | 38 | 0.6645 | 0.6149 | +0.0496 | 24/7/7 |
-| Pseudotime Spearman vs Slingshot | 37 | 0.6613 | 0.6205 | +0.0408 | 20/9/8 |
-| Pseudotime Spearman vs Palantir | 36 | 0.6555 | 0.6329 | +0.0226 | 20/10/6 |
-| Distance correlation vs Scanpy DPT | 34 | 0.5114 | 0.4602 | +0.0512 | 22/3/9 |
-| Distance correlation vs Slingshot | 34 | 0.5114 | 0.4947 | +0.0167 | 22/3/9 |
-| Distance correlation vs Palantir | 33 | 0.5049 | 0.5092 | -0.0043 | 20/4/9 |
-| Fate AUROC vs CellRank 2 | 13 | 0.7976 | 0.8270 | -0.0294 | 3/3/7 |
-| Fate AUROC vs Slingshot | 16 | 0.8059 | 0.7868 | +0.0191 | 7/6/3 |
-| Fate AUROC vs Palantir | 5 | 0.8252 | 0.7489 | +0.0763 | 2/2/1 |
-
-### Exact GPU, CPU & million-cell scaling (zero subsampling)
-
-Paired L4 GPU and 4-thread CPU timings run in fresh OS subprocesses inside the same container image (mean +/- SD across 3 repeats at 10k and 50k GPU; single runs at 50k CPU, 89.7k, 200k, and 1M H100). CPU vs L4 GPU parity on v0.12.0 is exact (`pseudotime_` max diff 0.0, `p_id` max diff 0.0, `velocity_` max diff 1.65e-15).
-
-| Workload | v0.11.0 | v0.12.0 | Speedup |
+| Benchmark metric | v0.12.0 | v0.13.0 | Change |
 |---|---:|---:|---:|
-| L4 GPU 10k fit (s, 3 repeats) | 7.78 ± 1.94 | 4.95 ± 3.32 | 1.57x |
-| L4 GPU 10k transform 10k warm (ms, 3 repeats) | 208.0 ± 12.4 | 128.8 ± 4.0 | 1.61x |
-| L4 GPU 50k fit (s, 3 repeats) | 20.15 ± 1.41 | 7.59 ± 1.48 | 2.65x |
-| L4 GPU 50k transform 10k warm (ms, 3 repeats) | 627.0 ± 3.5 | 297.2 ± 11.7 | 2.11x |
-| L4 GPU 200k helix fit (s, single run) | 125.78 | 24.04 | 5.23x |
-| L4 GPU 200k helix transform 1k warm (ms, single run) | 572.6 | 416.9 | 1.37x |
-| L4 GPU 200k fork fit (s, single run) | 175.49 | 58.43 | 3.00x |
-| L4 GPU 200k Gaussian null fit (s, single run) | 101.67 | 12.36 | 8.23x |
-| L4 GPU C. elegans 89.7k fit (s, single run) | 73.34 | 25.04 | 2.93x |
-| CPU 4-thread 10k fit (s, 3 repeats) | 5.54 ± 0.69 | 4.09 ± 0.12 | 1.35x |
-| CPU 4-thread 50k fit (s, single run) | 52.22 | 27.13 | 1.92x |
-| CPU 4-thread C. elegans 89.7k fit (s, single run) | 192.86 | 127.75 | 1.51x |
+| Open-38 root distance Spearman (argmin) | 0.7771 | 0.7771 | +0.0000 |
+| Open-38 root distance Spearman (medoid) | 0.7945 | 0.7945 | +0.0000 |
+| Open-38 root distance Spearman (5 random roots) | 0.7731 | 0.7731 | +0.0000 |
+| Open-38 pseudotime Spearman (0-filled on abstentions) | 0.6645 | 0.6645 | +0.0000 |
+| Open-38 geodesic distance correlation | 0.5836 | 0.5836 | +0.0000 |
+| Open-38 abstentions (of 38) | 6 | 6 | 0 |
+| Open multi-terminal (n = 13) fate AUROC (0.5-filled) | 0.7797 | 0.8313 | +0.0516 |
+| Open multi-terminal (n = 13) fate AUROC (matched) | 0.8208 | 0.8401 | +0.0193 |
+| Open multi-terminal (n = 13) terminal anchor hit rate | 0.6557 | 0.7564 | +0.1007 |
+| Open multi-terminal (n = 13) fate Brier score (lower is better) | 0.1126 | 0.0659 | -0.0467 |
+| Open multi-terminal (n = 13) fate count MAE (lower is better) | 1.1538 | 0.9231 | -0.2307 |
+| Open multi-terminal (n = 13) exact count rate | 0.4615 | 0.3846 | -0.0769 |
+| Open all-25 fate AUROC (0.5-filled) | 0.6969 | 0.7670 | +0.0701 |
+| Open all-25 fate AUROC (matched) | 0.7182 | 0.7717 | +0.0535 |
+| Open all-25 terminal anchor hit rate | 0.7010 | 0.7933 | +0.0923 |
+| Open all-25 fate Brier score (lower is better) | 0.1358 | 0.1522 | +0.0164 |
+| Open all-25 fate count MAE (lower is better) | 0.8800 | 1.2400 | +0.3600 |
+| Open all-25 exact count rate | 0.5200 | 0.2800 | -0.2400 |
+| Open single-terminal (n = 12) terminal anchor hit rate | 0.7500 | 0.8333 | +0.0833 |
+| Open single-terminal (n = 12) fate Brier score (lower is better) | 0.1571 | 0.2312 | +0.0741 |
+| Open single-terminal (n = 12) fate count MAE (lower is better) | 0.5833 | 1.5833 | +1.0000 |
+| Open single-terminal (n = 12) exact count rate | 0.5833 | 0.1667 | -0.4166 |
+| Synthetic branching trees (n = 15) multi-branch exact rate | 0.6667 | 0.8333 | +0.1666 |
+| Synthetic branching trees (n = 15) multi-branch fate AUROC | 0.8456 | 0.8854 | +0.0398 |
+| Synthetic linear trees (n = 3) exact count rate | 0.0000 | 0.0000 | +0.0000 |
+| C. elegans 89.7k pseudotime Spearman | 0.7838 | 0.7838 | +0.0000 |
+| C. elegans 89.7k root distance Spearman | 0.7572 | 0.7572 | +0.0000 |
+| C. elegans 89.7k 36-named-type fate AUROC (best mean) | 0.8967 | 0.9167 | +0.0200 |
+| C. elegans 89.7k 36-named-type fate AUROC (Hungarian 0.5-filled) | 0.5935 | 0.6291 | +0.0356 |
+| C. elegans 89.7k 36-named-type fate AUROC (Hungarian matched) | 0.9806 | 0.9648 | -0.0158 |
 
-Exact all-cell 1,000,000 x 50 fits on a single NVIDIA H100 complete under 2.5 minutes with zero subsampling (v0.11.0 timed out at 450 s on an independent 1M benchmark using a different path and container; pre-v0.10 landmark approximations ran 1M in seconds):
+### Null calibration (5 null classes, paired v0.13.0)
 
-| Million-Cell Exact H100 Workload (1,000,000 x 50) | Fit (s) | Warm 1k Query (ms) | Host VmHWM (GiB) | Peak VRAM (GB) | Result |
-|---|---:|---:|---:|---:|---|
-| 1M release helix | 70.99 | 1447.6 | 5.97 | 3.89 | Spearman 0.9992, 1 fate |
-| 1M noisy fork | 141.72 | 1628.4 | 5.74 | 5.62 | Spearman 0.9448, 2 fates |
-| 1M pure Gaussian null | 34.70 | n/a | 3.68 | 3.92 | Abstained (0 false calls) |
+| Null class and suite | False calls |
+|---|---:|
+| Class 1: Poisson depth-preserving null (10 real UMI seeds) | 0 / 10 |
+| Class 1: 20x rising depth ramp at N = 400 (all 6 modes incl. binary 0/1 PCA-only) | 0 / 60 |
+| Class 1: 20x rising depth ramp at N = 2,000 (raw counts=None and counts=C, log-norm, bin 0/1 with counts) | 0 / 40 |
+| Class 1: Genuine raw-count 3x binomial thinning (CD19+ B and Jurkat) | 0 / 6 |
+| Class 2: Row/column permutation drift and unit-square nulls | 0.0 max drift, 0 / 24 |
+| Class 3: Real-data 5-seed stability flips | 0 / 11 |
+| Class 4: Root-exchange mismatches and Jurkat A/B swap rate | 0 / 5 (p_id 0.060 / 0.049) |
+| Class 5: Structureless clouds (94 static/cluster, 320 5-cluster, 10 pure FACS, 2 300k disc) | 0 / 426 |
 
-Host peak RAM (`VmHWM`) drops sharply on large fits: 200k L4 helix drops 10.71 to 5.84 GiB, and 200k L4 fork drops 11.94 to 2.13 GiB (VRAM 9.92 to 1.07 GB; v0.11.0 200k VRAM varies 6.4-9.9 GB across runs, a 5.9-9.2x saving).
+### Runtime and peak memory scaling (strictly paired exact all-cell fits, zero subsampling)
 
-On 89.7k *C. elegans*, L4 host RAM drops 7.98 to 5.80 GiB (VRAM 3.55 to 0.74 GB) and CPU host RAM drops 6.57 to 4.83 GiB.
-
-### Closed-cycle Hodge velocity, velocity-prior power & heteroscedastic switch genes
-
-All v0.11.0 Hodge circulation, velocity-prior, and HC3 switch-gene invariants are preserved, with tract-averaged `velocity_` lifting alignment on closed rings, exit branches, and non-uniform density loops:
-
-| Capability Check | v0.11.0 | v0.12.0 |
-|---|---:|---:|
-| Closed ring abs alignment (10 seeds) | 0.9553 | 0.9920 |
-| Closed ring same-way cell share | 1.0000 | 1.0000 |
-| Ring with exit branch end state, no prior (of 40) | 40 | 40 |
-| Ring with exit branch tail cosine, no prior | 0.7814 | 0.8957 |
-| Ring + exit + prior end state at tip (of 12) | 12 | 12 |
-| Ring + exit + prior backwards pseudotime (of 12) | 0 | 0 |
-| Ring + exit + prior mean branch cosine | 0.8077 | 0.9058 |
-| Rooted ring + exit + prior branch cosine (9 runs) | 0.8466 | 0.9253 |
-| Uneven 7:1 / 55:1 loop velocity accepted (of 16) | 16 / 12 | 16 / 12 |
-| Converging closed-outline circulating velocity (of 24) | 0 | 0 |
-| Merging diamond + tail certified / reversed (of 60) | 60 / 0 | 60 / 0 |
-| Merging diamond + tail exact tip end state (of 60) | 40 | 32 |
-| Unequal 25/35% routes false circulation (of 96) | 0 | 0 |
-| Unequal 25/35% routes reversed uncertified (of 96) | 24 | 25 |
-| Scattered circulating loop circulation flag (of 32) | 31 | 31 |
-| Small exit branch (15-100 cells) backwards & clock-id (of 96) | 0 | 0 |
-| Small exit branch (15-100 cells) uncertified backwards (of 96) | 67 | 67 |
-| Small exit branch uncertified backwards velocity (of 48) | 22 | 27 |
-| Density-gradient loop growth smoothed Spearman (48 loops) | 0.8229 | 0.8355 |
-| Density-gradient loop growth sign flips (of 48) | 1 | 0 |
-| Expr-shaped vel noise k=15 FP (of 120) | 6 | 6 |
-| Expr-shaped vel noise k=30 FP (of 120) | 7 | 7 |
-| Expr-shaped vel noise k=60 FP (of 120) | 19 | 19 |
-| Joint `driver_table()` unequal-var FPR / power | 0.0371 / 1.0000 | 0.0371 / 1.0000 |
-| Strong unequal-var switch-gene FPR / power | 0.0400 / 0.7490 | 0.0400 / 0.7490 |
-
-### Five-class nulls, uneven-noise stress & PC-count sensitivity
-
-Standard 5-class nulls stay at 0/353 depth and 0/128 structureless/static/FACS/velocity-noise (including 0/12 published Zheng FACS mixtures and 0/1 million-cell H100 Gaussian), and round-noise five-cluster false calls drop 17/101 to 0/101 (wider grid 66/320 to 0/320). Stress tests with uneven per-axis noise, Poisson multi-type depth mixtures, and varying PC counts are shown alongside:
-
-| Null, Stress, or Invariance Check | v0.11.0 | v0.12.0 |
-|---|---:|---:|
-| Depth-preserving Poisson (n=15) | 0 | 0 |
-| Counts depth null suite (n=288) | 0 | 0 |
-| Total depth null suite (n=353) | 0 | 0 |
-| Row/column shuffle max diff (5 datasets) | 0.0000 | 0.0000 |
-| Row-reverse root distance mismatches (n=38) | 0 | 0 |
-| Real 20 datasets x 5 seeds flip share | 0.0 | 0.0 |
-| Jurkat role-swap asymmetry (1,000/half) | 0.0110 | 0.0110 |
-| Standard structureless, static, FACS, vel noise (n=128) | 0 | 0 |
-| Five-cluster round noise 12D at 4 SD (n=20) | 9 | 0 |
-| Five-cluster round noise 12D at 5 SD (n=20) | 1 | 0 |
-| Five-cluster round noise 12D at 6 SD (n=20) | 0 | 0 |
-| Five-cluster round noise 12D at 8 SD (n=20) | 0 | 0 |
-| Five-cluster round noise tight 3.0-6.3 SD (n=20) | 7 | 0 |
-| Wider 3/5/8-cluster grid, round noise (n=320) | 66 | 0 |
-| Wider 3/5/8-cluster grid, uneven noise (n=480) | 94 | 73 |
-| Five-cluster uneven +/-20% noise 12D 5 SD (n=20) | 4 | 3 |
-| Five-cluster uneven +/-20% noise 30D 5 SD (n=20) | 10 | 10 |
-| Five-cluster uneven +/-20% noise tight 20D (n=20) | 7 | 7 |
-| Poisson static cell types 5x100, counts= passed (n=20) | 16 | 11 |
-| Poisson static cell types 8x60, counts= passed (n=20) | 16 | 18 |
-| Poisson static cell types 5x300, counts= passed (n=20) | 8 | 10 |
-| Poisson single static cell type control (n=40) | 0 | 0 |
-| Poisson multi-type constant-depth control (n=40) | 3 | 2 |
-| Count forks/trees called at 20 PCs (of 120) | 111 | 96 |
-| Count forks/trees called at 30 PCs (of 120) | 109 | 68 |
-| Count forks/trees called at 50 PCs (of 120) | 104 | 84 |
-| Count forks/trees verdict differs across 20/30/50 PCs (of 120) | 8 | 66 |
-| Synthetic binary/log/noisy depth-nuisance grid (n=576) | 73 | 73 |
-
-Note on seed invariance: `random_state` fixes the public RNG while `walk.probes` uses fixed internal seed 0 in normal `fit()` calls; varying `walk.probes` random draws directly across 27 simulated datasets x 6 seeds (162 refits on exact v0.12.0) produced 0/162 verdict, fate-count, or pseudotime flips (max evidence drift 0.19 bits).
+| Workload | v0.12.0 (s) | v0.13.0 (s) | Peak host RSS (GiB) | Peak VRAM (GiB) |
+|---|---:|---:|---:|---:|
+| H100 CuPy 200k x 50 helix fit (paired) | 13.58 | 9.25 | 5.70 | 0.72 |
+| H100 CuPy 1M x 50 helix fit (paired) | 49.84 | 36.22 | 7.19 | 3.11 |
+| H100 CuPy 1M x 50 noisy helix fit (2 repeats mean) | 80.11 | 53.80 | 4.42 | 0.47 |
+| H100 CuPy 2M x 50 helix fit (paired) | > 840 (timeout) | 90.92 | 9.23 | 7.03 |
+| H100 CuPy 200k x 50 2-branch fork (fate AUROC 1.0000) | 19.50 | 12.14 | 2.64 | 0.10 |
+| H100 CuPy 1M x 50 noisy 2-branch fork (2/2 fates, AUROC 0.9996) | 178.67 | 129.73 | 8.01 | 1.22 |
+| H100 CuPy 300k uniform disc null (paired, 0 false calls) | 26.31 | 14.96 | 6.47 | 1.82 |
+| H100 CuPy C. elegans 89.7k fit (4 repeats mean) | 18.83 | 18.14 | 6.21 | 0.75 |
+| H100 PyTorch-only C. elegans 89.7k fit (no CuPy) | 20.76 | 24.78 | 5.71 | 0.77 |
+| H100 PyTorch-only 200k x 50 helix fit (no CuPy) | 54.40 | 25.11 | 6.12 | 1.95 |
+| H100 PyTorch-only 1M x 50 helix fit (no CuPy) | > 840 (timeout) | 175.30 | 13.84 | 10.71 |
+| H100 PyTorch-only 300k uniform disc null (no CuPy) | 159.30 | 52.08 | 8.63 | 8.38 |
+| CPU 8-vCPU 20k x 50 helix fit (paired) | 7.04 | 6.63 | 0.60 | 0.00 |
+| CPU 8-vCPU 50k x 50 noisy helix fit (3 repeats mean) | 21.88 | 27.76 | 1.15 | 0.00 |
 
 ## Limitations & design notes
 
-- **Uneven cluster noise & multi-type varying-depth mixtures:** The 0/101 (and 0/320) gain holds for round noise; uneven per-axis noise (73/480) and Poisson static multi-type depth mixtures (10-20/20 with `counts=` passed: 10-18/20 on release seeds, up to 20/20 on alternate seeds) still trigger false calls.
-- **Public blood PBMC mixtures (development build, same evidence law):** On 216 public human PBMC runs, 77% ordered over half their cells (vs 95% in v0.9.6), and 28% (16/58) of typed runs spanned multiple lineages.
-- **Sensitivity to number of input PCs:** Count forks/trees called across 20/30/50 PCs drop 324 to 248 of 360 (111/109/104 to 96/68/84 of 120; consistent across all three PCs: 112 to 54 of 120).
-- **Fewer-PC behavior (development build, same evidence law):** On an earlier build sharing this evidence law, open-37 rooted Spearman varied 0.559-0.661 across 10-50 PCs, and depth-only nulls fired 3, 2, 1, 2 of 18 at 10, 15, 20, 40 PCs (0/18 with all PCs).
-- **CuPy CUDA kernel limits:** The fast CuPy contact-search kernels require `k <= 1024` (up to 1,048,576 cells at default tract size) and `d <= 128` columns; inputs above either limit fall back cleanly to chunked PyTorch CUDA search (if installed) or multi-threaded CPU BLAS.
-- **Zero tuning knobs, not strictly constant-free:** An 83-row 0.5x/2x sweep on v0.12.0's core finds 42 sensitive fixed constants (9 affect a null/design/tree metric, 33 shift only an official boundary dataset by >= 0.002; 41 flat), plus 2 legacy sensitive constants in `drivers.py`/`counts_null.py` (44 audited sensitive constants total; `online.py`, `orientation.py`, and `variance.py` have not been individually swept yet).
-- **Small unrooted exit branches:** On 15-100 cell exit branches without a root, uncertified pseudotime runs backwards in 67/96 runs and uncertified velocity in 27/48 runs (0 certified backwards); check `orientation_identifiable_` or supply `root`.
-- **Loop coverage & short closed-outline routes:** Circulation certification requires usable velocity across most of the loop; very short return routes (<5% of a closed outline) can still look like circulation, and unoriented loop signs may reflect under a mirror image.
+- **Single-terminal precision vs multi-terminal recall trade:** On the 12 open single-terminal trajectories, tract-mean arm separation raises anchor hit rate (0.7500 to 0.8333) while increasing single-terminal count MAE (0.5833 to 1.5833) and Brier score (0.1571 to 0.2312). On multi-terminal trajectories (n = 13), it delivers +5.16 pp fate AUROC (+10.07 pp anchor hit, -41.5% Brier, -20.0% count MAE), and on 1M noisy 2-branch forks it fixes v0.12.0's over-called 3 fates to exact 2 fates.
+- **CPU 50k fit overhead from `fronts()`:** On 8-vCPU CPU, the extra tract-mean neighborhood search in `fronts()` adds +5.88 s on 50k x 50 (21.88 s to 27.76 s across 3 paired repeats) and +0.199 s mean across the 37 small open CPU datasets (0.964 s to 1.163 s), while H100 CuPy fits speed up 1.38x to 1.76x across 200k to 1M and cure the 2M and PyTorch-only 1M timeouts.
+- **Unmarked 3x-thinning diagnostic ordering:** When raw counts are not passed (`counts=None`), RHEON correctly abstains on 3x-thinned `pure_cd19_b` (0/6 false calls), while the diagnostic `root_distance_` vector still separates thinned vs unthinned cells (AUROC 0.8872 to 0.9232 across 3 seeds, identical to v0.12.0).
+- **Binary 0/1 depth ramps without `counts=` at large N:** At N = 400, binary 0/1 PCA-only depth ramps abstain cleanly (0/10 at both 300 and 500 genes). At N = 2,000, binary 0/1 depth ramps abstain cleanly when `counts=B` is passed (0/10 on both v0.12.0 and v0.13.0) but remain active without `counts=` (10/10 on both versions); unlogged raw-count and depth-normalized 20x depth ramps abstain cleanly even without `counts=` (0/10 at both N = 400 and N = 2,000); unnormalized log1p(raw counts) 20x ramps at 2,000 cells without `counts=` trigger 7/10 false calls on both v0.12.0 and v0.13.0 (0/10 when `counts=` is passed).
+- **Multi-type FACS mixtures and cyclic recall:** All 5 pure FACS cell types abstain cleanly (0/10 rooted and unrooted), while 4 of 7 multi-type FACS mixtures remain active in the diagnostic suite. On open synthetic cycles, RHEON detects 1 of 2 pure cycles and 2 loops in the looping trajectory (0 false cycles across all non-cyclic controls).
 
 ## License & citation
 

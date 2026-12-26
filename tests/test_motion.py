@@ -57,6 +57,19 @@ def test_trajectory_walk(gpu, x):
         np.testing.assert_array_equal(values, before)
 
 
+@pytest.mark.parametrize('x', _coordinates(), ids=['ordinary', 'copies', 'apart', 'loop', 'shells', 'atom', 'wide'])
+def test_which_cells_lie_side_by_side(gpu, x):
+    from rheon._motion import sides
+
+    local = graph.neighborhood(x)
+    expected = graph.connected(x, local.directed.minimum(local.directed.T), local)[0]
+    expected.sort_indices()
+    actual = sides(gpu, x)
+    assert actual is not None and actual.has_canonical_format
+    np.testing.assert_array_equal(actual.indptr, expected.indptr)
+    np.testing.assert_array_equal(actual.indices, expected.indices)
+
+
 def test_complete_recovery(gpu, monkeypatch):
     from rheon._motion import Tracts, _Edges
 

@@ -23,8 +23,8 @@ from .geometry import EPS, blocks, midrank
 _LIVE_POOLS: list = []
 
 
-@contextmanager
-def _workspace(cp):
+def _release_unused():
+    """Free cached blocks without losing pools that still own live arrays."""
     if _LIVE_POOLS:
         alive = []
         for prev in _LIVE_POOLS:
@@ -32,6 +32,11 @@ def _workspace(cp):
             if prev.used_bytes() > 0:
                 alive.append(prev)
         _LIVE_POOLS[:] = alive
+
+
+@contextmanager
+def _workspace(cp):
+    _release_unused()
     pool = cp.cuda.MemoryPool()
     try:
         with cp.cuda.using_allocator(pool.malloc):

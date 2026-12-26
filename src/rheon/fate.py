@@ -9,9 +9,9 @@ from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.special import xlogy
 
 from .arrival import Arrival, _gpu_batched_cg
-from .device import action
-from .geometry import EPS, squared_norm
-from .graph import Transfer, edge_blocks, normalized, scale_csr_cols_inplace, scale_csr_rows_inplace, tract_size
+from .device import DeviceCSR, action, cuda_array
+from .geometry import EPS, midrank, squared_norm
+from .graph import Transfer, connected, edge_blocks, neighborhood, normalized, scale_csr_cols_inplace, scale_csr_rows_inplace, tract_size
 from .solve import positive_factor
 from ._transit import Resident
 
@@ -124,7 +124,7 @@ def committors(weight, accept, time, *, device: str = "cpu"):
     n, targets = accept.shape
     if targets == 1:
         return np.ones((n, 1))
-    from ._positive import shifted
+    from ._positive import refine, shifted, walk_product
 
     rates = accept.toarray() / time
     diag_phys = 1.0 + rates.sum(axis=1)
@@ -168,10 +168,14 @@ def committors(weight, accept, time, *, device: str = "cpu"):
 
     # Physical-unit backward residual refinement (acts only when residual exceeds
     # floating-point roundoff for the longest row, repeating only while strictly decreasing).
-    def state(field, j):
-        """Residual, its largest entry, and the largest that rounding explains."""
+    physical = walk_product(op.cp, w_csr, d) if isinstance(op, DeviceCSR) else None
+
+    def drifts(field, positive):
+        if physical is not None:
+            products = physical(field)
+            if products is not None:
+                return products
         drift, absolute = np.empty(n), np.empty(n)
-        positive = np.abs(field)
         # Form only the current rows of the physical Markov matrix. Its
         # sparse products keep the same row and accumulation order.
         ptr = w_csr.indptr
@@ -182,6 +186,12 @@ def committors(weight, accept, time, *, device: str = "cpu"):
                                      shape=(rows.stop-rows.start, n), copy=False)
             scale_csr_rows_inplace(part.data, part.indptr, 1.0 / d[rows])
             drift[rows], absolute[rows] = part @ field, part @ positive
+        return drift, absolute
+
+    def state(field, j):
+        """Residual, its largest entry, and the largest that rounding explains."""
+        positive = np.abs(field)
+        drift, absolute = drifts(field, positive)
         residual = rates[:, j] - diag_phys * field + drift
         scale = float(np.max(diag_phys * positive + absolute + np.abs(rates[:, j])))
         return residual, float(np.max(np.abs(residual))), gamma_row * max(scale, 1.0)
@@ -193,10 +203,13 @@ def committors(weight, accept, time, *, device: str = "cpu"):
             if lu is not None:
                 change = lu.solve(target)
             else:
-                change, ok = _normalized_cg(host_product(), target[:, None], EPS * root_min * np.maximum(_norms(residual[:, None]), EPS), maxiter)
-                if not ok[0]:
-                    break
-                change = change[:, 0]
+                limit = EPS * root_min * np.maximum(_norms(residual[:, None]), EPS)
+                change = refine(op, target, limit[0], maxiter) if isinstance(op, DeviceCSR) else None
+                if change is None:
+                    change, ok = _normalized_cg(host_product(), target[:, None], limit, maxiter)
+                    if not ok[0]:
+                        break
+                    change = change[:, 0]
             better = answer[:, j] + change / root
             residual, new, bound = state(better, j)
             if not np.isfinite(new) or new >= err:
@@ -214,8 +227,6 @@ def committors(weight, accept, time, *, device: str = "cpu"):
 
 def _arm_tree(depth, weight, device):
     """The stable forest of passes, ordered as on a row-major edge list."""
-    from .device import cuda_array
-
     cp = cuda_array(device)
     if cp is not None:
         from ._mesh import terminal_forest
@@ -231,19 +242,45 @@ def _arm_tree(depth, weight, device):
     return tree.data[order], tree.row[order], tree.col[order]
 
 
+def fronts(walk: Arrival, x: np.ndarray):
+    """Which cells of an order lie side by side: neighbors among tracts, each at the mean of the means of its cells' tracts.
+
+    Single cells of two arms mix where the arms are closer than the noise of one cell. The means of whole tracts do not, and where cells fill the space
+    between two tracts without a gap the means do so as well.
+    """
+    y = walk.local.average(walk.local.average(x))
+    cp = cuda_array(walk.device)
+    if cp is not None:
+        from ._motion import sides
+
+        found = sides(cp, y)
+        if found is not None:
+            return found
+    local = neighborhood(y, device=walk.device)
+    return connected(y, local.directed.minimum(local.directed.T), local)[0]
+
+
 def arms(rank: np.ndarray, weight, *, device="cpu") -> list[tuple[np.ndarray, float]]:
     """Cells and excess mass of every arm of an order, if it has at least two.
 
-    Cells are added from the latest to the earliest. Where groups of later cells meet at a cell of rank r, each has the excess mass sum(rank - r) / n.
-    Two arms with one tract of k cells each, side by side, take the last 2k ranks and have the excess mass k * k / n = 1. Two or more groups with at least
-    that much are arms of their own. A group with less is an unevenness of the front that it joins.
+    Cells are added from the latest to the earliest. A group of later cells is an arm if it holds at least half a tract when it meets another one that does.
+    The order is an average over tracts: a top that is there by chance is the top of one tract, and shares it with the cells beyond the pass. Who holds the
+    larger half before that has the tract to itself. A smaller group is an unevenness of the front that it joins. The excess mass of an arm is the sum of
+    (rank - r) / n over its cells, for the rank r of the pass.
     """
     n = len(rank)
+    least = tract_size(n)
     # Twice a midrank is a whole number, so every sum and comparison is exact.
     height = np.rint(2 * rank).astype(np.int64)
     high = int(height.max())
     depth = high - height
     edges, row, col = _arm_tree(depth, weight, device)
+    if device == 'cuda':
+        from ._arms import recover
+
+        result = recover(height, edges, row, col, least, device)
+        if result is not None:
+            return result
     level, first = np.unique(edges, return_index=True)
     stop = np.append(first[1:], len(edges)).tolist()
     row, col = row.tolist(), col.tolist()
@@ -278,10 +315,9 @@ def arms(rank: np.ndarray, weight, *, device="cpu") -> list[tuple[np.ndarray, fl
             large, count, mass = [], 0, 0
             v = a
             while True:
-                excess = total[v] - size[v] * low
-                if excess >= 2 * n:
+                if 2 * size[v] >= least:
                     known = found.pop(v, None)
-                    large.append(known or (v, size[v], at, excess))
+                    large.append(known or (v, size[v], at, total[v] - size[v] * low))
                 count += size[v]
                 mass += total[v]
                 if v == tail:
@@ -314,44 +350,69 @@ def arms(rank: np.ndarray, weight, *, device="cpu") -> list[tuple[np.ndarray, fl
     return out
 
 
-def ends(walk: Arrival, rank: np.ndarray, chart: np.ndarray, start) -> list[End]:
-    """Where the order that begins at `start` ends. An arm belongs to the beginning if the start lies in the first third of the way from its tip to the
-    farthest other end: then the order runs through the start, which is an early cell but not the first."""
-    graph = walk.graph
-    edges = graph.structure() if isinstance(graph, Resident) else graph.weight
-    found = [End(cells, int(cells[np.argmax(chart[cells])]), excess)
-             for cells, excess in arms(rank, edges, device=walk.device)]
-    del edges
+def ends(walk: Arrival, order: np.ndarray, chart: np.ndarray, start, weight) -> list[End]:
+    """Where the order that begins at `start` ends.
+
+    The start is an early cell, but not always the first: then the order runs through it, and one arm is the beginning. Such an arm is less than half as far
+    from the start as the last end, and a way leads there from the start that goes away from the last end all along. The way to an early fate does not: it
+    comes closer to the last end up to the cells where the two part.
+    """
+    found = [End(cells, int(cells[np.argmax(chart[cells])]), excess) for cells, excess in arms(order, weight, device=walk.device)]
     if not found:
-        n = len(rank)
-        return [End(np.arange(n), int(np.argmax(chart)), float((rank - rank.min()).sum() / n))]
-    tips = [end.tip for end in found]
-    depth = walk.depth(tips)
-    way = np.where(np.eye(len(tips), dtype=bool), 0.0, depth[tips]).max(axis=0)
-    early = 3 * depth[start].min(axis=0) < way
-    return found if early.all() else [end for end, drop in zip(found, early) if not drop]
+        n = len(order)
+        return [End(np.arange(n), int(np.argmax(chart)), float((order - order.min()).sum() / n))]
+    tips = np.array([end.tip for end in found])
+    depth = walk.local.average(walk.depth(tips))
+    depth -= depth.min(axis=0)
+    back = depth[start].min(axis=0)
+    b_max = float(back.max())
+    far = np.flatnonzero(back >= b_max - len(order) * EPS * max(b_max, 1.0))
+    away = depth[:, far].mean(axis=1)
+    near = 2 * back < b_max
+    if near.any():
+        for cells, _ in arms(midrank(away, device=walk.device), weight, device=walk.device):
+            if not np.isin(start, cells).any():
+                near &= ~np.isin(tips, cells)
+        near &= away[tips] > away[start].min()
+    return [end for end, drop in zip(found, near) if not drop]
 
 
-def fates(walk: Arrival, clock: np.ndarray, *, root: list[int] | None = None, rank: np.ndarray | None = None, oriented: bool = True, device: str = "cpu") -> Absorption:
-    """The ends of the order, and the chance of every cell to arrive at each of them.
+def fates(walk: Arrival, clock: np.ndarray, x: np.ndarray, *, root: list[int] | None = None, rank: np.ndarray | None = None, oriented: bool = True, device: str = "cpu") -> Absorption:
+    """The ends of the order of cells at `x`, and the chance of every cell to arrive at each of them, in the last tract of the arm.
 
     The order begins at the root (`rank` holds the ranks of arrival from there), otherwise at the earliest cell of the clock. If the direction of the clock
     is not known, it may as well begin at the latest one: both orders count half, and an end whose latest tract is found in both is one end.
     """
-    n, graph = walk.n, walk.graph
+    return absorb(walk.graph, endpoint_sets(walk, clock, x, root, rank, oriented), device)
+
+
+def endpoint_sets(walk, clock, x, root, rank, oriented):
+    """End the arrival solves before creating any absorption systems: for one or two orders the way of every cell, the ends and the last tract of each."""
     starts = [root] if root is not None else [[int(np.argmin(clock))], [int(np.argmax(clock))]][:1 if oriented else 2]
-    columns, sites, excess, tracts = [], [], [], []
+    weight = fronts(walk, x)
+    batch = []
     for start in starts:
         if rank is None or root is None:
             rank = walk.ranks(start)
-        chart = walk.local.average(rank / (n + 1))
-        found = ends(walk, rank, chart, start)
-        accept = np.zeros((n, len(found)))
-        for j, end in enumerate(found):
-            accept[end.cells, j] = 1
-        share = committors(tilted(graph, chart, mobility(graph, chart, graph.life)), sparse.csr_matrix(accept), graph.life, device=device) / len(starts)
-        for end, column in zip(found, share.T):
-            tract = end.cells[np.argsort(-rank[end.cells], kind="stable")[:tract_size(n)]]
+        chart = walk.local.average(rank / (walk.n + 1))
+        order = midrank(chart, device=walk.device)
+        found = ends(walk, order, chart, start, weight)
+        batch.append((chart, found, [end.cells[np.argsort(-order[end.cells], kind="stable")[:tract_size(walk.n)]] for end in found]))
+    return batch
+
+
+def absorb(graph, batch, device):
+    """Combine the same one or two orders, preserving their original order."""
+    columns, sites, excess, tracts = [], [], [], []
+    for chart, found, last in batch:
+        if len(found) == 1:
+            share = np.full((len(chart), 1), 1.0 / len(batch), dtype=np.float64)
+        else:
+            accept = np.zeros((len(chart), len(found)))
+            for j, tract in enumerate(last):
+                accept[tract, j] = 1
+            share = committors(tilted(graph, chart, mobility(graph, chart, graph.life)), sparse.csr_matrix(accept), graph.life, device=device) / len(batch)
+        for end, tract, column in zip(found, last, share.T):
             same = next((j for j, known in enumerate(tracts) if np.isin(tract, known).any()), None)
             if same is None:
                 columns.append(column)
